@@ -652,27 +652,11 @@ rebuild-rpm-release:
 CONTAINER_ENGINE ?= podman
 RPM_BUILDER_DIR := packaging/rpm/builder
 RPM_BUILDER_TAG ?= lota-rpm-builder
-RPM_BUILDER_NEVRA := %{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n
 
 .PHONY: rpm-builder
 rpm-builder:
 	$(CONTAINER_ENGINE) build -t '$(RPM_BUILDER_TAG)' \
 		-f $(RPM_BUILDER_DIR)/Containerfile $(RPM_BUILDER_DIR)
-
-.PHONY: rpm-builder-lock
-rpm-builder-lock:
-	$(Q)cd $(RPM_BUILDER_DIR) && \
-	base=$$(sed -n 's/^FROM //p' Containerfile) && \
-	grep -v '^#' packages | \
-	$(CONTAINER_ENGINE) run --rm -i "$$base" bash -c ' \
-		set -eo pipefail; \
-		echo "# Written by make rpm-builder-lock from packages."; \
-		dnf -y -q upgrade >/dev/null; \
-		xargs dnf -y -q install >/dev/null; \
-		rpm -qa --qf "$(RPM_BUILDER_NEVRA)" | \
-			grep -v "^gpg-pubkey-" | LC_ALL=C sort' \
-		>packages.lock.new || { $(RM) packages.lock.new; exit 1; }
-	$(Q)cd $(RPM_BUILDER_DIR) && mv packages.lock.new packages.lock
 
 NFPM ?= nfpm
 RPMLINT ?= rpmlint
@@ -2312,7 +2296,6 @@ help:
 	@$(HELP_ROW) verify-rpm-release "Check RPM_DIR against RPM_MANIFEST"
 	@$(HELP_ROW) rebuild-rpm-release "Rebuild HEAD, compare to RPM_MANIFEST"
 	@$(HELP_ROW) rpm-builder "Build the RPM builder image"
-	@$(HELP_ROW) rpm-builder-lock "Rewrite the builder's packages.lock"
 	@echo ""
 	@echo "Documentation targets (Sphinx, see Documentation/conf.py):"
 	@$(HELP_ROW) htmldocs "Build HTML docs (-W) into Documentation/_build"

@@ -205,6 +205,25 @@ jobs:
           cosign sign --yes "$ref"
           echo "image=$ref" >>"$GITHUB_OUTPUT"
 
+      - name: Generate the RPM builder SBOM
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        env:
+          SYFT_FILE_METADATA_SELECTION: none
+          SYFT_RELATIONSHIPS_PACKAGE_FILE_OWNERSHIP: 'false'
+        with:
+          image: ${{ steps.rpm-builder.outputs.image }}
+          format: spdx-json
+          output-file: rpm-builder.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Attest the RPM builder SBOM
+        env:
+          IMAGE: ${{ steps.rpm-builder.outputs.image }}
+        run: |
+          cosign attest --yes --type spdxjson \
+            --predicate rpm-builder.spdx.json "$IMAGE"
+
   helm:
     name: package and push Helm chart
     needs: release
