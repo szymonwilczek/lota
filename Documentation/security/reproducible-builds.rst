@@ -193,13 +193,13 @@ The packages
 The release workflow builds the RPMs in
 ``ghcr.io/szymonwilczek/lota/rpm-builder:VERSION``, an image it builds from
 :ghsrc:`packaging/rpm/builder/Containerfile`, pushes and signs with cosign
-under the same identity. The image is Fedora 44 at a fixed digest, with
-each package at the version :ghsrc:`packaging/rpm/builder/packages.lock`
-names; its build stops when they differ. ``make rpm-builder`` builds it
-(``CONTAINER_ENGINE``, default ``podman``). ``make rpm-builder-lock``
-upgrades the base image, installs the names in
-:ghsrc:`packaging/rpm/builder/packages` and writes every package then
-installed to the lock.
+under the same identity. The image is Fedora 44 at a fixed digest,
+upgraded, with the packages :ghsrc:`packaging/rpm/builder/packages` names,
+at the versions the Fedora repositories hold on the day of the build. The
+job attests an SPDX SBOM of the image to its digest, under the same
+identity. ``make rpm-builder`` builds the image (``CONTAINER_ENGINE``,
+default ``podman``). An image built on another day can hold other
+versions, so a release is rebuilt in the image of that release.
 
 The job runs ``make reproducible-build``, ``make sign-bpf`` with its
 enforcement key, ``make packages`` and ``make release-manifest-fedora`` in
@@ -248,7 +248,19 @@ Verify the builder image of the release:
          --certificate-oidc-issuer https://token.actions.githubusercontent.com \
          ghcr.io/szymonwilczek/lota/rpm-builder:VERSION
 
-and rebuild the tag in it, from a checkout of the tag:
+and its SBOM, which lists the packages the image holds:
+
+.. code-block:: console
+
+   $ cosign verify-attestation --type spdxjson \
+         --certificate-identity-regexp \
+           '^https://github\.com/szymonwilczek/lota/\.github/workflows/release\.yml@refs/tags/v' \
+         --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+         ghcr.io/szymonwilczek/lota/rpm-builder:VERSION |
+         jq -r '.payload | @base64d | fromjson | .predicate.packages[] |
+                "\(.name) \(.versionInfo)"'
+
+Then rebuild the tag in the image, from a checkout of the tag:
 
 .. code-block:: console
 
