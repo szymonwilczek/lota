@@ -405,9 +405,10 @@ Enrollment
 ----------
 
 ``Enrollment with a publisher's attestation CA``. Without ``--ca-cert`` the
-stage is done: the agent enrolls with each publisher when a title first asks
-for it (:doc:`../agent/publishers`). With it, the stage reads the AIK
-certificate of the profile ``--ca-cert`` names:
+stage is done: a publisher added later with ``lota-agent --add-publisher``
+enrolls at runtime once agreed to with ``--allow-publisher``
+(:doc:`../agent/publishers`). With it, the stage reads the AIK certificate of
+the profile ``--ca-cert`` names:
 
 * missing, with ``--ca-server``: pending; the change runs ``lota-agent
   --enroll --ca-server HOST [--ca-port PORT] --ca-cert FILE``;
@@ -448,7 +449,11 @@ Self-check
 
 ``Self-check & summary``. It prints the kernel integrity floor, whether
 ``lota-agent.service`` is active, the AIK certificate of ``--ca-cert``, the
-ESRT state, and then attests:
+ESRT state. Without ``--ca-cert`` the AIK row, and the stage's line in
+``--status``, count the profiles in ``lota.conf``: they name ``lota-agent
+--list-publishers``, or ``lota-agent --add-publisher`` when there are none.
+An unreadable ``lota.conf`` leaves that line pending and fails the
+self-check. The stage then attests:
 
 * with ``--ca-server``, ``--ca-cert`` and ``--verifier``, and the publisher
   recorded in ``lota.conf``: it waits up to 90 seconds for an ``Attested``

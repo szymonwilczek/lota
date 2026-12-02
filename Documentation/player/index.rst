@@ -174,9 +174,9 @@ It prints every step and what it found::
     [...]
     [lota-install] stage 12/12: Self-check & summary
     [lota-install]   already satisfied: Self-check & summary - Ready: floor
-        satisfied, service running, and no publisher named yet - the
-        certificate arrives when a title first asks. The attestation
-        round-trip runs during an install; this report performs nothing.
+        satisfied, service running, and no publisher added yet - add one
+        with lota-agent --add-publisher. The attestation round-trip runs
+        during an install; this report performs nothing.
 
     0 of 12 stages need work.
 
@@ -185,8 +185,36 @@ wrapped to fit this page.)
 
 **"0 of 12 stages need work" is the finish line.** Your PC is installed.
 
-Note what the last line says: *no publisher named yet*. That is expected, and
-the next section explains it.
+Note what the last line says: *no publisher added yet*. That is expected,
+and the next section adds one.
+
+Adding a publisher
+==================
+
+The publisher of a game is the company that checks your PC, and LOTA answers
+only to publishers you add. The publisher gives you the address of its
+certificate authority, a certificate file and, if it runs its own checking
+server, that server's address. Put the file under ``/etc/lota/``, where the
+service can read it, and add the publisher::
+
+    sudo cp publisher-ca.pem /etc/lota/
+    sudo lota-agent --add-publisher ca.example \
+        --ca-cert /etc/lota/publisher-ca.pem --server verifier.example
+
+Leave out ``--server`` when the publisher names no checking server. The
+command prints the publisher's ID and the two commands to run next. The first
+records that you agree to answer to this publisher, and says what it will
+see::
+
+    sudo lota-agent --allow-publisher <ID>
+
+The second lets the running service pick the publisher up::
+
+    sudo systemctl try-reload-or-restart lota-agent lota-attest
+
+LOTA does not enrol with a publisher before you agree. A game of theirs that
+asks first is told that your consent is missing, and you give it with the
+command above.
 
 .. _player-when-it-stops:
 
