@@ -47,9 +47,9 @@ const ReportPCRMask uint32 = 1<<0 | 1<<1 | 1<<7 | 1<<9 | 1<<14
 
 // reportFlags are those of an enforcing agent; FlagBootCommitmentV1 and
 // FlagInitramfsLockV1 select the locked PCR 14 derivation.
-const reportFlags = types.FlagTPMQuoteOK | types.FlagKernelHashOK |
-	types.FlagBPFActive | types.FlagModuleSig | types.FlagLockdown |
-	types.FlagEnforce | types.FlagBootCommitmentV1 | types.FlagInitramfsLockV1
+const reportFlags = types.FlagBPFActive | types.FlagModuleSig |
+	types.FlagLockdown | types.FlagEnforce | types.FlagBootCommitmentV1 |
+	types.FlagInitramfsLockV1
 
 const (
 	quoteResetCount   uint32 = 1

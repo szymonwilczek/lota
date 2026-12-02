@@ -91,38 +91,36 @@ Report flags
 Bit  Flag                         Meaning
 ==== ============================ ==========================================
 0    ``IOMMU_OK``                 The agent verified the IOMMU.
-1    ``TPM_QUOTE_OK``             The TPM quote succeeded.
-2    ``KERNEL_HASH_OK``           The boot measurement digest was captured.
-3    ``BPF_ACTIVE``               The agent has its LSM loaded.
-4    ``MODULE_SIG``               The kernel enforces module signatures.
-5    ``LOCKDOWN``                 Kernel lockdown is on.
-6    ``SECUREBOOT``               Secure Boot is on, as the agent sees it.
-7    ``ENFORCE``                  The agent enforces with its LSM.
-8    ``BOOT_COMMITMENT_V1``       The agent extended its boot commitment
+1    ``BPF_ACTIVE``               The agent has its LSM loaded.
+2    ``MODULE_SIG``               The kernel enforces module signatures.
+3    ``LOCKDOWN``                 Kernel lockdown is on.
+4    ``SECUREBOOT``               Secure Boot is on, as the agent sees it.
+5    ``ENFORCE``                  The agent enforces with its LSM.
+6    ``BOOT_COMMITMENT_V1``       The agent extended its boot commitment
                                   into PCR 14.
-9    ``INITRAMFS_LOCK_V1``        The initramfs extended its lock into PCR
+7    ``INITRAMFS_LOCK_V1``        The initramfs extended its lock into PCR
                                   14 before the agent ran.
-10   ``IMA_APPRAISAL``            IMA appraises executables in a blocking
+8    ``IMA_APPRAISAL``            IMA appraises executables in a blocking
                                   mode.
-11   ``BENCH``                    The agent runs with ``--bench``.
-12   ``STRICT_MMAP``              The agent applies this policy key.
-13   ``STRICT_EXEC``              The agent applies this policy key.
-14   ``STRICT_MODULES``           The agent applies this policy key.
-15   ``BLOCK_ANON_EXEC``          The agent applies this policy key.
-16   ``BLOCK_PTRACE``             The agent applies this policy key.
-17   ``EVENTS_LOST``              The kernel left events out of the agent's
+9    ``BENCH``                    The agent runs with ``--bench``.
+10   ``STRICT_MMAP``              The agent applies this policy key.
+11   ``STRICT_EXEC``              The agent applies this policy key.
+12   ``STRICT_MODULES``           The agent applies this policy key.
+13   ``BLOCK_ANON_EXEC``          The agent applies this policy key.
+14   ``BLOCK_PTRACE``             The agent applies this policy key.
+15   ``EVENTS_LOST``              The kernel left events out of the agent's
                                   log.
 ==== ============================ ==========================================
 
-The C names carry the prefix ``LOTA_REPORT_FLAG_``. Bits 12 to 16 are set
+The C names carry the prefix ``LOTA_REPORT_FLAG_``. Bits 10 to 14 are set
 only with ``ENFORCE``.
 
-The verifier refuses a report without bits 8 and 9 with ``pcr_fail``. Bits 4,
-5, 7 and 10 meet the ``require_module_sig``, ``require_lockdown``,
+The verifier refuses a report without bits 6 and 7 with ``pcr_fail``. Bits 2,
+3, 5 and 8 meet the ``require_module_sig``, ``require_lockdown``,
 ``require_enforce`` and ``require_ima_appraisal`` keys of the policy
-(:ghsrc:`policies/README.rst`). Bit 6 meets no key: ``require_secureboot``
-reads the event log. Bits 0, 6, 11 and 12 to 17 are logged and change no
-verdict; bits 1 to 3 are not read.
+(:ghsrc:`policies/README.rst`). Bit 4 meets no key: ``require_secureboot``
+reads the event log. Bits 0, 4, 9 and 10 to 15 are logged and change no
+verdict; bit 1 is not read.
 
 TPM evidence
 ------------
@@ -152,12 +150,11 @@ quote to the report fields it does not sign:
 
 .. code-block:: none
 
-   SHA-256(nonce || flags & ~TPM_QUOTE_OK || kernel_hash || agent_hash ||
+   SHA-256(nonce || flags || kernel_hash || agent_hash ||
            iommu.vendor || iommu.flags || iommu.unit_count ||
            iommu.cmdline_param)
 
-``TPM_QUOTE_OK`` is left out because the agent sets it after the quote
-(:ghsrc:`src/verifier/verify/attest.go`).
+The verifier recomputes it (:ghsrc:`src/verifier/verify/attest.go`).
 
 System measurement
 ------------------

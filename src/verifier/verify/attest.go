@@ -267,18 +267,15 @@ func VerifyPCRDigestParsed(attest *TPMSAttest, pcrValues *[types.PCRCount][types
 // ComputeAttestationBindingNonce returns the quote extraData that binds the
 // report fields the quote signature does not cover:
 //
-//	SHA-256(challengeNonce || signedFlags ||
+//	SHA-256(challengeNonce || flags ||
 //		kernelHash || agentHash || iommuStatus)
 //
-// signedFlags is Header.Flags without FlagTPMQuoteOK, which the agent sets
-// after the quote. A nil report hashes zeros in place of its fields.
+// A nil report hashes zeros in place of its fields.
 func ComputeAttestationBindingNonce(challengeNonce [types.NonceSize]byte, report *types.AttestationReport) [types.NonceSize]byte {
 	var flagsLE [4]byte
-	signedFlags := uint32(0)
 	if report != nil {
-		signedFlags = report.Header.Flags &^ types.FlagTPMQuoteOK
+		binary.LittleEndian.PutUint32(flagsLE[:], report.Header.Flags)
 	}
-	binary.LittleEndian.PutUint32(flagsLE[:], signedFlags)
 
 	h := sha256.New()
 	h.Write(challengeNonce[:])
