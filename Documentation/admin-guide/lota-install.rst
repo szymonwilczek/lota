@@ -591,6 +591,8 @@ check other than the hook library failed.
 
 An unknown option exits 1.
 
+.. _lota-install-what-leaves:
+
 What leaves the machine
 =======================
 

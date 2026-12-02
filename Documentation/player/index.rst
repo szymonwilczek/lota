@@ -32,9 +32,16 @@ your motherboard, that says three things.
   those programs and nothing about the rest.
 * **When the statement stops being valid.** They are short-lived on purpose.
 
-It is not a permanent identifier of you. Each publisher gets its own key on
-your machine, so two publishers cannot compare notes and work out that the two
-PCs are one PC.
+A publisher that runs its own checking server also receives the full record
+the firmware and the boot loader keep as the PC starts. It includes the kernel
+command line, which names your disk by its ID. The full list is in
+:ref:`lota-install-what-leaves`.
+
+The statement is not a permanent identifier of you. Each publisher gets its
+own key on your machine, so the key and its certificate tie your PC to no
+other publisher. What a publisher reads still describes the same PC to every
+publisher, and two that compare it can tell it is one PC.
+``lota-agent --allow-publisher`` says so when you agree to a publisher.
 
 Nothing is sent while you are not playing. LOTA reports to a publisher only
 while a game of theirs is running, and stops when you close it. A PC sitting
