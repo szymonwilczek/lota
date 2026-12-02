@@ -58,7 +58,7 @@ Each connection carries one round (:ghsrc:`src/verifier/server/server.go`).
 #. The verifier sends a 48-byte challenge: a fresh 32-byte nonce, the PCR mask
    and the boot-commitment flag. The mask is the union of the PCRs the active
    policy and every tenant-bound policy pin, with PCR 0, 1, 7, 9 and 14 always
-   set, and PCR 8 when such a policy pins the kernel command line.
+   set, and PCR 8 when such a policy sets ``require_cmdline_policy``.
 #. The client sends its report (:doc:`report-format`). A frame with a foreign
    magic, or a size outside 32 to 562416 bytes, is answered with
    ``report_malformed`` before the body is read. The read timeout covers the
@@ -96,7 +96,7 @@ drops rows, counted (:doc:`store`).
    matches the PCR values in the report.
 #. The report carries an event log whose replay matches each quoted PCR it
    extends. PCR 9 and 14 are left out, and PCR 8 is checked only when the
-   policy pins the kernel command line.
+   policy sets ``require_cmdline_policy``.
 #. The report meets the tenant's policy: PCR pins, kernel and agent hash
    lists, and each ``require_*`` key (:ghsrc:`policies/README.rst`).
 #. The event log holds a quote-authenticated ``SecureBoot`` variable, which
@@ -208,8 +208,11 @@ The result carries one code (:ghsrc:`src/verifier/types/report.go`). The
        not listed.
    * - 20
      - ``cmdline_required``
-     - The policy pins the kernel command line and the measured one does not
-       match.
+     - The policy sets ``require_cmdline_policy`` and a kernel command line
+       measured into PCR 8 carries a denied parameter, or the quoted event
+       log does not prove a kernel command line in PCR 8. A zero PCR 8 that
+       the log never extends passes, as from a boot loader that measures
+       nothing there.
    * - 21
      - ``report_malformed``
      - The report does not parse for a reason other than its version.

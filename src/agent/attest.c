@@ -384,7 +384,6 @@ static int build_attestation_report(const struct verifier_challenge *challenge,
 						     report->system.kernel_hash,
 						     &selected_pcr);
 		if (ret == 0) {
-			report->header.flags |= LOTA_REPORT_FLAG_KERNEL_HASH_OK;
 			lota_dbg(
 				"Kernel measurement digest captured from PCR %d",
 				selected_pcr);
@@ -447,14 +446,13 @@ static int build_attestation_report(const struct verifier_challenge *challenge,
 	{
 		EVP_MD_CTX *md = EVP_MD_CTX_new();
 		unsigned int md_len;
-		uint32_t signed_flags = report->header.flags &
-					~LOTA_REPORT_FLAG_TPM_QUOTE_OK;
-		uint8_t flags_le[sizeof(signed_flags)];
+		uint32_t flags = report->header.flags;
+		uint8_t flags_le[sizeof(flags)];
 
-		flags_le[0] = (uint8_t)(signed_flags);
-		flags_le[1] = (uint8_t)(signed_flags >> 8);
-		flags_le[2] = (uint8_t)(signed_flags >> 16);
-		flags_le[3] = (uint8_t)(signed_flags >> 24);
+		flags_le[0] = (uint8_t)(flags);
+		flags_le[1] = (uint8_t)(flags >> 8);
+		flags_le[2] = (uint8_t)(flags >> 16);
+		flags_le[3] = (uint8_t)(flags >> 24);
 
 		if (!md) {
 			fprintf(stderr, "Failed to allocate EVP_MD_CTX\n");
@@ -558,8 +556,6 @@ static int build_attestation_report(const struct verifier_challenge *challenge,
 				 "cert-backed attestation");
 		}
 	}
-
-	report->header.flags |= LOTA_REPORT_FLAG_TPM_QUOTE_OK;
 
 	ret = 0;
 

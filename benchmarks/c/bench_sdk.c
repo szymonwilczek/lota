@@ -8,10 +8,6 @@
  *   - game-binding hash (SHA-256 over the executable image)
  *   - token serialize (client -> wire)
  *   - token parse (server side, no signature check)
- *
- * TPM-backed paths (GET_TOKEN, quote, ActivateCredential) and the agent IPC
- * round-trip are measured by the L2 macro suite (hyperfine over the swtpm
- * sandbox); see benchmarks/README.rst.
  */
 #include <stdlib.h>
 #include <string.h>

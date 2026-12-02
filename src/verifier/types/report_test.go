@@ -30,7 +30,8 @@ func createTestReportBytes() []byte {
 	offset += 4
 	binary.LittleEndian.PutUint32(buf[offset:], MinReportSize) // report_size
 	offset += 4
-	binary.LittleEndian.PutUint32(buf[offset:], FlagTPMQuoteOK|FlagModuleSig) // flags
+	binary.LittleEndian.PutUint32(buf[offset:],
+		FlagBPFActive|FlagModuleSig) // flags
 	offset += 4
 
 	// TPM Evidence (2860 bytes)
@@ -132,9 +133,10 @@ func TestParseReport_ValidReport(t *testing.T) {
 		if report.Header.ReportSize != MinReportSize {
 			t.Errorf("ReportSize: got %d, want %d", report.Header.ReportSize, MinReportSize)
 		}
-		if report.Header.Flags != (FlagTPMQuoteOK | FlagModuleSig) {
+		want := FlagBPFActive | FlagModuleSig
+		if report.Header.Flags != want {
 			t.Errorf("Flags: got 0x%08X, want 0x%08X",
-				report.Header.Flags, FlagTPMQuoteOK|FlagModuleSig)
+				report.Header.Flags, want)
 		}
 		t.Log("Header parsed correctly")
 	})
@@ -458,17 +460,22 @@ func TestReportFlags(t *testing.T) {
 		name       string
 		flags      uint32
 		iommuOK    bool
-		tpmOK      bool
 		moduleSig  bool
 		lockdown   bool
 		secureBoot bool
 	}{
-		{"AllOff", 0, false, false, false, false, false},
-		{"IOMMUOnly", FlagIOMMUOK, true, false, false, false, false},
-		{"AllSecurityOn", FlagModuleSig | FlagLockdown | FlagSecureBoot, false, false, true, true, true},
+		{"AllOff", 0, false, false, false, false},
+		{"IOMMUOnly", FlagIOMMUOK, true, false, false, false},
 		{
-			"Production", FlagIOMMUOK | FlagTPMQuoteOK | FlagModuleSig | FlagLockdown | FlagSecureBoot,
-			true, true, true, true, true,
+			"AllSecurityOn",
+			FlagModuleSig | FlagLockdown | FlagSecureBoot,
+			false, true, true, true,
+		},
+		{
+			"Production",
+			FlagIOMMUOK | FlagModuleSig | FlagLockdown |
+				FlagSecureBoot,
+			true, true, true, true,
 		},
 	}
 
@@ -476,9 +483,6 @@ func TestReportFlags(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if (tc.flags&FlagIOMMUOK != 0) != tc.iommuOK {
 				t.Errorf("IOMMU flag mismatch")
-			}
-			if (tc.flags&FlagTPMQuoteOK != 0) != tc.tpmOK {
-				t.Errorf("TPM flag mismatch")
 			}
 			if (tc.flags&FlagModuleSig != 0) != tc.moduleSig {
 				t.Errorf("ModuleSig flag mismatch")

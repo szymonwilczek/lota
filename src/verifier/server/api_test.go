@@ -295,7 +295,7 @@ func (d *dummyListener) Addr() net.Addr {
 
 // serverFixtureFlags is the flag set a current agent emits;
 // both PCR14 derivation bits are mandatory on the wire.
-const serverFixtureFlags = types.FlagTPMQuoteOK | types.FlagModuleSig | types.FlagEnforce |
+const serverFixtureFlags = types.FlagModuleSig | types.FlagEnforce |
 	types.FlagBootCommitmentV1 | types.FlagInitramfsLockV1
 
 // serverFixturePCR14 is the only PCR14 a report from buildSignedReport can carry

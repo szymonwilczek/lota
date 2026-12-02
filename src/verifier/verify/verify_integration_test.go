@@ -46,7 +46,7 @@ const (
 // productionFlags is the flag set a current agent emits:
 // both PCR14 derivation bits are mandatory on the wire,
 // so fixture that omits one is a report the verifier must refuse.
-const productionFlags = types.FlagTPMQuoteOK | types.FlagModuleSig | types.FlagEnforce |
+const productionFlags = types.FlagModuleSig | types.FlagEnforce |
 	types.FlagBootCommitmentV1 | types.FlagInitramfsLockV1
 
 // uefiEventLog is the firmware log every fixture report carries:

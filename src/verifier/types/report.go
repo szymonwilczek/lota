@@ -31,36 +31,34 @@ const (
 
 // report flags (see: include/attestation.h)
 const (
-	FlagIOMMUOK      uint32 = 1 << 0
-	FlagTPMQuoteOK   uint32 = 1 << 1
-	FlagKernelHashOK uint32 = 1 << 2
-	FlagBPFActive    uint32 = 1 << 3
-	FlagModuleSig    uint32 = 1 << 4
-	FlagLockdown     uint32 = 1 << 5
-	FlagSecureBoot   uint32 = 1 << 6
-	FlagEnforce      uint32 = 1 << 7
+	FlagIOMMUOK    uint32 = 1 << 0
+	FlagBPFActive  uint32 = 1 << 1
+	FlagModuleSig  uint32 = 1 << 2
+	FlagLockdown   uint32 = 1 << 3
+	FlagSecureBoot uint32 = 1 << 4
+	FlagEnforce    uint32 = 1 << 5
 
 	// FlagBootCommitmentV1 and FlagInitramfsLockV1 name the one PCR 14
 	// derivation the verifier rederives; a report without both is refused.
-	FlagBootCommitmentV1 uint32 = 1 << 8
-	FlagInitramfsLockV1  uint32 = 1 << 9
+	FlagBootCommitmentV1 uint32 = 1 << 6
+	FlagInitramfsLockV1  uint32 = 1 << 7
 
 	// FlagIMAAppraisal is clear on a stock host; a policy may require it.
-	FlagIMAAppraisal uint32 = 1 << 10
+	FlagIMAAppraisal uint32 = 1 << 8
 
-	FlagBench uint32 = 1 << 11
+	FlagBench uint32 = 1 << 9
 
 	// The policy keys the daemon applies, set with FlagEnforce only.
 	// Logged, not a verdict.
-	FlagStrictMmap    uint32 = 1 << 12
-	FlagStrictExec    uint32 = 1 << 13
-	FlagStrictModules uint32 = 1 << 14
-	FlagBlockAnonExec uint32 = 1 << 15
-	FlagBlockPtrace   uint32 = 1 << 16
+	FlagStrictMmap    uint32 = 1 << 10
+	FlagStrictExec    uint32 = 1 << 11
+	FlagStrictModules uint32 = 1 << 12
+	FlagBlockAnonExec uint32 = 1 << 13
+	FlagBlockPtrace   uint32 = 1 << 14
 
 	// FlagEventsLost: the kernel left events out of the daemon's log.
 	// Logged, not a verdict.
-	FlagEventsLost uint32 = 1 << 17
+	FlagEventsLost uint32 = 1 << 15
 )
 
 // challenge capability flags (see: include/attestation.h)

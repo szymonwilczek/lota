@@ -296,6 +296,11 @@ Non-goals
   network.
 * Keeping a local root from the TPM. A relying party tracks the PCR digest
   of each device, bans its identity, and judges play on its server.
+* Resisting a physical attack on the TPM: resetting it, swapping it or
+  probing its bus. A reset module can be fed the measurements of an honest
+  boot while another kernel runs, and its quote verifies. A second module
+  has another EK, so it enrolls as a new device identity, which can be
+  banned like any other.
 * Proving that a running kernel stays honest. A kernel compromised after
   boot produces the same boot measurements and runs under the agent.
 * Measuring anonymous executable memory.

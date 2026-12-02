@@ -25,16 +25,13 @@ struct lota_report_header {
 
 /* Report flags */
 #define LOTA_REPORT_FLAG_IOMMU_OK (1U << 0) /* IOMMU verification passed */
-#define LOTA_REPORT_FLAG_TPM_QUOTE_OK (1U << 1) /* TPM quote succeeded */
-#define LOTA_REPORT_FLAG_KERNEL_HASH_OK \
-	(1U << 2) /* Boot measurement digest captured (kernel-relevant PCR) */
-#define LOTA_REPORT_FLAG_BPF_ACTIVE (1U << 3) /* daemon has its LSM loaded */
-#define LOTA_REPORT_FLAG_MODULE_SIG (1U << 4) /* Kernel enforces module sigs*/
-#define LOTA_REPORT_FLAG_LOCKDOWN (1U << 5) /* Kernel lockdown active */
-#define LOTA_REPORT_FLAG_SECUREBOOT (1U << 6) /* Secure Boot enabled */
-#define LOTA_REPORT_FLAG_ENFORCE (1U << 7) /* daemon enforces with its LSM */
+#define LOTA_REPORT_FLAG_BPF_ACTIVE (1U << 1) /* daemon has its LSM loaded */
+#define LOTA_REPORT_FLAG_MODULE_SIG (1U << 2) /* Kernel enforces module sigs*/
+#define LOTA_REPORT_FLAG_LOCKDOWN (1U << 3) /* Kernel lockdown active */
+#define LOTA_REPORT_FLAG_SECUREBOOT (1U << 4) /* Secure Boot enabled */
+#define LOTA_REPORT_FLAG_ENFORCE (1U << 5) /* daemon enforces with its LSM */
 #define LOTA_REPORT_FLAG_BOOT_COMMITMENT_V1 \
-	(1U << 8) /* PCR14 bound by v1 boot-commitment derivation */
+	(1U << 6) /* PCR14 bound by v1 boot-commitment derivation */
 
 /*
  * verifier_challenge.flags: the PCR 14 derivation the verifier validates.
@@ -52,30 +49,30 @@ struct lota_report_header {
  * The verifier has no other derivation: it refuses a report without both this
  * bit and LOTA_REPORT_FLAG_BOOT_COMMITMENT_V1.
  */
-#define LOTA_REPORT_FLAG_INITRAMFS_LOCK_V1 (1U << 9)
+#define LOTA_REPORT_FLAG_INITRAMFS_LOCK_V1 (1U << 7)
 
 /*
  * IMA is in a blocking mode and the loaded policy has an appraise rule on
  * BPRM_CHECK or with no func=. Clear on a stock host. Policy knob:
  * require_ima_appraisal.
  */
-#define LOTA_REPORT_FLAG_IMA_APPRAISAL (1U << 10)
+#define LOTA_REPORT_FLAG_IMA_APPRAISAL (1U << 8)
 
 /* The daemon runs with --bench. Its policy is the same as without it. */
-#define LOTA_REPORT_FLAG_BENCH (1U << 11)
+#define LOTA_REPORT_FLAG_BENCH (1U << 9)
 
 /*
  * The policy keys the daemon applies. Set with LOTA_REPORT_FLAG_ENFORCE only:
  * a key the mode leaves inert is reported off.
  */
-#define LOTA_REPORT_FLAG_STRICT_MMAP (1U << 12)
-#define LOTA_REPORT_FLAG_STRICT_EXEC (1U << 13)
-#define LOTA_REPORT_FLAG_STRICT_MODULES (1U << 14)
-#define LOTA_REPORT_FLAG_BLOCK_ANON_EXEC (1U << 15)
-#define LOTA_REPORT_FLAG_BLOCK_PTRACE (1U << 16)
+#define LOTA_REPORT_FLAG_STRICT_MMAP (1U << 10)
+#define LOTA_REPORT_FLAG_STRICT_EXEC (1U << 11)
+#define LOTA_REPORT_FLAG_STRICT_MODULES (1U << 12)
+#define LOTA_REPORT_FLAG_BLOCK_ANON_EXEC (1U << 13)
+#define LOTA_REPORT_FLAG_BLOCK_PTRACE (1U << 14)
 
 /* The kernel left events out of the daemon's log. Enforcement is unaffected. */
-#define LOTA_REPORT_FLAG_EVENTS_LOST (1U << 17)
+#define LOTA_REPORT_FLAG_EVENTS_LOST (1U << 15)
 
 /* Largest TPMS_ATTEST the agent accepts from TPM2_Quote. */
 #define LOTA_MAX_ATTEST_SIZE 1024

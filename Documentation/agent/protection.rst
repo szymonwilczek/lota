@@ -60,8 +60,8 @@ From outside the instance:
 Inside the instance every signal and ``ptrace`` access passes: a
 ``wineserver`` drives the processes it hosts with signals. A signal whose
 default writes a core file and that the process does not handle ends the
-whole process group with ``SIGKILL`` (``tp_btf/signal_deliver``), so no
-core file is written.
+whole process, every thread of it, with ``SIGKILL``
+(``tp_btf/signal_deliver``), so no core file is written.
 
 In ``enforce`` mode, ``strict_mmap`` and ``block_anon_exec``
 (:doc:`configuration`) refuse executable mappings of a protected process
