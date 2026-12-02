@@ -12,6 +12,11 @@ meet, and the script that meets them on a development host.
 Host checks
 ===========
 
+The daemon records whether Secure Boot is on but refuses no host without it.
+A supported host runs with it on (:doc:`../platform-support`), and a verifier
+policy that sets ``require_secureboot`` refuses a host whose event log does not
+prove it on.
+
 .. list-table::
    :header-rows: 1
    :widths: 30 35 35
