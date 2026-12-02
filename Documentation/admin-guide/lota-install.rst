@@ -614,8 +614,8 @@ machine. Each attestation report to a verifier carries
 * the ESRT system firmware entry, or a mark that the platform has none;
 * the shim MOK list, empty when it cannot be read.
 
-The attestation CA receives the endorsement key certificate during
-enrollment.
+The attestation CA receives the endorsement key certificate at enrollment
+and at each renewal of the AIK certificate.
 
 Probes and agent gates
 ======================

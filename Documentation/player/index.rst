@@ -43,9 +43,16 @@ other publisher. What a publisher reads still describes the same PC to every
 publisher, and two that compare it can tell it is one PC.
 ``lota-agent --allow-publisher`` says so when you agree to a publisher.
 
-Nothing is sent while you are not playing. LOTA reports to a publisher only
-while a game of theirs is running, and stops when you close it. A PC sitting
-at the desktop with LOTA installed reports to nobody.
+A publisher added as on this page gets reports only while a game of theirs is
+running, and they stop when you close it. One added with ``--reporting
+continuous`` and a checking server gets them all the time, and so does one
+``lota-install`` adds with ``--verifier``. One with no checking server gets
+none.
+Apart from reports, the PC talks to the publisher's certificate authority on
+its own: after you agree to the publisher, to renew its certificate when a
+third of the certificate's life is left, and to get a new one when the chip no
+longer holds the key the old one names. Each exchange carries the chip's own
+certificate and no report.
 
 You can remove it at any time; :ref:`the last section <player-removing>` says
 how.
@@ -368,9 +375,10 @@ Is it actually working?
 =======================
 
 After the install, and before you have played anything, your PC will say it is
-**not attested**, and that is correct. LOTA reports to a publisher only while
-one of their games is running. A PC at the desktop reports to nobody -- that
-is the privacy property from the top of this page, not a broken install.
+**not attested**, and that is correct. A publisher added as on this page gets
+reports only while one of their games is running, so a PC at the desktop
+reports to nobody -- that is the privacy property from the top of this page,
+not a broken install.
 
 So the check has two halves.
 
