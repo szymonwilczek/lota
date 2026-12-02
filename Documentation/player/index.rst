@@ -435,7 +435,14 @@ and defaults to not doing it. A paused PC boots and works normally; the agent
 just refuses to run until the restart, so nothing else takes over the machine
 in the meantime.
 
-**Removing** it is the ordinary uninstall::
+**Removing** it is the ordinary uninstall. If you also mean to remove
+``/var/lib/lota`` (below), first run this for each publisher ``sudo lota-agent
+--list-publishers`` shows: it frees the slot the publisher's key takes in the
+chip::
+
+    sudo lota-agent --forget-publisher <ID>
+
+Then::
 
     sudo dnf remove lota-agent
 
@@ -443,15 +450,17 @@ The boot parameters the installer added stay behind. They are standard kernel
 settings, they harm nothing on their own, and editing them out is a separate
 job you can leave alone.
 
-So does the key material. The per-publisher keys under ``/var/lib/lota``
-belong to this PC rather than to the package, which is why a reinstall picks
-up where the last one left off instead of asking the chip for new ones.
-Removing them is a separate command::
+So does ``/var/lib/lota``. It holds the consent you gave each publisher and
+the certificate each one issued, which is why a reinstall picks up where the
+last one left off. Removing it is a separate command::
 
     sudo rm -rf /var/lib/lota
 
-That one is final. The next install starts from nothing, and a publisher who
-had recognised this PC sees a PC it has never met.
+That one is final for your consents and certificates: each publisher has to
+be agreed to again. It does not make the PC new to a publisher. A publisher
+knows this PC by the security chip on its motherboard, which no command here
+changes, so once you agree again it recognises the same PC, and a ban it
+placed on this PC still applies.
 
 Where to next
 =============

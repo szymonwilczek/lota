@@ -145,7 +145,7 @@ contents:
     type: dir
     file_info:
       mode: 0755
-  # agent state; the files inside are machine identity, unowned, kept on removal
+  # agent state; the files inside are unowned, kept on removal
   - dst: /var/lib/lota
     type: dir
     file_info:
