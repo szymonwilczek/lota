@@ -252,7 +252,7 @@ fi
 %{_datadir}/lota/selinux/lota.if
 %dir %{_datadir}/lota/systemd
 %{_datadir}/lota/systemd/10-xdg-runtime.conf.example
-# agent state; the files inside are machine identity, unowned, kept on removal
+# agent state; the files inside are unowned, kept on removal
 %dir %attr(0700,root,root) %{_sharedstatedir}/lota
 %dir %attr(0700,root,root) %{_sharedstatedir}/lota/profiles
 

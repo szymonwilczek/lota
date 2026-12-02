@@ -1232,8 +1232,9 @@ static enum stage_state st_enroll_probe(struct install_ctx *ctx, char *note,
 	if (rc == -EINVAL) {
 		snprintf(note, cap,
 			 "No attestation CA named, so nothing to enroll with "
-			 "yet. The agent enrolls with each publisher the first "
-			 "time a title asks for one. With --ca-server and "
+			 "here. The agent enrolls with each publisher added "
+			 "with lota-agent --add-publisher once it is agreed "
+			 "to with --allow-publisher. With --ca-server and "
 			 "--ca-cert it enrolls here.");
 		return STAGE_DONE;
 	}
@@ -1290,8 +1291,8 @@ static enum stage_state st_enroll_probe(struct install_ctx *ctx, char *note,
 	if (!ctx->opts.ca_server) {
 		snprintf(note, cap,
 			 "A CA trust anchor was given but no --ca-server to "
-			 "enroll against. Pass both, or neither and let the "
-			 "agent enroll when a title first asks.");
+			 "enroll against. Pass both, or neither and add the "
+			 "publisher later with lota-agent --add-publisher.");
 		return STAGE_BLOCKED;
 	}
 	snprintf(note, cap,
@@ -1486,9 +1487,9 @@ const char install_telemetry_summary[] =
 	"including the kernel command line, which carries disk UUIDs)\n"
 	"  - ESRT system firmware entry, or a mark that the platform has none\n"
 	"  - Shim MOK list, empty when it cannot be read\n"
-	"During enrollment only, the attestation CA (never the verifier) "
-	"additionally receives the TPM's EK certificate to prove the TPM "
-	"is genuine.\n"
+	"At enrollment and at each certificate renewal, the attestation CA "
+	"(never the verifier) additionally receives the TPM's EK "
+	"certificate to prove the TPM is genuine.\n"
 	"No file contents, no browsing or account data leave this "
 	"machine.";
 
@@ -1517,12 +1518,28 @@ enum stage_state install_selfcheck_probe(struct install_ctx *ctx, char *note,
 
 	rc = enroll_profile(ctx, &paths);
 	if (rc == -EINVAL) {
-		snprintf(note, cap,
-			 "Ready: floor satisfied, service running, and no "
-			 "publisher named yet - the "
-			 "certificate arrives when a title first asks. The "
-			 "attestation round-trip runs during an install; this "
-			 "report performs nothing.");
+		int n = probe_conf_profile_count(PATH_LOTA_CONF);
+
+		if (n < 0 && n != -ENOENT) {
+			snprintf(note, cap, "Not ready: %s is not readable: %s",
+				 PATH_LOTA_CONF, strerror(-n));
+			return STAGE_PENDING;
+		}
+		if (n > 0)
+			snprintf(note, cap,
+				 "Ready: floor satisfied, service running, "
+				 "%d publisher%s configured - lota-agent "
+				 "--list-publishers shows each. The "
+				 "attestation round-trip runs during an "
+				 "install; this report performs nothing.",
+				 n, n == 1 ? "" : "s");
+		else
+			snprintf(note, cap,
+				 "Ready: floor satisfied, service running, "
+				 "and no publisher added yet - add one with "
+				 "lota-agent --add-publisher. The attestation "
+				 "round-trip runs during an install; this "
+				 "report performs nothing.");
 		return STAGE_DONE;
 	}
 	if (rc == 0)
@@ -1578,8 +1595,14 @@ int install_self_check(struct install_ctx *ctx)
 
 	rc_cert = enroll_profile(ctx, &paths);
 	if (rc_cert == -EINVAL) {
-		ui_kv(&ctx->ui, "AIK certificate",
-		      "None yet (enrolled when a title first asks)");
+		int n = probe_conf_profile_count(PATH_LOTA_CONF);
+		const char *row = "None yet (no publisher added)";
+
+		if (n > 0)
+			row = "Per publisher (lota-agent --list-publishers)";
+		else if (n < 0 && n != -ENOENT)
+			row = "Unknown (lota.conf NOT readable)";
+		ui_kv(&ctx->ui, "AIK certificate", row);
 		goto after_cert;
 	}
 	if (rc_cert == 0)
@@ -1793,9 +1816,8 @@ void install_reboot_note(char *buf, size_t cap, const struct install_ctx *ctx)
 	buf[0] = '\0';
 	if (nc) {
 		stage_list(list, sizeof(list), changed, nc);
-		used = (size_t)snprintf(buf, cap,
-					"This run changed the boot chain: %s.",
-					list);
+		used = (size_t)snprintf(
+			buf, cap, "This run changed the boot chain: %s.", list);
 	}
 	if (nw && used < cap) {
 		stage_list(list, sizeof(list), waits, nw);
@@ -1959,13 +1981,18 @@ const struct stage install_stages[] = {
 			"TPM proves to a publisher's CA that it is a genuine "
 			"hardware TPM (credential activation) and receives a "
 			"short-lived certificate for its attestation key.\n"
-			"The CA sees the TPM's endorsement key certificate once, during "
-			"this step.\nGame servers only ever see a pseudonym.\n"
-			"Each publisher gets its own key and certificate, under "
+			"The CA sees the TPM's endorsement key certificate at "
+			"enrollment, at each certificate renewal, and again "
+			"when the TPM no longer holds the key the certificate "
+			"names.\n"
+			"Game servers only ever see a pseudonym.\n"
+			"Each publisher gets its own key, held in the TPM, and "
+			"its certificate is kept under "
 			"/var/lib/lota/profiles/.\n"
-			"Naming a CA here enrolls with it now; naming none leaves it "
-			"to the agent, which enrolls the first time a title asks for "
-			"a publisher.",
+			"Naming a CA here enrolls with it now; naming none "
+			"leaves it to the agent, which enrolls with each "
+			"publisher added with lota-agent --add-publisher once "
+			"it is agreed to with --allow-publisher.",
 		.probe = st_enroll_probe,
 		.apply = st_enroll_apply,
 	},

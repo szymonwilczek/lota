@@ -32,13 +32,27 @@ your motherboard, that says three things.
   those programs and nothing about the rest.
 * **When the statement stops being valid.** They are short-lived on purpose.
 
-It is not a permanent identifier of you. Each publisher gets its own key on
-your machine, so two publishers cannot compare notes and work out that the two
-PCs are one PC.
+A publisher that runs its own checking server also receives the full record
+the firmware and the boot loader keep as the PC starts. It includes the kernel
+command line, which names your disk by its ID. The full list is in
+:ref:`lota-install-what-leaves`.
 
-Nothing is sent while you are not playing. LOTA reports to a publisher only
-while a game of theirs is running, and stops when you close it. A PC sitting
-at the desktop with LOTA installed reports to nobody.
+The statement is not a permanent identifier of you. Each publisher gets its
+own key on your machine, so the key and its certificate tie your PC to no
+other publisher. What a publisher reads still describes the same PC to every
+publisher, and two that compare it can tell it is one PC.
+``lota-agent --allow-publisher`` says so when you agree to a publisher.
+
+A publisher added as on this page gets reports only while a game of theirs is
+running, and they stop when you close it. One added with ``--reporting
+continuous`` and a checking server gets them all the time, and so does one
+``lota-install`` adds with ``--verifier``. One with no checking server gets
+none.
+Apart from reports, the PC talks to the publisher's certificate authority on
+its own: after you agree to the publisher, to renew its certificate when a
+third of the certificate's life is left, and to get a new one when the chip no
+longer holds the key the old one names. Each exchange carries the chip's own
+certificate and no report.
 
 You can remove it at any time; :ref:`the last section <player-removing>` says
 how.
@@ -174,9 +188,9 @@ It prints every step and what it found::
     [...]
     [lota-install] stage 12/12: Self-check & summary
     [lota-install]   already satisfied: Self-check & summary - Ready: floor
-        satisfied, service running, and no publisher named yet - the
-        certificate arrives when a title first asks. The attestation
-        round-trip runs during an install; this report performs nothing.
+        satisfied, service running, and no publisher added yet - add one
+        with lota-agent --add-publisher. The attestation round-trip runs
+        during an install; this report performs nothing.
 
     0 of 12 stages need work.
 
@@ -185,8 +199,36 @@ wrapped to fit this page.)
 
 **"0 of 12 stages need work" is the finish line.** Your PC is installed.
 
-Note what the last line says: *no publisher named yet*. That is expected, and
-the next section explains it.
+Note what the last line says: *no publisher added yet*. That is expected,
+and the next section adds one.
+
+Adding a publisher
+==================
+
+The publisher of a game is the company that checks your PC, and LOTA answers
+only to publishers you add. The publisher gives you the address of its
+certificate authority, a certificate file and, if it runs its own checking
+server, that server's address. Put the file under ``/etc/lota/``, where the
+service can read it, and add the publisher::
+
+    sudo cp publisher-ca.pem /etc/lota/
+    sudo lota-agent --add-publisher ca.example \
+        --ca-cert /etc/lota/publisher-ca.pem --server verifier.example
+
+Leave out ``--server`` when the publisher names no checking server. The
+command prints the publisher's ID and the two commands to run next. The first
+records that you agree to answer to this publisher, and says what it will
+see::
+
+    sudo lota-agent --allow-publisher <ID>
+
+The second lets the running service pick the publisher up::
+
+    sudo systemctl try-reload-or-restart lota-agent lota-attest
+
+LOTA does not enrol with a publisher before you agree. A game of theirs that
+asks first is told that your consent is missing, and you give it with the
+command above.
 
 .. _player-when-it-stops:
 
@@ -333,9 +375,10 @@ Is it actually working?
 =======================
 
 After the install, and before you have played anything, your PC will say it is
-**not attested**, and that is correct. LOTA reports to a publisher only while
-one of their games is running. A PC at the desktop reports to nobody -- that
-is the privacy property from the top of this page, not a broken install.
+**not attested**, and that is correct. A publisher added as on this page gets
+reports only while one of their games is running, so a PC at the desktop
+reports to nobody -- that is the privacy property from the top of this page,
+not a broken install.
 
 So the check has two halves.
 
@@ -435,7 +478,14 @@ and defaults to not doing it. A paused PC boots and works normally; the agent
 just refuses to run until the restart, so nothing else takes over the machine
 in the meantime.
 
-**Removing** it is the ordinary uninstall::
+**Removing** it is the ordinary uninstall. If you also mean to remove
+``/var/lib/lota`` (below), first run this for each publisher ``sudo lota-agent
+--list-publishers`` shows: it frees the slot the publisher's key takes in the
+chip::
+
+    sudo lota-agent --forget-publisher <ID>
+
+Then::
 
     sudo dnf remove lota-agent
 
@@ -443,15 +493,17 @@ The boot parameters the installer added stay behind. They are standard kernel
 settings, they harm nothing on their own, and editing them out is a separate
 job you can leave alone.
 
-So does the key material. The per-publisher keys under ``/var/lib/lota``
-belong to this PC rather than to the package, which is why a reinstall picks
-up where the last one left off instead of asking the chip for new ones.
-Removing them is a separate command::
+So does ``/var/lib/lota``. It holds the consent you gave each publisher and
+the certificate each one issued, which is why a reinstall picks up where the
+last one left off. Removing it is a separate command::
 
     sudo rm -rf /var/lib/lota
 
-That one is final. The next install starts from nothing, and a publisher who
-had recognised this PC sees a PC it has never met.
+That one is final for your consents and certificates: each publisher has to
+be agreed to again. It does not make the PC new to a publisher. A publisher
+knows this PC by the security chip on its motherboard, which no command here
+changes, so once you agree again it recognises the same PC, and a ban it
+placed on this PC still applies.
 
 Where to next
 =============
