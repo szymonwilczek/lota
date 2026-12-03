@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1148,12 +1149,64 @@ enum stage_state probe_agent_service_stage(const struct probe_service_state *s,
 	return STAGE_DONE;
 }
 
+int probe_iommu_table_at(const char *root)
+{
+	char path[PATH_MAX];
+	struct stat sb;
+
+	if (!root)
+		root = "";
+	snprintf(path, sizeof(path), "%s/sys/firmware/acpi/tables/DMAR", root);
+	if (stat(path, &sb) == 0)
+		return PROBE_IOMMU_TABLE_DMAR;
+	snprintf(path, sizeof(path), "%s/sys/firmware/acpi/tables/IVRS", root);
+	if (stat(path, &sb) == 0)
+		return PROBE_IOMMU_TABLE_IVRS;
+	return PROBE_IOMMU_TABLE_NONE;
+}
+
+int probe_cmdline_iommu_ok(const struct probe_floor *st, const char *args)
+{
+	static const char *const off[] = { PROBE_IOMMU_OFF_ARGS };
+
+	if (!st->iommu_off)
+		return 1;
+	for (size_t i = 0; i < sizeof(off) / sizeof(off[0]); i++)
+		if (probe_cmdline_has_token(args, off[i]))
+			return 0;
+	return st->iommu_table != PROBE_IOMMU_TABLE_DMAR ||
+	       probe_cmdline_has_token(args, "intel_iommu=on");
+}
+
+int probe_floor_complete(const struct probe_floor *st)
+{
+	return st && st->ima_ok && st->sig_ok && st->lockdown_ok &&
+	       !st->iommu_off;
+}
+
 enum stage_state probe_cmdline_next_boot_stage(const struct probe_floor *st,
 					       const char *args, char *note,
 					       size_t cap)
 {
 	if (!st || !note)
 		return STAGE_ERROR;
+	if (st->iommu_off && st->iommu_table == PROBE_IOMMU_TABLE_NONE) {
+		snprintf(note, cap,
+			 "The booted kernel remaps no DMA through an IOMMU, "
+			 "and the firmware describes none to it. Turn on the "
+			 "IOMMU (Intel VT-d or AMD-Vi) in the firmware setup, "
+			 "then run the installer again.");
+		return STAGE_BLOCKED;
+	}
+	if (st->iommu_tried) {
+		snprintf(note, cap,
+			 "The booted kernel carries the IOMMU arguments and "
+			 "still remaps no DMA through an IOMMU: no group in "
+			 "/sys/kernel/iommu_groups translates DMA. Check the "
+			 "IOMMU (Intel VT-d or AMD-Vi) in the firmware setup, "
+			 "then run the installer again.");
+		return STAGE_BLOCKED;
+	}
 	if (args) {
 		int ima_cfg = !st->ima_built || probe_cmdline_ima_ok(args) == 0;
 		int sig_cfg =
@@ -1162,6 +1215,7 @@ enum stage_state probe_cmdline_next_boot_stage(const struct probe_floor *st,
 		int lock_cfg =
 			st->lockdown_ok ||
 			probe_cmdline_has_token(args, "lockdown=integrity");
+		int iommu_cfg = probe_cmdline_iommu_ok(st, args);
 
 		if (ima_cfg && !st->ima_ok && st->appraises) {
 			snprintf(
@@ -1172,17 +1226,18 @@ enum stage_state probe_cmdline_next_boot_stage(const struct probe_floor *st,
 				"boot would refuse each file they reach "
 				"without a valid signature or hash. Keep the "
 				"booted ima_appraise= mode on it until they "
-				"carry one.%s%s%s%s",
-				sig_cfg && lock_cfg ?
+				"carry one.%s%s%s%s%s",
+				sig_cfg && lock_cfg && iommu_cfg ?
 					"" :
 					" Once it is kept, rerunning the "
 					"installer adds:",
 				sig_cfg ? "" : " module.sig_enforce=1",
 				lock_cfg ? "" : " lockdown=integrity",
-				sig_cfg && lock_cfg ? "" : ".");
+				iommu_cfg ? "" : " IOMMU DMA remapping",
+				sig_cfg && lock_cfg && iommu_cfg ? "" : ".");
 			return STAGE_BLOCKED;
 		}
-		if (ima_cfg && sig_cfg && lock_cfg) {
+		if (ima_cfg && sig_cfg && lock_cfg && iommu_cfg) {
 			snprintf(note, cap,
 				 "kernel cmdline is configured. "
 				 "The floor takes effect on the "
@@ -1191,7 +1246,8 @@ enum stage_state probe_cmdline_next_boot_stage(const struct probe_floor *st,
 		}
 	}
 
-	if (!st->ima_ok && st->appraises && st->sig_ok && st->lockdown_ok) {
+	if (!st->ima_ok && st->appraises && st->sig_ok && st->lockdown_ok &&
+	    !st->iommu_off) {
 		snprintf(note, cap,
 			 "The loaded IMA policy has appraise rules, or cannot "
 			 "be read, and the booted mode refuses nothing they "
@@ -1202,10 +1258,11 @@ enum stage_state probe_cmdline_next_boot_stage(const struct probe_floor *st,
 		return STAGE_BLOCKED;
 	}
 
-	snprintf(note, cap, "Booted kernel lacks:%s%s%s%s",
+	snprintf(note, cap, "Booted kernel lacks:%s%s%s%s%s",
 		 st->ima_ok ? "" : " ima_appraise",
 		 st->sig_ok ? "" : " module.sig_enforce",
 		 st->lockdown_ok ? "" : " lockdown",
+		 st->iommu_off ? " IOMMU DMA remapping" : "",
 		 !st->ima_ok && st->appraises ?
 			 " (ima_appraise=enforce is not added: the loaded "
 			 "IMA policy has appraise rules, or cannot be read)" :

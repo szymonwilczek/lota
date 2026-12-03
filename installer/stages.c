@@ -20,7 +20,9 @@
 #include "run.h"
 #include "ui.h"
 #include "../include/lota_secure_boot.h"
+#include "../include/iommu_types.h"
 #include "../src/agent/config.h"
+#include "../src/agent/iommu.h"
 #include "../src/agent/io_utils.h"
 #include "../src/agent/policy_pubkey.h"
 #include "../src/agent/profile.h"
@@ -728,6 +730,14 @@ static void booted_floor(struct probe_floor *st)
 	st->lockdown_ok = probe_lockdown_restrictive() == 0;
 	st->appraised = st->ima_built && booted_ima_appraised();
 	st->appraises = probe_ima_policy_appraises(PROBE_IMA_POLICY_PATH) != 0;
+	/* the remapping the verifier's require_iommu asks for */
+	{
+		struct iommu_status iommu;
+
+		st->iommu_off = !iommu_verify_full(&iommu);
+	}
+	st->iommu_table = probe_iommu_table_at(NULL);
+	st->iommu_tried = st->iommu_off && probe_cmdline_iommu_ok(st, cmdline);
 }
 
 static enum stage_state st_cmdline_probe(struct install_ctx *ctx, char *note,
@@ -739,18 +749,19 @@ static enum stage_state st_cmdline_probe(struct install_ctx *ctx, char *note,
 	(void)ctx;
 
 	booted_floor(&st);
-	if (!st.ima_built && st.sig_ok && st.lockdown_ok) {
+	if (!st.ima_built && st.sig_ok && st.lockdown_ok && !st.iommu_off) {
 		snprintf(note, cap,
 			 "Booted kernel has no IMA appraisal, so no "
 			 "ima_appraise= mode applies, and carries signed "
-			 "modules and lockdown.");
+			 "modules, lockdown and IOMMU DMA remapping.");
 		return STAGE_DONE;
 	}
-	if (st.ima_ok && st.sig_ok && st.lockdown_ok) {
+	if (st.ima_ok && st.sig_ok && st.lockdown_ok && !st.iommu_off) {
 		snprintf(note, cap,
 			 "Booted kernel appraises in a blocking mode%s, and "
-			 "carries signed modules and lockdown. The rules that "
-			 "mode applies to are the next stage.",
+			 "carries signed modules, lockdown and IOMMU DMA "
+			 "remapping. The rules that mode applies to are the "
+			 "next stage.",
 			 st.secureboot ? " (its own built-in one: Secure Boot "
 					 "makes the kernel ignore "
 					 "ima_appraise=)" :
@@ -763,10 +774,34 @@ static enum stage_state st_cmdline_probe(struct install_ctx *ctx, char *note,
 		note, cap);
 }
 
+/* the default entry's arguments that keep the IOMMU off, into @out */
+static void iommu_off_args(char *out, size_t cap)
+{
+	static const char *const off[] = { PROBE_IOMMU_OFF_ARGS };
+	char current[4096];
+	size_t used = 0;
+
+	out[0] = '\0';
+	if (grubby_default_args(current, sizeof(current)) < 0)
+		return;
+	for (size_t i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
+		int n;
+
+		if (!probe_cmdline_has_token(current, off[i]))
+			continue;
+		n = snprintf(out + used, cap - used, "%s%s", used ? " " : "",
+			     off[i]);
+		if (n < 0 || (size_t)n >= cap - used)
+			break;
+		used += (size_t)n;
+	}
+}
+
 static int st_cmdline_apply(struct install_ctx *ctx)
 {
 	struct probe_floor st;
 	char args[256] = "";
+	char off[128] = "";
 	int rc;
 
 	booted_floor(&st);
@@ -777,6 +812,24 @@ static int st_cmdline_apply(struct install_ctx *ctx)
 		strcat(args, "module.sig_enforce=1 ");
 	if (!st.lockdown_ok)
 		strcat(args, "lockdown=integrity ");
+	if (st.iommu_off && st.iommu_table == PROBE_IOMMU_TABLE_DMAR)
+		strcat(args, "intel_iommu=on ");
+	if (st.iommu_off)
+		iommu_off_args(off, sizeof(off));
+
+	if (off[0]) {
+		const char *const argv[] = { "grubby", "--update-kernel=ALL",
+					     "--remove-args", off, NULL };
+
+		rc = run_cmd(&ctx->ui,
+			     "Removing kernel parameters that keep the IOMMU "
+			     "off (grubby)",
+			     argv);
+		if (rc != 0)
+			return rc > 0 ? -EIO : rc;
+		ctx->reboot_needed = 1;
+		boot_changed_by(ctx, st_cmdline_apply);
+	}
 	if (args[0] == '\0')
 		return 0;
 	args[strlen(args) - 1] = '\0';
@@ -786,7 +839,7 @@ static int st_cmdline_apply(struct install_ctx *ctx)
 					     "--args", args, NULL };
 
 		rc = run_cmd(&ctx->ui,
-			     "Adding kernel integrity parameters "
+			     "Adding kernel floor parameters "
 			     "(grubby)",
 			     argv);
 	}
@@ -1502,11 +1555,11 @@ enum stage_state install_selfcheck_probe(struct install_ctx *ctx, char *note,
 	int rc;
 
 	booted_floor(&st);
-	if (!(st.ima_ok && st.sig_ok && st.lockdown_ok)) {
+	if (!probe_floor_complete(&st)) {
 		snprintf(note, cap,
-			 "Not ready: the kernel integrity floor is not "
-			 "satisfied, so the self-check would fail. The floor "
-			 "stages above say which part of it.");
+			 "Not ready: the kernel integrity floor or IOMMU DMA "
+			 "remapping is missing, so the self-check would fail. "
+			 "The floor stages above say which part of it.");
 		return STAGE_PENDING;
 	}
 	if (!agent_service_active()) {
@@ -1587,6 +1640,10 @@ int install_self_check(struct install_ctx *ctx)
 		if (!floor_ok)
 			ok = 0;
 	}
+	ui_kv(&ctx->ui, "IOMMU DMA remapping",
+	      st.iommu_off ? "NOT active" : "Active");
+	if (!probe_floor_complete(&st))
+		ok = 0;
 
 	ui_kv(&ctx->ui, "agent service",
 	      agent_service_active() ? "Active" : "NOT active");
@@ -1910,10 +1967,14 @@ const struct stage install_stages[] = {
 			"without it the agent starts with a warning. "
 			"This step appends the missing parameters to the boot "
 			"entries via grubby, ima_appraise=enforce only while "
-			"the loaded IMA policy has no appraise rule. They "
-			"appear in /etc/default/grub and take effect on the "
-			"next boot. "
-			"Removing them restores the previous behaviour.",
+			"the loaded IMA policy has no appraise rule. A "
+			"verifier with require_iommu refuses a host whose "
+			"IOMMU remaps no DMA: with the IOMMU off, this step "
+			"adds intel_iommu=on on Intel and removes iommu=off, "
+			"iommu=pt, iommu.passthrough=1 and amd_iommu=off. The "
+			"changes appear in /etc/default/grub and take effect "
+			"on the next boot. "
+			"Undoing them restores the previous behaviour.",
 		.probe = st_cmdline_probe,
 		.apply = st_cmdline_apply,
 		.boot_path = 1,
