@@ -96,7 +96,7 @@ struct {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, 25);
+	__uint(max_entries, 26);
 	__type(key, u32);
 	__type(value, u64);
 } stats SEC(".maps");
@@ -141,6 +141,7 @@ struct {
 #define STAT_INSTANCE_ACTORS_LOST \
 	23 /* reach into an instance socket unrecorded */
 #define STAT_INSTANCE_STOPS_LOST 24 /* stop of an instance thread unrecorded */
+#define STAT_TRUSTED_WRITE_BLOCKED 25 /* write refused to a trusted library */
 
 /* a window per event type, so a flooding type spends only its own */
 struct event_budget_window {
@@ -1428,15 +1429,15 @@ static __always_inline void report_blocked_kill_guard(const char *what, u32 len)
 	inc_stat(STAT_EVENTS_SENT);
 }
 
-static __always_inline void report_blocked_mapped_write(struct dentry *dentry)
+static __always_inline void report_blocked_write(struct dentry *dentry,
+						 u32 type, u32 stat)
 {
 	struct lota_exec_event *event;
 	const unsigned char *name = NULL;
 
-	inc_stat(STAT_MAPPED_WRITE_BLOCKED);
+	inc_stat(stat);
 
-	if (!should_emit_event(LOTA_MODE_ENFORCE, 1,
-			       LOTA_EVENT_MAPPED_WRITE_BLOCKED))
+	if (!should_emit_event(LOTA_MODE_ENFORCE, 1, type))
 		return;
 
 	event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
@@ -1447,7 +1448,7 @@ static __always_inline void report_blocked_mapped_write(struct dentry *dentry)
 
 	__builtin_memset(event, 0, sizeof(*event));
 	event->timestamp_ns = bpf_ktime_get_ns();
-	event->event_type = LOTA_EVENT_MAPPED_WRITE_BLOCKED;
+	event->event_type = type;
 	event->tgid = bpf_get_current_pid_tgid() >> 32;
 	event->pid = bpf_get_current_pid_tgid() & 0xFFFFFFFF;
 	event->uid = (u32)(bpf_get_current_uid_gid() & 0xFFFFFFFF);
@@ -1526,7 +1527,9 @@ int BPF_PROG(lota_file_open, struct file *file, int ret)
 	/* a pinned library is unwritable like a running executable */
 	if (is_write_open_flags(BPF_CORE_READ(file, f_flags)) &&
 	    is_mapped_exec_guarded(file)) {
-		report_blocked_mapped_write(BPF_CORE_READ(file, f_path.dentry));
+		report_blocked_write(BPF_CORE_READ(file, f_path.dentry),
+				     LOTA_EVENT_MAPPED_WRITE_BLOCKED,
+				     STAT_MAPPED_WRITE_BLOCKED);
 		return -EPERM;
 	}
 
@@ -1544,6 +1547,9 @@ int BPF_PROG(lota_file_open, struct file *file, int ret)
 	if (!is_write_open_flags(flags))
 		return 0;
 
+	report_blocked_write(BPF_CORE_READ(file, f_path.dentry),
+			     LOTA_EVENT_TRUSTED_WRITE_BLOCKED,
+			     STAT_TRUSTED_WRITE_BLOCKED);
 	return -EPERM;
 }
 
@@ -1572,15 +1578,18 @@ int BPF_PROG(lota_path_truncate, const struct path *path, int ret)
 
 	inode = BPF_CORE_READ(dentry, d_inode);
 	if (is_inode_mapped_exec_guarded(inode)) {
-		report_blocked_mapped_write(dentry);
+		report_blocked_write(dentry, LOTA_EVENT_MAPPED_WRITE_BLOCKED,
+				     STAT_MAPPED_WRITE_BLOCKED);
 		return -EPERM;
 	}
 
-	if (get_mode() == LOTA_MODE_ENFORCE &&
-	    get_config(LOTA_CFG_STRICT_MMAP) && is_trusted_inode(inode))
-		return -EPERM;
+	if (get_mode() != LOTA_MODE_ENFORCE ||
+	    !get_config(LOTA_CFG_STRICT_MMAP) || !is_trusted_inode(inode))
+		return 0;
 
-	return 0;
+	report_blocked_write(dentry, LOTA_EVENT_TRUSTED_WRITE_BLOCKED,
+			     STAT_TRUSTED_WRITE_BLOCKED);
+	return -EPERM;
 }
 
 /* =====================================================================

@@ -1465,7 +1465,9 @@ $(BUILD_DIR)/test_enroll_state: $(AGENT_DIR)/enroll_state.c
 $(BUILD_DIR)/test_enroll_status: $(AGENT_DIR)/enroll.c
 $(BUILD_DIR)/test_enroll_wire: $(AGENT_DIR)/enroll.c
 $(BUILD_DIR)/test_esrt: $(AGENT_DIR)/esrt.c $(AGENT_DIR)/moklist.c
-$(BUILD_DIR)/test_event_budget: $(INC_DIR)/lota_event_budget.h
+$(BUILD_DIR)/test_event_budget: $(INC_DIR)/lota_event_budget.h \
+	$(AGENT_DIR)/event.c $(AGENT_DIR)/journal.c
+$(BUILD_DIR)/test_event_budget: TEST_LDLIBS := -lsystemd
 
 $(BUILD_DIR)/test_flag_names: $(SDK_LIB)
 $(BUILD_DIR)/test_flag_names: TEST_LDLIBS := $(TEST_LIBSDK)

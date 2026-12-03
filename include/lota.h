@@ -60,10 +60,11 @@ enum lota_event_type {
 	LOTA_EVENT_KILL_GUARD_BLOCKED, /* write that kills a guarded task */
 	LOTA_EVENT_MAPPED_WRITE_BLOCKED, /* write to a pinned mapped library */
 	LOTA_EVENT_AGENT_MOVED, /* the agent was moved to another cgroup */
+	LOTA_EVENT_TRUSTED_WRITE_BLOCKED, /* write to a trusted library */
 };
 
 /* One past the last event type, so a per-type array covers every one */
-#define LOTA_EVENT_TYPE_COUNT (LOTA_EVENT_AGENT_MOVED + 1)
+#define LOTA_EVENT_TYPE_COUNT (LOTA_EVENT_TRUSTED_WRITE_BLOCKED + 1)
 
 /*
  * struct lota_exec_event.flags.
@@ -587,7 +588,8 @@ lota_verity_key_from_digest_buf(const void *buf,
  *   SETUID:         target_uid (new uid)
  *   AGENT_MOVED:    target_pid, filename (the cgroup)
  *   PTRACE_BLOCKED on a /proc open: target_pid, filename (the /proc entry)
- *   MOUNT_BLOCKED, KILL_GUARD_BLOCKED, MAPPED_WRITE_BLOCKED: filename
+ *   MOUNT_BLOCKED, KILL_GUARD_BLOCKED, MAPPED_WRITE_BLOCKED,
+ *   TRUSTED_WRITE_BLOCKED: filename
  *   other *_BLOCKED: same as base type
  */
 struct lota_exec_event {
