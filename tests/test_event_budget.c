@@ -11,12 +11,52 @@
  * A budget bounds rate, not ring space; under ring pressure a loud event
  * type must yield room to a quiet one.
  *
+ * An event inside its budget reaches the agent, which names its type in the
+ * journal line.
+ *
  * Copyright (C) 2026 Szymon Wilczek
  */
 
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "../include/lota.h"
 #include "../include/lota_event_budget.h"
+#include "../src/agent/event.h"
+#include "../src/agent/ipc.h"
+#include "../src/agent/journal.h"
+#include "../src/agent/runtime_image_measure.h"
 
 #include "test.h"
+
+/* the write events re-measure nothing; linked only */
+void ipc_runtime_coverage_forget(void)
+{
+}
+
+int lota_runtime_measure_pid(pid_t pid,
+			     uint8_t out_digest[LOTA_RUNTIME_IMAGE_DIGEST_SIZE],
+			     struct lota_runtime_measure_coverage *cov,
+			     struct lota_runtime_measure_failure *fail)
+{
+	(void)pid;
+	(void)out_digest;
+	(void)cov;
+	(void)fail;
+	return -ENOTSUP;
+}
+
+void lota_rt_failure_reason(const struct lota_runtime_measure_failure *fail,
+			    int err, char *buf, size_t buflen)
+{
+	(void)fail;
+	(void)err;
+	if (buf && buflen)
+		buf[0] = '\0';
+}
 
 /*
  * Blocked events are security-relevant, so a flood of self-induced denials
@@ -146,15 +186,74 @@ static void test_a_quiet_type_keeps_its_detail_under_a_flood(void)
 		FAIL("expected: !lota_event_type_yields(100000, 0, 0)");
 }
 
+/* the journal line handle_exec_event() writes for one event, from stderr */
+static void journal_line(uint32_t type, char *buf, size_t buflen)
+{
+	struct lota_exec_event ev;
+	FILE *log;
+	int saved, fd;
+	ssize_t n;
+
+	memset(&ev, 0, sizeof(ev));
+	ev.event_type = type;
+	ev.pid = 4242;
+	ev.uid = 1000;
+	snprintf(ev.comm, sizeof(ev.comm), "writer");
+	snprintf(ev.filename, sizeof(ev.filename), "libsynthetic.so.1");
+
+	buf[0] = '\0';
+	log = tmpfile();
+	if (!log)
+		return;
+	fd = fileno(log);
+	fflush(stderr);
+	saved = dup(STDERR_FILENO);
+	dup2(fd, STDERR_FILENO);
+	handle_exec_event(NULL, &ev, sizeof(ev));
+	fflush(stderr);
+	dup2(saved, STDERR_FILENO);
+	close(saved);
+
+	n = pread(fd, buf, buflen - 1, 0);
+	buf[n > 0 ? (size_t)n : 0] = '\0';
+	fclose(log);
+}
+
+static void test_refused_writes_are_named(void)
+{
+	char line[1024];
+
+	TEST("a refused write to a trusted library has a budget window");
+	if (LOTA_EVENT_TRUSTED_WRITE_BLOCKED >= LOTA_EVENT_TYPE_COUNT)
+		FAIL("the type is past LOTA_EVENT_TYPE_COUNT, never emitted");
+
+	TEST("a refused write to a trusted library is named in the journal");
+	journal_line(LOTA_EVENT_TRUSTED_WRITE_BLOCKED, line, sizeof(line));
+	if (!strstr(line, "TRUSTED_WRITE_BLOCKED writer -> libsynthetic.so.1"))
+		FAIL("journal line: %s", line);
+
+	TEST("a refused write to a pinned library is named in the journal");
+	journal_line(LOTA_EVENT_MAPPED_WRITE_BLOCKED, line, sizeof(line));
+	if (!strstr(line, "MAPPED_WRITE_BLOCKED writer -> libsynthetic.so.1"))
+		FAIL("journal line: %s", line);
+}
+
 int main(void)
 {
 	test_begin("event budget");
+
+	/* the agent logs to stderr when it is not run under systemd */
+	unsetenv("JOURNAL_STREAM");
+	unsetenv("INVOCATION_ID");
+	journal_init("lota-agent");
+
 	test_blocked_is_bounded_under_enforce();
 	test_allowed_budget_and_unbounded_modes();
 	test_window_expiry();
 	test_exhaustion_boundary();
 	test_pressure_is_read_from_the_ring();
 	test_a_quiet_type_keeps_its_detail_under_a_flood();
+	test_refused_writes_are_named();
 
 	return test_end();
 }

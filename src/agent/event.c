@@ -191,12 +191,15 @@ int handle_exec_event(void *ctx, void *data, size_t len)
 			  kill_line);
 		return 0;
 	}
-	/* the writer saw only EPERM; name the pin */
+	/* the writer saw only EPERM; name the pin or the trusted library */
 	case LOTA_EVENT_MAPPED_WRITE_BLOCKED:
-		lota_info(
-			"[%llu] MAPPED_WRITE_BLOCKED %s -> %s (pid=%u, uid=%u)",
-			(unsigned long long)event->timestamp_ns, comm_safe,
-			filename_safe, event->pid, event->uid);
+	case LOTA_EVENT_TRUSTED_WRITE_BLOCKED:
+		lota_info("[%llu] %s %s -> %s (pid=%u, uid=%u)",
+			  (unsigned long long)event->timestamp_ns,
+			  event->event_type == LOTA_EVENT_MAPPED_WRITE_BLOCKED ?
+				  "MAPPED_WRITE_BLOCKED" :
+				  "TRUSTED_WRITE_BLOCKED",
+			  comm_safe, filename_safe, event->pid, event->uid);
 		return 0;
 	/* the move also ended the agent; this is the record */
 	case LOTA_EVENT_AGENT_MOVED:

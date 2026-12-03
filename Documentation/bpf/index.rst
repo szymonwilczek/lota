@@ -150,11 +150,13 @@ Files and mounts
   * a write open of a file in ``mapped_exec`` (``MAPPED_WRITE_BLOCKED``).
 
   In ``enforce`` mode with ``strict_mmap`` it refuses a write open of a
-  trusted library. ``O_WRONLY``, ``O_RDWR`` and ``O_TRUNC`` count as write.
+  trusted library (``TRUSTED_WRITE_BLOCKED``). ``O_WRONLY``, ``O_RDWR`` and
+  ``O_TRUNC`` count as write.
 
 ``lsm/path_truncate``
-  Refuses a truncate of a file in ``mapped_exec``, and of a trusted library
-  under ``strict_mmap``.
+  Refuses a truncate of a file in ``mapped_exec`` (``MAPPED_WRITE_BLOCKED``).
+  In ``enforce`` mode with ``strict_mmap`` it refuses a truncate of a trusted
+  library (``TRUSTED_WRITE_BLOCKED``).
 
 ``lsm/sb_mount``, ``lsm/move_mount``
   In ``enforce`` mode with ``strict_mmap``, refuse a ``mount(2)`` with
@@ -344,7 +346,8 @@ the module types. Beyond those:
      - ``target_pid``, ``filename`` (the cgroup)
    * - ``PTRACE_BLOCKED`` on a ``/proc`` open
      - ``target_pid``, ``filename`` (the entry)
-   * - ``MOUNT_BLOCKED``, ``KILL_GUARD_BLOCKED``, ``MAPPED_WRITE_BLOCKED``
+   * - ``MOUNT_BLOCKED``, ``KILL_GUARD_BLOCKED``, ``MAPPED_WRITE_BLOCKED``,
+       ``TRUSTED_WRITE_BLOCKED``
      - ``filename``
    * - Other ``*_BLOCKED``
      - As the base type
@@ -360,16 +363,23 @@ The agent writes each event to the journal at ``info``, ``AGENT_MOVED`` at
 
    [TIMESTAMP] TYPE COMM: FILENAME (pid=P, uid=U)
 
+``MAPPED_WRITE_BLOCKED`` and ``TRUSTED_WRITE_BLOCKED`` as:
+
+.. code-block:: text
+
+   [TIMESTAMP] TYPE COMM -> FILENAME (pid=P, uid=U)
+
 Event budget
 ------------
 
 In ``enforce`` mode each type has a one-second window: 256 events of a
 permitted type, 1024 of a refused one. ``MOUNT_BLOCKED``,
-``KILL_GUARD_BLOCKED``, ``MAPPED_WRITE_BLOCKED`` and the ``PTRACE_BLOCKED``
-of an open take the refused cap in both modes; ``SETUID`` and
-``AGENT_MOVED`` have none. In ``monitor`` mode the other types are emitted
-without a cap. Past 75% of the ring, a type under a cap that emitted 8 in
-the window yields to quieter ones (:ghsrc:`include/lota_event_budget.h`).
+``KILL_GUARD_BLOCKED``, ``MAPPED_WRITE_BLOCKED``, ``TRUSTED_WRITE_BLOCKED``
+and the ``PTRACE_BLOCKED`` of an open take the refused cap in both modes;
+``SETUID`` and ``AGENT_MOVED`` have none. In ``monitor`` mode the other
+types are emitted without a cap. Past 75% of the ring, a type under a cap
+that emitted 8 in the window yields to quieter ones
+(:ghsrc:`include/lota_event_budget.h`).
 
 Statistics
 ==========

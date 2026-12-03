@@ -1316,6 +1316,7 @@ TEST_IPC := $(addprefix $(BUILD_DIR)/test_, \
 )
 $(TEST_IPC): $(TEST_IPC_SRCS)
 $(TEST_IPC): TEST_LDLIBS := $(TEST_LIBSSL) -lseccomp
+$(BUILD_DIR)/test_ipc_token_no_tpm: TEST_LDLIBS += -Wl,--wrap=clock_gettime
 
 TEST_LOADER := $(addprefix $(BUILD_DIR)/test_, \
 	bpf_loader_load_source \
@@ -1464,7 +1465,9 @@ $(BUILD_DIR)/test_enroll_state: $(AGENT_DIR)/enroll_state.c
 $(BUILD_DIR)/test_enroll_status: $(AGENT_DIR)/enroll.c
 $(BUILD_DIR)/test_enroll_wire: $(AGENT_DIR)/enroll.c
 $(BUILD_DIR)/test_esrt: $(AGENT_DIR)/esrt.c $(AGENT_DIR)/moklist.c
-$(BUILD_DIR)/test_event_budget: $(INC_DIR)/lota_event_budget.h
+$(BUILD_DIR)/test_event_budget: $(INC_DIR)/lota_event_budget.h \
+	$(AGENT_DIR)/event.c $(AGENT_DIR)/journal.c
+$(BUILD_DIR)/test_event_budget: TEST_LDLIBS := -lsystemd
 
 $(BUILD_DIR)/test_flag_names: $(SDK_LIB)
 $(BUILD_DIR)/test_flag_names: TEST_LDLIBS := $(TEST_LIBSDK)

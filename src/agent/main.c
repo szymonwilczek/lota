@@ -600,7 +600,8 @@ static int run_daemon(const struct run_daemon_params *params)
 			"ptrace=%lu ptrace_blocked=%lu setuid=%lu bpf_blocked=%lu "
 			"mount_blocked=%lu kill_guard_blocked=%lu "
 			"yielded=%lu kill_probes=%lu "
-			"mapped_write_blocked=%lu mapped_pin_refused=%lu "
+			"mapped_write_blocked=%lu trusted_write_blocked=%lu "
+			"mapped_pin_refused=%lu "
 			"exec_history_lost=%lu instance_actors_lost=%lu "
 			"instance_stops_lost=%lu",
 			stats.total_execs, stats.events_sent, stats.drops,
@@ -610,8 +611,9 @@ static int run_daemon(const struct run_daemon_params *params)
 			stats.bpf_syscall_blocked, stats.mounts_blocked,
 			stats.kill_guard_blocked, stats.events_yielded,
 			stats.kill_probes, stats.mapped_write_blocked,
-			stats.mapped_pin_refused, stats.exec_history_lost,
-			stats.instance_actors_lost, stats.instance_stops_lost);
+			stats.trusted_write_blocked, stats.mapped_pin_refused,
+			stats.exec_history_lost, stats.instance_actors_lost,
+			stats.instance_stops_lost);
 	}
 
 	{

@@ -65,6 +65,7 @@
 #define STAT_EXEC_HISTORY_LOST 22
 #define STAT_INSTANCE_ACTORS_LOST 23
 #define STAT_INSTANCE_STOPS_LOST 24
+#define STAT_TRUSTED_WRITE_BLOCKED 25
 
 struct protected_pid_entry {
 	uint64_t start_time_ticks;
@@ -2637,6 +2638,8 @@ int bpf_loader_get_extended_stats(struct bpf_loader_ctx *ctx,
 		  &stats->kill_guard_blocked);
 	read_stat(ctx->stats_fd, STAT_MAPPED_WRITE_BLOCKED,
 		  &stats->mapped_write_blocked);
+	read_stat(ctx->stats_fd, STAT_TRUSTED_WRITE_BLOCKED,
+		  &stats->trusted_write_blocked);
 	read_stat(ctx->stats_fd, STAT_MAPPED_PIN_REFUSED,
 		  &stats->mapped_pin_refused);
 	read_stat(ctx->stats_fd, STAT_EXEC_HISTORY_LOST,

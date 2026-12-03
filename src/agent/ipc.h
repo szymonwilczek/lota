@@ -47,6 +47,9 @@ _Static_assert(TOKEN_RATE_LIMIT >= 2 * TOKEN_RATE_LIMIT_PER_SESSION,
 _Static_assert(TOKEN_RATE_LIMIT_PER_SESSION < TOKEN_RATE_LIMIT,
 	       "session budget must be tighter than the uid ceiling");
 
+#define PROTECT_PID_RATE_LIMIT 60 /* requests */
+#define PROTECT_PID_RATE_WINDOW_SEC 60 /* per minute */
+
 #define IPC_CLIENT_MAP_SIZE 4096 /* must be a power of two */
 
 struct ipc_client_map_entry {
