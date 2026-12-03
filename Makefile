@@ -1316,6 +1316,7 @@ TEST_IPC := $(addprefix $(BUILD_DIR)/test_, \
 )
 $(TEST_IPC): $(TEST_IPC_SRCS)
 $(TEST_IPC): TEST_LDLIBS := $(TEST_LIBSSL) -lseccomp
+$(BUILD_DIR)/test_ipc_token_no_tpm: TEST_LDLIBS += -Wl,--wrap=clock_gettime
 
 TEST_LOADER := $(addprefix $(BUILD_DIR)/test_, \
 	bpf_loader_load_source \

@@ -21,6 +21,9 @@
  * GET_BOOT_EVIDENCE is the fourth: with no TPM there is no token to check it
  * against.
  *
+ * The GET_TOKEN and PROTECT_PID rate limits stand in front of those refusals,
+ * so their budgets are counted here too.
+ *
  * These tests drive the real ipc_process() loop over a real socket with no TPM
  * and no enforcement, which is the state --test-ipc runs in.
  *
@@ -901,6 +904,189 @@ static void test_boot_evidence_without_tpm(struct ipc_context *ctx)
 		FAIL("the refusal does not say there is no TPM");
 }
 
+/*
+ * CLOCK_MONOTONIC, moved forward by clock_offset_sec: the rate limiters
+ * read it, so a test opens fresh windows without sleeping through them.
+ */
+static time_t clock_offset_sec;
+
+int __real_clock_gettime(clockid_t clk, struct timespec *ts);
+int __wrap_clock_gettime(clockid_t clk, struct timespec *ts);
+
+int __wrap_clock_gettime(clockid_t clk, struct timespec *ts)
+{
+	int ret = __real_clock_gettime(clk, ts);
+
+	if (ret == 0 && clk == CLOCK_MONOTONIC)
+		ts->tv_sec += clock_offset_sec;
+	return ret;
+}
+
+static void rate_windows_close(void)
+{
+	clock_offset_sec += TOKEN_RATE_WINDOW_SEC >
+					    PROTECT_PID_RATE_WINDOW_SEC ?
+				    TOKEN_RATE_WINDOW_SEC :
+				    PROTECT_PID_RATE_WINDOW_SEC;
+}
+
+/* result of one request on @fd, or a negative errno */
+static int64_t request_result(struct ipc_context *ctx, int fd, uint32_t cmd)
+{
+	struct lota_ipc_response resp;
+	struct lota_ipc_pid_request req = { .pid = 0 };
+	uint8_t payload[LOTA_IPC_MAX_PAYLOAD];
+	int ret;
+
+	if (cmd == LOTA_IPC_CMD_PROTECT_PID)
+		ret = send_request(fd, cmd, &req, sizeof(req));
+	else
+		ret = send_request(fd, cmd, NULL, 0);
+	if (ret >= 0)
+		ret = read_frame(ctx, fd, &resp, payload, sizeof(payload), 64);
+	return ret < 0 ? (int64_t)ret : (int64_t)resp.result;
+}
+
+/* how many of @n requests on @fd were answered and not rate limited */
+static int requests_passed(struct ipc_context *ctx, int fd, uint32_t cmd, int n)
+{
+	int passed = 0;
+
+	for (int i = 0; i < n; i++) {
+		int64_t res = request_result(ctx, fd, cmd);
+
+		if (res >= 0 && res != LOTA_IPC_ERR_RATE_LIMITED)
+			passed++;
+	}
+	return passed;
+}
+
+static void test_token_session_limit(struct ipc_context *ctx)
+{
+	int fd;
+
+	TEST("one session gets its GET_TOKEN budget and no more");
+
+	rate_windows_close();
+	fd = client_open();
+	if (fd < 0) {
+		FAIL("cannot connect");
+		return;
+	}
+
+	if (requests_passed(ctx, fd, LOTA_IPC_CMD_GET_TOKEN,
+			    TOKEN_RATE_LIMIT_PER_SESSION) !=
+	    TOKEN_RATE_LIMIT_PER_SESSION)
+		FAIL("a request within the session budget was refused");
+	else if (request_result(ctx, fd, LOTA_IPC_CMD_GET_TOKEN) !=
+		 LOTA_IPC_ERR_RATE_LIMITED)
+		FAIL("a request past the session budget was not refused");
+	close(fd);
+}
+
+/*
+ * The first session spends its budget and is refused five times more. Those
+ * refusals must leave the uid ceiling whole for the two sessions after it.
+ */
+static void test_token_uid_limit(struct ipc_context *ctx)
+{
+	int fd[4];
+	int passed = 0;
+	int over = 5;
+	int64_t last;
+	char log[4096];
+
+	TEST("a uid gets its GET_TOKEN ceiling across sessions and no more");
+
+	rate_windows_close();
+	for (int i = 0; i < 4; i++) {
+		fd[i] = client_open();
+		if (fd[i] < 0) {
+			FAIL("cannot connect");
+			for (int j = 0; j < i; j++)
+				close(fd[j]);
+			return;
+		}
+	}
+
+	passed += requests_passed(ctx, fd[0], LOTA_IPC_CMD_GET_TOKEN,
+				  TOKEN_RATE_LIMIT_PER_SESSION + over);
+	for (int i = 1; i < 3; i++)
+		passed += requests_passed(ctx, fd[i], LOTA_IPC_CMD_GET_TOKEN,
+					  TOKEN_RATE_LIMIT_PER_SESSION);
+
+	log_capture_begin();
+	last = request_result(ctx, fd[3], LOTA_IPC_CMD_GET_TOKEN);
+	log_capture_end(log, sizeof(log));
+
+	for (int i = 0; i < 4; i++)
+		close(fd[i]);
+
+	if (passed != TOKEN_RATE_LIMIT)
+		FAIL("%d of %d requests within the uid ceiling passed", passed,
+		     TOKEN_RATE_LIMIT);
+	else if (last != LOTA_IPC_ERR_RATE_LIMITED)
+		FAIL("a request past the uid ceiling was not refused");
+	else if (!strstr(log, "GET_TOKEN for uid="))
+		FAIL("the refusal does not name the uid ceiling");
+}
+
+static void test_token_uid_window_reopens(struct ipc_context *ctx)
+{
+	int fd[4];
+	int64_t before, after;
+
+	TEST("the GET_TOKEN uid ceiling reopens after its window");
+
+	rate_windows_close();
+	for (int i = 0; i < 4; i++) {
+		fd[i] = client_open();
+		if (fd[i] < 0) {
+			FAIL("cannot connect");
+			for (int j = 0; j < i; j++)
+				close(fd[j]);
+			return;
+		}
+	}
+
+	for (int i = 0; i < 3; i++)
+		requests_passed(ctx, fd[i], LOTA_IPC_CMD_GET_TOKEN,
+				TOKEN_RATE_LIMIT_PER_SESSION);
+	before = request_result(ctx, fd[3], LOTA_IPC_CMD_GET_TOKEN);
+	clock_offset_sec += TOKEN_RATE_WINDOW_SEC;
+	after = request_result(ctx, fd[3], LOTA_IPC_CMD_GET_TOKEN);
+
+	for (int i = 0; i < 4; i++)
+		close(fd[i]);
+
+	if (before != LOTA_IPC_ERR_RATE_LIMITED)
+		FAIL("the ceiling was not reached");
+	else if (after < 0 || after == LOTA_IPC_ERR_RATE_LIMITED)
+		FAIL("a request in the next window was refused");
+}
+
+static void test_protect_pid_limit(struct ipc_context *ctx)
+{
+	int fd;
+
+	TEST("a uid gets its PROTECT_PID budget and no more");
+
+	rate_windows_close();
+	fd = client_open();
+	if (fd < 0) {
+		FAIL("cannot connect");
+		return;
+	}
+
+	if (requests_passed(ctx, fd, LOTA_IPC_CMD_PROTECT_PID,
+			    PROTECT_PID_RATE_LIMIT) != PROTECT_PID_RATE_LIMIT)
+		FAIL("a request within the PROTECT_PID budget was refused");
+	else if (request_result(ctx, fd, LOTA_IPC_CMD_PROTECT_PID) !=
+		 LOTA_IPC_ERR_RATE_LIMITED)
+		FAIL("a request past the PROTECT_PID budget was not refused");
+	close(fd);
+}
+
 int main(void)
 {
 	struct ipc_context ctx;
@@ -987,6 +1173,17 @@ int main(void)
 	}
 
 	unnamed_profiles_set(&ctx, 0);
+
+	/*
+	 * After the loop has folded the emptied publisher list; with no verdict
+	 * to wait for, every GET_TOKEN reaches the rate limiters.
+	 */
+	ipc_process(&ctx, 0);
+	ipc_update_status(&ctx, LOTA_STATUS_TOKEN_ONLY | LOTA_STATUS_TPM_OK, 0);
+	test_token_session_limit(&ctx);
+	test_token_uid_limit(&ctx);
+	test_token_uid_window_reopens(&ctx);
+	test_protect_pid_limit(&ctx);
 
 	ipc_cleanup(&ctx);
 	unlink(test_socket);

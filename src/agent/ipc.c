@@ -80,9 +80,6 @@ _Static_assert(MEASURE_REPORT_STATEMENT_MAX >=
 #define IPC_EVENT_PUBLIC \
 	(LOTA_IPC_EVENT_STATUS | LOTA_IPC_EVENT_ATTEST | LOTA_IPC_EVENT_MODE)
 
-#define PROTECT_PID_RATE_LIMIT 60 /* requests */
-#define PROTECT_PID_RATE_WINDOW_SEC 60 /* per minute */
-
 struct uid_rate {
 	uid_t uid;
 	int count;
