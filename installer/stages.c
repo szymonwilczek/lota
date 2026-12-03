@@ -1431,7 +1431,7 @@ static int wait_for_loop_report(struct install_ctx *ctx)
 				     "-p",	  "StatusText",
 				     "--value",	  "lota-attest.service",
 				     NULL };
-	char status[512] = { 0 };
+	char status[1024] = { 0 };
 	int expected = installer_loop_reports_expected(PATH_LOTA_CONF);
 
 	if (expected < 0) {

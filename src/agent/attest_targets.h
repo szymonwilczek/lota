@@ -83,6 +83,8 @@ struct attest_target {
 	time_t last_success;
 	bool attested;
 	uint64_t valid_until;
+	/* the verdict sentence of the last round, NULL unless refused */
+	const char *refusal;
 
 	bool auto_renew;
 	int renew_backoff;

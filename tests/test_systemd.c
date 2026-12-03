@@ -6,6 +6,8 @@
  * All tests run without systemd supervision, so the sd_notify
  * and journal calls operate in fallback/no-op mode.
  *
+ * sd_notify() is wrapped so a test can read the message it was handed.
+ *
  * Build:
  *   gcc -Wall -Wextra -Werror -O2 -g -Iinclude -D_GNU_SOURCE \
  *       -o build/test_systemd \
@@ -36,6 +38,17 @@ void ipc_set_dbus(struct ipc_context *ctx, struct dbus_context *dbus)
 {
 	(void)ctx;
 	(void)dbus;
+}
+
+static char notified[2048];
+
+int __real_sd_notify(int unset_environment, const char *state);
+int __wrap_sd_notify(int unset_environment, const char *state);
+
+int __wrap_sd_notify(int unset_environment, const char *state)
+{
+	snprintf(notified, sizeof(notified), "%s", state ? state : "");
+	return __real_sd_notify(unset_environment, state);
 }
 
 static void test_ready_no_socket(void)
@@ -116,6 +129,25 @@ static void test_status_null(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
+}
+
+static void test_status_carries_a_verdict_whole(void)
+{
+	char sentence[400];
+	char want[sizeof(sentence) + 32];
+
+	TEST("sdnotify: status() carries the longest verdict sentence whole");
+
+	unsetenv("NOTIFY_SOCKET");
+	memset(sentence, 'v', sizeof(sentence) - 1);
+	sentence[sizeof(sentence) - 1] = '\0';
+	snprintf(want, sizeof(want), "STATUS=Attestation refused: %s",
+		 sentence);
+	notified[0] = '\0';
+	sdnotify_status("Attestation refused: %s", sentence);
+	if (strcmp(notified, want) != 0)
+		FAIL("STATUS= cut to %zu of %zu bytes", strlen(notified),
+		     strlen(want));
 }
 
 static void test_watchdog_not_enabled(void)
@@ -275,6 +307,7 @@ int main(void)
 	test_reloading_no_socket();
 	test_status_no_socket();
 	test_status_null();
+	test_status_carries_a_verdict_whole();
 	test_watchdog_not_enabled();
 	test_watchdog_ping_no_socket();
 	test_listen_fds_none();

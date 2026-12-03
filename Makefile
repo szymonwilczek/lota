@@ -1588,7 +1588,7 @@ $(BUILD_DIR)/test_subscribe: $(SDK_DIR)/lota_gaming.c $(VERSION_FILE)
 $(BUILD_DIR)/test_subscribe: TEST_CFLAGS := $(SDK_VERSION_CFLAGS)
 
 $(BUILD_DIR)/test_systemd: $(AGENT_DIR)/sdnotify.c $(AGENT_DIR)/journal.c
-$(BUILD_DIR)/test_systemd: TEST_LDLIBS := -lsystemd
+$(BUILD_DIR)/test_systemd: TEST_LDLIBS := -lsystemd -Wl,--wrap=sd_notify
 
 $(BUILD_DIR)/test_terminate_policy: $(AGENT_DIR)/terminate_policy.h
 $(BUILD_DIR)/test_terminate_report: $(AGENT_DIR)/terminate_report.h

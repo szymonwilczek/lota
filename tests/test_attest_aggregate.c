@@ -128,6 +128,34 @@ int main(void)
 		FAIL("expected: !agg.attested && agg.considered == 0 && "
 		     "agg.reporting == 0");
 
+	/* the refusal shown is the one of the publisher that answered no */
+	memset(targets, 0, sizeof(targets));
+	targets[0].attested = true;
+	targets[0].valid_until = 1000;
+	targets[1].refusal = "FAIL - IOMMU requirement not met";
+	attest_aggregate_compute(targets, 2, &agg);
+	TEST("a refused round names its verdict host-wide");
+	if (!(!agg.attested && agg.refusal == targets[1].refusal))
+		FAIL("expected: !agg.attested && agg.refusal == "
+		     "targets[1].refusal");
+
+	/* a round that failed before any verdict names none */
+	memset(targets, 0, sizeof(targets));
+	targets[0].attested = false;
+	attest_aggregate_compute(targets, 1, &agg);
+	TEST("a round without a verdict names no refusal");
+	if (!(!agg.attested && agg.refusal == NULL))
+		FAIL("expected: !agg.attested && agg.refusal == NULL");
+
+	/* a publisher not reporting now holds no refusal to show */
+	memset(targets, 0, sizeof(targets));
+	targets[0].session_gated = true;
+	targets[0].refusal = "FAIL - IOMMU requirement not met";
+	attest_aggregate_compute(targets, 1, &agg);
+	TEST("an idle publisher's old refusal is not shown");
+	if (agg.refusal != NULL)
+		FAIL("expected: agg.refusal == NULL");
+
 	/* stale verdict is still the caller's to time out, not this fold's */
 	memset(targets, 0, sizeof(targets));
 	targets[0].attested = true;

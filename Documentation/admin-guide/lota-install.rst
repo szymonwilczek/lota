@@ -459,7 +459,9 @@ self-check. The stage then attests:
   recorded in ``lota.conf``: it waits up to 90 seconds for an ``Attested``
   status of ``lota-attest.service`` counting at least the profiles that
   report continuously, and at least one; after a reload in this run, the
-  status must also differ from the one before the reload;
+  status must also differ from the one before the reload. On a timeout it
+  prints the last status, which names the verifier's reason when a round
+  was refused (:doc:`../agent/lifecycle`);
 * with profiles in ``lota.conf`` otherwise: no round, since each publisher
   has its own verifier; it names ``lota-agent --list-publishers``;
 * with no profile and ``--verifier``: one round of ``lota-agent --attest

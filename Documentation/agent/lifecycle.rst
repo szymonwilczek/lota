@@ -222,7 +222,9 @@ verdict`` (:ghsrc:`src/agent/attest_stage.c`).
 * ``Attested (N publisher), valid until T``, ``publishers`` for more than one;
 * ``Idle: no publisher configured``;
 * ``Idle: no title running, nothing reported``;
-* ``Attestation incomplete``;
+* ``Attestation refused: VERDICT``, with the agent's sentence for the
+  verifier's verdict in the last round of the publisher that answered no;
+* ``Attestation incomplete``, when no verdict came back;
 * ``AIK cert renewal failing for ID, expires in N s``.
 
 The loop pings the watchdog at every point it passes once half the
