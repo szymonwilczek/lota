@@ -311,11 +311,16 @@ The kernel needs boot settings it does not have yet
 ---------------------------------------------------
 
 Step 5 checks that the running kernel enforces a floor: signed drivers, kernel
-lockdown, and file integrity checking. If it does not, the installer offers to
+lockdown, file integrity checking, and an IOMMU that keeps devices from
+reading memory they were not given. If it does not, the installer offers to
 add the missing boot parameters for you, explains that they take effect at the
 next boot and that removing them undoes it, and waits for you to agree.
 
 Say yes and restart. There is nothing to type and nothing to undo afterwards.
+
+The IOMMU is the one part a boot parameter cannot always switch on. When the
+firmware has it turned off, the installer says so and stops: turn on Intel
+VT-d or AMD-Vi in the firmware setup, then run the installer again.
 
 It says a restart is needed
 ---------------------------

@@ -291,13 +291,24 @@ Kernel integrity floor
 module signatures are enforced (``/sys/module/module/parameters/sig_enforce``)
 and lockdown is ``integrity`` or ``confidentiality``. Without IMA appraisal of
 executables it starts with a warning, and every token has
-``KERNEL_APPRAISAL`` clear (:doc:`../agent/tokens`).
+``KERNEL_APPRAISAL`` clear (:doc:`../agent/tokens`). A verifier with
+``require_iommu`` refuses a report without IOMMU DMA remapping, which the
+agent reports when ``/sys/class/iommu`` has a unit and a group under
+``/sys/kernel/iommu_groups`` translates DMA.
 
 The stage reads the booted kernel. The IMA mode counts as blocking under
 Secure Boot, where the kernel takes its built-in mode and ignores
 ``ima_appraise=``, and otherwise when the command line sets
 ``ima_appraise=enforce``; a kernel built without IMA appraisal has no mode to
-set. When the booted kernel has all three, the stage is done.
+set. When the booted kernel has all three and IOMMU DMA remapping, the stage
+is done.
+
+Without remapping, the stage reads the ACPI tables in
+``/sys/firmware/acpi/tables``. With neither ``DMAR`` (Intel VT-d) nor
+``IVRS`` (AMD-Vi), the firmware describes no IOMMU to the kernel, and the
+stage is blocked until it is turned on in the firmware setup. It is also
+blocked when ``/proc/cmdline`` already carries what the change would set and
+the IOMMU still remaps no DMA.
 
 Otherwise it reads the default boot entry with ``grubby --info=DEFAULT``.
 When that entry already carries the arguments the change would add, the
@@ -310,7 +321,13 @@ when the default entry carries it already.
 
 The change runs ``grubby --update-kernel=ALL --args`` with the missing ones of
 ``ima_appraise=enforce``, ``module.sig_enforce=1`` and
-``lockdown=integrity``. They apply from the next boot. Boot path.
+``lockdown=integrity``, and ``intel_iommu=on`` without remapping on a
+``DMAR`` host; an AMD kernel turns the IOMMU on whenever ``IVRS`` is present.
+Without remapping it first runs ``grubby --update-kernel=ALL --remove-args``
+with those of ``iommu=off``, ``iommu=pt``, ``iommu.passthrough=1`` and
+``amd_iommu=off`` the default entry carries. They apply from the next boot.
+``grubby --update-kernel=ALL --remove-args`` with the added arguments, and
+``--args`` with the removed ones, undoes the change. Boot path.
 
 IMA appraisal scope
 -------------------
@@ -447,7 +464,8 @@ always done.
 Self-check
 ----------
 
-``Self-check & summary``. It prints the kernel integrity floor, whether
+``Self-check & summary``. It prints the kernel integrity floor, whether the
+IOMMU remaps DMA, whether
 ``lota-agent.service`` is active, the AIK certificate of ``--ca-cert``, the
 ESRT state. Without ``--ca-cert`` the AIK row, and the stage's line in
 ``--status``, count the profiles in ``lota.conf``: they name ``lota-agent
@@ -459,7 +477,9 @@ self-check. The stage then attests:
   recorded in ``lota.conf``: it waits up to 90 seconds for an ``Attested``
   status of ``lota-attest.service`` counting at least the profiles that
   report continuously, and at least one; after a reload in this run, the
-  status must also differ from the one before the reload;
+  status must also differ from the one before the reload. On a timeout it
+  prints the last status, which names the verifier's reason when a round
+  was refused (:doc:`../agent/lifecycle`);
 * with profiles in ``lota.conf`` otherwise: no round, since each publisher
   has its own verifier; it names ``lota-agent --list-publishers``;
 * with no profile and ``--verifier``: one round of ``lota-agent --attest

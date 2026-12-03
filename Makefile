@@ -264,7 +264,7 @@ $(INITRAMFS_LOCK_BIN): src/initramfs/lota-pcr14-lock.c | $(BUILD_DIR)
 INSTALLER_SRCS := installer/main.c installer/stages.c installer/tui.c \
 	installer/ui.c installer/run.c installer/probe.c \
 	$(AGENT_DIR)/config.c $(AGENT_DIR)/io_utils.c $(AGENT_DIR)/pin.c \
-	$(AGENT_DIR)/policy_pubkey.c $(AGENT_DIR)/profile.c
+	$(AGENT_DIR)/policy_pubkey.c $(AGENT_DIR)/profile.c $(AGENT_DIR)/iommu.c
 $(INSTALLER_BIN): $(INSTALLER_SRCS) installer/install.h installer/probe.h \
 		installer/run.h installer/tui.h installer/ui.h \
 		$(AGENT_DIR)/config.h $(AGENT_DIR)/profile.h | $(BUILD_DIR)
@@ -1270,7 +1270,7 @@ TEST_STARTUP_SRCS := $(AGENT_DIR)/startup_policy.c $(TEST_LOADER_SRCS) $(TEST_CO
 TEST_TPM_SRCS := $(addprefix $(AGENT_DIR)/,tpm.c tpm_errno.c seal_envelope.c profile.c)
 TEST_INSTALLER_SRCS := installer/stages.c installer/probe.c installer/run.c installer/ui.c \
 	$(AGENT_DIR)/config.c $(AGENT_DIR)/io_utils.c $(AGENT_DIR)/pin.c \
-	$(AGENT_DIR)/policy_pubkey.c $(AGENT_DIR)/profile.c
+	$(AGENT_DIR)/policy_pubkey.c $(AGENT_DIR)/profile.c $(AGENT_DIR)/iommu.c
 
 $(BUILD_DIR)/test_agent_bench_file: $(AGENT_DIR)/bench.c $(AGENT_DIR)/io_utils.c
 $(BUILD_DIR)/test_agent_bench_file: TEST_CFLAGS := -DLOTA_INTERNAL_TESTS
@@ -1588,7 +1588,7 @@ $(BUILD_DIR)/test_subscribe: $(SDK_DIR)/lota_gaming.c $(VERSION_FILE)
 $(BUILD_DIR)/test_subscribe: TEST_CFLAGS := $(SDK_VERSION_CFLAGS)
 
 $(BUILD_DIR)/test_systemd: $(AGENT_DIR)/sdnotify.c $(AGENT_DIR)/journal.c
-$(BUILD_DIR)/test_systemd: TEST_LDLIBS := -lsystemd
+$(BUILD_DIR)/test_systemd: TEST_LDLIBS := -lsystemd -Wl,--wrap=sd_notify
 
 $(BUILD_DIR)/test_terminate_policy: $(AGENT_DIR)/terminate_policy.h
 $(BUILD_DIR)/test_terminate_report: $(AGENT_DIR)/terminate_report.h

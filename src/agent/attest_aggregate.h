@@ -24,6 +24,8 @@ struct attest_aggregate {
 	size_t reporting;
 	/* a publisher is being enrolled again, whether it reports or not */
 	bool reenrolling;
+	/* the refusal of the publisher that answered no, NULL if none did */
+	const char *refusal;
 };
 
 /**
@@ -51,6 +53,7 @@ static inline void attest_aggregate_compute(const struct attest_target *targets,
 	out->considered = 0;
 	out->reporting = 0;
 	out->reenrolling = false;
+	out->refusal = NULL;
 
 	if (!targets)
 		return;
@@ -75,6 +78,7 @@ static inline void attest_aggregate_compute(const struct attest_target *targets,
 
 		out->considered++;
 		if (!targets[i].attested) {
+			out->refusal = targets[i].refusal;
 			all = false;
 			break;
 		}

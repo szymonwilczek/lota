@@ -121,8 +121,9 @@ int sdnotify_stopping(void)
 
 int sdnotify_status(const char *fmt, ...)
 {
-	char buf[256];
-	char msg[280];
+	/* room for the longest verdict sentence */
+	char buf[1024];
+	char msg[1040];
 	va_list ap;
 
 	if (!fmt)

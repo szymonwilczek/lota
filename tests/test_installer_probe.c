@@ -1799,6 +1799,162 @@ static void test_cmdline_next_boot_verdicts(void)
 		FAIL("a missing floor was not an error");
 }
 
+static void test_iommu_table(void)
+{
+	char dir[128];
+	char tables[192];
+	char cmd[320];
+	int fd;
+
+	snprintf(dir, sizeof(dir), "/tmp/lota-inst-acpi.%d", (int)getpid());
+	snprintf(tables, sizeof(tables), "%s/sys/firmware/acpi/tables", dir);
+	snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", tables);
+	if (system(cmd) != 0) {
+		TEST("the ACPI table names the IOMMU vendor");
+		FAIL("cannot create the ACPI tree");
+		return;
+	}
+
+	TEST("firmware with no DMAR or IVRS describes no IOMMU");
+	if (probe_iommu_table_at(dir) != PROBE_IOMMU_TABLE_NONE)
+		FAIL("an empty table directory named an IOMMU");
+
+	TEST("an IVRS table is AMD-Vi, a DMAR table Intel VT-d");
+	snprintf(cmd, sizeof(cmd), "%s/IVRS", tables);
+	fd = open(cmd, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd >= 0)
+		close(fd);
+	if (probe_iommu_table_at(dir) != PROBE_IOMMU_TABLE_IVRS) {
+		FAIL("IVRS was not read as AMD-Vi");
+		goto cleanup;
+	}
+	snprintf(cmd, sizeof(cmd), "%s/IVRS", tables);
+	unlink(cmd);
+	snprintf(cmd, sizeof(cmd), "%s/DMAR", tables);
+	fd = open(cmd, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd >= 0)
+		close(fd);
+	if (probe_iommu_table_at(dir) != PROBE_IOMMU_TABLE_DMAR)
+		FAIL("DMAR was not read as Intel VT-d");
+
+cleanup:
+	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+	if (system(cmd) != 0)
+		fprintf(stderr, "warning: cleanup failed\n");
+}
+
+static void test_cmdline_iommu_verdicts(void)
+{
+	static const struct {
+		struct probe_floor st;
+		const char *args;
+		enum stage_state want;
+		const char *note;
+	} cases[] = {
+		{ { .ima_ok = 1,
+		    .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .iommu_off = 1,
+		    .iommu_table = PROBE_IOMMU_TABLE_DMAR },
+		  "ro quiet",
+		  STAGE_PENDING,
+		  "lacks: IOMMU DMA remapping" },
+		{ { .ima_ok = 1,
+		    .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .iommu_off = 1,
+		    .iommu_table = PROBE_IOMMU_TABLE_DMAR },
+		  "ro intel_iommu=on",
+		  STAGE_REBOOT,
+		  "is configured" },
+		{ { .ima_ok = 1,
+		    .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .iommu_off = 1,
+		    .iommu_table = PROBE_IOMMU_TABLE_DMAR },
+		  "ro intel_iommu=on iommu=pt",
+		  STAGE_PENDING,
+		  "lacks: IOMMU DMA remapping" },
+		{ { .ima_ok = 1,
+		    .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .iommu_off = 1,
+		    .iommu_table = PROBE_IOMMU_TABLE_IVRS },
+		  "ro amd_iommu=off",
+		  STAGE_PENDING,
+		  "lacks: IOMMU DMA remapping" },
+		{ { .ima_ok = 1,
+		    .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .iommu_off = 1,
+		    .iommu_table = PROBE_IOMMU_TABLE_IVRS },
+		  "ro quiet",
+		  STAGE_REBOOT,
+		  "is configured" },
+		{ { .sig_ok = 1, .lockdown_ok = 1, .iommu_off = 1 },
+		  "ro intel_iommu=on",
+		  STAGE_BLOCKED,
+		  "firmware describes none" },
+		{ { .ima_ok = 1,
+		    .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .iommu_off = 1,
+		    .iommu_table = PROBE_IOMMU_TABLE_DMAR,
+		    .iommu_tried = 1 },
+		  "ro intel_iommu=on",
+		  STAGE_BLOCKED,
+		  "carries the IOMMU arguments" },
+		{ { .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .ima_built = 1,
+		    .appraises = 1,
+		    .iommu_off = 1,
+		    .iommu_table = PROBE_IOMMU_TABLE_DMAR },
+		  NULL,
+		  STAGE_PENDING,
+		  "IOMMU DMA remapping (ima_appraise=enforce is not added" },
+		{ { .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .ima_built = 1,
+		    .appraises = 1,
+		    .iommu_off = 1,
+		    .iommu_table = PROBE_IOMMU_TABLE_DMAR },
+		  "ro ima_appraise=enforce",
+		  STAGE_BLOCKED,
+		  "rerunning the installer adds: IOMMU DMA remapping." },
+	};
+	static const struct probe_floor whole = { .ima_ok = 1,
+						  .sig_ok = 1,
+						  .lockdown_ok = 1 };
+	struct probe_floor no_iommu = whole;
+	char note[512];
+	int bad = -1;
+
+	no_iommu.iommu_off = 1;
+
+	TEST("cmdline stage turns the IOMMU on, or names the firmware");
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		note[0] = '\0';
+		if (probe_cmdline_next_boot_stage(&cases[i].st, cases[i].args,
+						  note, sizeof(note)) !=
+			    cases[i].want ||
+		    !strstr(note, cases[i].note)) {
+			bad = (int)i;
+			break;
+		}
+	}
+	if (bad >= 0)
+		FAIL("an IOMMU state and cmdline got the wrong verdict");
+
+	TEST("the floor is not complete while the IOMMU remaps no DMA");
+	if (!probe_floor_complete(&whole))
+		FAIL("the whole floor was not complete");
+	else if (probe_floor_complete(&no_iommu))
+		FAIL("a floor without IOMMU remapping was complete");
+	else if (probe_floor_complete(NULL))
+		FAIL("a missing floor was complete");
+}
+
 int main(void)
 {
 	test_begin("installer probe");
@@ -1832,6 +1988,8 @@ int main(void)
 	test_ima_scope_stage_verdicts();
 	test_ima_policy_scope_reader();
 	test_cmdline_next_boot_verdicts();
+	test_cmdline_iommu_verdicts();
+	test_iommu_table();
 	test_named_files();
 	test_file_equals();
 

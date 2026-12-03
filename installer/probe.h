@@ -46,20 +46,68 @@ struct probe_floor {
 	int secureboot;
 	int ima_built; /* probe_ima_appraise_built() is not 0 */
 	int appraises; /* probe_ima_policy_appraises() is not 0 */
+	int iommu_off; /* the booted kernel remaps no DMA through an IOMMU */
+	int iommu_table; /* enum probe_iommu_table */
+	int iommu_tried; /* iommu_off, and booted with what the stage adds */
 };
+
+/* the ACPI table that describes the IOMMU to the kernel */
+enum probe_iommu_table {
+	PROBE_IOMMU_TABLE_NONE = 0,
+	PROBE_IOMMU_TABLE_DMAR, /* Intel VT-d */
+	PROBE_IOMMU_TABLE_IVRS, /* AMD-Vi */
+};
+
+/**
+ * probe_iommu_table_at() - Which ACPI table describes the IOMMU?
+ * @root: prefix for /sys/firmware/acpi/tables, NULL for none.
+ *
+ * Return: enum probe_iommu_table.
+ */
+int probe_iommu_table_at(const char *root);
+
+/**
+ * probe_cmdline_iommu_ok() - Does a cmdline turn the IOMMU on?
+ * @st:      floor with iommu_off and iommu_table filled.
+ * @cmdline: kernel arguments.
+ *
+ * Return: 1 when @st->iommu_off is clear, or @cmdline carries no argument
+ * that keeps the IOMMU off and, for a DMAR table, carries intel_iommu=on.
+ * 0 otherwise.
+ */
+int probe_cmdline_iommu_ok(const struct probe_floor *st, const char *cmdline);
+
+/**
+ * probe_floor_complete() - Does the booted kernel carry the whole floor?
+ * @st: booted floor.
+ *
+ * Return: 1 with ima_ok, sig_ok and lockdown_ok set and iommu_off clear,
+ * else 0.
+ */
+int probe_floor_complete(const struct probe_floor *st);
+
+/*
+ * Booted with IOMMU off: the arguments that keep it off, which the
+ * cmdline stage removes. intel_iommu=off is not one: intel_iommu=on
+ * takes its place.
+ */
+#define PROBE_IOMMU_OFF_ARGS \
+	"iommu=off", "iommu=pt", "iommu.passthrough=1", "amd_iommu=off"
 
 /**
  * probe_cmdline_next_boot_stage() - Cmdline stage verdict for the next boot.
  * @st:   booted floor with at least one of ima_ok, sig_ok and lockdown_ok
- *        clear.
+ *        clear, or iommu_off set.
  * @args: default kernel cmdline from grubby, or NULL when unread.
  * @note: filled with the reason for the verdict.
  * @cap:  size of @note.
  *
- * Return: STAGE_ERROR when @st or @note is NULL. With @st->appraises set and
- * @st->ima_ok clear, STAGE_BLOCKED when @args puts IMA appraisal in enforce
- * or ima_ok is the only one clear. Otherwise STAGE_REBOOT when @args carries
- * the floor, else STAGE_PENDING.
+ * Return: STAGE_ERROR when @st or @note is NULL. STAGE_BLOCKED when
+ * @st->iommu_off is set and no ACPI table describes an IOMMU, or with
+ * @st->iommu_tried set. With
+ * @st->appraises set and @st->ima_ok clear, STAGE_BLOCKED when @args puts IMA
+ * appraisal in enforce or ima_ok is the only one clear. Otherwise
+ * STAGE_REBOOT when @args carries the floor, else STAGE_PENDING.
  */
 enum stage_state probe_cmdline_next_boot_stage(const struct probe_floor *st,
 					       const char *args, char *note,

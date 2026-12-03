@@ -567,11 +567,13 @@ cleanup:
 
 /*
  * One round; TPM and network must be initialized. Returns 0 on success,
- * 1 on a refused verdict, negative on any other failure.
+ * 1 on a refused verdict, negative on any other failure. On a refusal,
+ * a non-NULL @refusal gets the sentence for the verdict.
  */
 static int attest_once(const char *server, int port, const char *ca_cert,
 		       int skip_verify, const uint8_t *pin_sha256,
-		       const struct profile_paths *paths, int verbose)
+		       const struct profile_paths *paths, int verbose,
+		       const char **refusal)
 {
 	struct net_context net_ctx;
 	int net_ctx_inited = 0;
@@ -719,9 +721,13 @@ static int attest_once(const char *server, int port, const char *ca_cert,
 	}
 
 	if (result.result != VERIFY_OK) {
+		const char *why =
+			net_verdict_str(result.result, report.header.flags);
+
 		lota_err("Attestation round failed at %s: %s",
-			 attest_stage_str(ATTEST_STAGE_VERDICT),
-			 net_verdict_str(result.result, report.header.flags));
+			 attest_stage_str(ATTEST_STAGE_VERDICT), why);
+		if (refusal)
+			*refusal = why;
 		ret = 1;
 		goto cleanup;
 	}
@@ -908,7 +914,7 @@ int do_attest(const char *server, int port, const char *ca_cert,
 	}
 
 	ret = attest_once(server, port, ca_cert, skip_verify, pin_sha256, paths,
-			  1);
+			  1, NULL);
 
 	printf("\n=== Attestation %s ===\n",
 	       ret == 0 ? "Successful" : "Failed");
@@ -1363,6 +1369,8 @@ static int attest_target_round(struct attest_target *t, int skip_verify,
 	time_t now = time(NULL);
 	int ret;
 
+	t->refusal = NULL;
+
 	/*
 	 * Ahead of both gates below: a token-only publisher's tokens are
 	 * signed with this key, and a title selecting a publisher with no
@@ -1417,7 +1425,8 @@ static int attest_target_round(struct attest_target *t, int skip_verify,
 		ret = attest_once(t->server, t->port,
 				  t->ca_cert[0] ? t->ca_cert : NULL,
 				  skip_verify, pin,
-				  t->has_profile ? &t->paths : NULL, 0);
+				  t->has_profile ? &t->paths : NULL, 0,
+				  &t->refusal);
 	}
 
 	if (ret == 0) {
@@ -1524,6 +1533,8 @@ static void publish_aggregate_status(const struct attest_target *targets,
 		sdnotify_status("Idle: no publisher configured");
 	else if (agg.considered == 0)
 		sdnotify_status("Idle: no title running, nothing reported");
+	else if (agg.refusal)
+		sdnotify_status("Attestation refused: %s", agg.refusal);
 	else
 		sdnotify_status("Attestation incomplete");
 }
