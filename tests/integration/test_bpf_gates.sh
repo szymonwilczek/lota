@@ -19,15 +19,16 @@
 #   file_mprotect   -> same gate, covered transitively when ld.so
 #                      maps the segment RW then upgrades to RX
 #   ptrace_access_check -> this script, "ptrace block" stage
+#   ptrace_traceme  -> this script, "traceme" stage
 #   task_kill       -> this script, "signal" stage
 #
-# Each stage spawns a small victim process that:
-#   1. lota_connect()
-#   2. lota_protect_self()
-#   3. Sleeps until its stdin closes
-# A separate attacker process attempts the hostile operation and
-# the script asserts the kernel returned -EPERM. A signal is not
-# hostile: stage 3 asserts it reaches the protected PID.
+# Each stage starts block_victim, which protects itself through
+# lota_connect() and lota_protect_self(). In stage 1 it maps evil.so
+# and in stage 2b it asks this script, its parent, to trace it; its
+# exit status reports whether the kernel refused. In stages 2 and 3 it
+# sleeps until its stdin closes: stage 2 asserts that strace gets
+# -EPERM on attach, and stage 3 that a signal, which is not hostile,
+# reaches the protected PID.
 #
 # The script is intentionally minimal: it exercises the gates,
 # does NOT measure throughput, and does NOT depend on any
@@ -136,6 +137,20 @@ else
 	FAIL "ptrace stage inconclusive; strace err:"
 	FAIL "%s" "$(cat /tmp/bpf-gates-strace.err)"
     fi
+fi
+
+#
+# Stage 2b: ptrace_traceme -- the protected victim asks this script,
+# its parent and outside its instance, to trace it.
+#
+TEST "ptrace_traceme refuses a parent outside the instance"
+rc=0
+"$VICTIM_BIN" --traceme >/tmp/bpf-gates-traceme.log 2>&1 || rc=$?
+if [[ $rc -eq 1 ]]; then
+    FAIL "PTRACE_TRACEME succeeded from a protected PID"
+elif [[ $rc -ne 0 ]]; then
+    FAIL "traceme stage inconclusive (rc=%d):" "$rc"
+    FAIL "%s" "$(cat /tmp/bpf-gates-traceme.log)"
 fi
 
 #

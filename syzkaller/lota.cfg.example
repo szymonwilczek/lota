@@ -60,6 +60,7 @@
     "bpf$OBJ_PIN_MAP",
     "bpf$OBJ_GET_MAP",
 
+    "ptrace",
     "ptrace$cont",
     "ptrace$setopts",
     "ptrace$poke",
