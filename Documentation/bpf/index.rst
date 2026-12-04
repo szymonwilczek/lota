@@ -47,9 +47,9 @@ After the load, in this order:
    cgroup hierarchy, or no such file, the map is frozen empty.
 #. The startup policy writes ``lota_config`` (`Mode and switches`_).
 #. Each program is attached. The start fails when one does not attach, or
-   when any of ``lota_ptrace_access_check``, ``lota_agent_exit``,
-   ``lota_no_core``, ``lota_agent_moved``, ``lota_stop_enter`` and
-   ``lota_stop_leave`` is missing from the object.
+   when any of ``lota_ptrace_access_check``, ``lota_ptrace_traceme``,
+   ``lota_agent_exit``, ``lota_no_core``, ``lota_agent_moved``,
+   ``lota_stop_enter`` and ``lota_stop_leave`` is missing from the object.
 
 Mode and switches
 =================
@@ -174,6 +174,11 @@ Processes and signals
   Rules with ``lota_ptrace_denied()`` and emits ``PTRACE`` or
   ``PTRACE_BLOCKED``. An access inside one instance is recorded in
   ``instance_actors``.
+
+``lsm/ptrace_traceme``
+  Rules a ``PTRACE_TRACEME`` as an attach by the parent to the calling task
+  with ``lota_ptrace_denied()``, and emits ``PTRACE`` or ``PTRACE_BLOCKED``.
+  An attach inside one instance is recorded in ``instance_actors``.
 
 ``lsm/task_kill``
   Rules with ``lota_signal_denied()`` on a signal at the agent or a

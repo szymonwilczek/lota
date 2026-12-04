@@ -1959,8 +1959,9 @@ note_instance_actor(struct task_struct *task,
 		val.exe_dev = ik.dev;
 		val.exe_ino = ik.ino;
 	}
-	val.uid = (u32)(bpf_get_current_uid_gid() & 0xFFFFFFFF);
-	bpf_get_current_comm(val.comm, sizeof(val.comm));
+
+	val.uid = BPF_CORE_READ(task, cred, uid.val);
+	bpf_probe_read_kernel_str(val.comm, sizeof(val.comm), &task->comm);
 	__builtin_memcpy(val.owner_comm, owner_comm, sizeof(val.owner_comm));
 
 	err = bpf_map_update_elem(&instance_actors, &key, &val, BPF_NOEXIST);
@@ -2445,6 +2446,42 @@ record_instance_access(struct task_struct *target,
 			    target_comm, kind);
 }
 
+/* emits PTRACE or PTRACE_BLOCKED for @tracer reaching @target */
+static __always_inline void report_ptrace(struct task_struct *tracer,
+					  struct task_struct *target,
+					  u32 lota_mode, int blocked,
+					  int inside)
+{
+	struct lota_exec_event *event = NULL;
+	u32 type = blocked ? LOTA_EVENT_PTRACE_BLOCKED : LOTA_EVENT_PTRACE;
+
+	if (!should_emit_event(lota_mode, blocked, type))
+		return;
+
+	event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
+	if (!event) {
+		inc_stat(STAT_RINGBUF_DROPS);
+		return;
+	}
+
+	__builtin_memset(event, 0, sizeof(*event));
+	event->timestamp_ns = bpf_ktime_get_ns();
+	event->event_type = type;
+	if (inside)
+		event->flags |= LOTA_EVENT_FLAG_INSIDE_INSTANCE;
+	event->tgid = BPF_CORE_READ(tracer, tgid);
+	event->pid = BPF_CORE_READ(tracer, pid);
+	event->uid = BPF_CORE_READ(tracer, cred, uid.val);
+	event->target_pid = BPF_CORE_READ(target, pid);
+	bpf_probe_read_kernel_str(event->comm, sizeof(event->comm),
+				  &tracer->comm);
+	bpf_probe_read_kernel_str(event->filename, LOTA_MAX_COMM_LEN,
+				  &target->comm);
+
+	bpf_ringbuf_submit(event, 0);
+	inc_stat(STAT_EVENTS_SENT);
+}
+
 /* ======================================================================
  * LSM hook: ptrace_access_check
  *
@@ -2459,14 +2496,11 @@ int BPF_PROG(lota_ptrace_access_check, struct task_struct *child,
 {
 	struct lota_instance_entry target_id = {};
 	struct lota_instance_entry actor_id = {};
-	struct lota_exec_event *event = NULL;
 	struct task_struct *current;
 	int target_protected;
 	int inside = 0;
 	u32 lota_mode;
-	u32 child_pid;
 	int blocked = 0;
-	int emit_event = 0;
 
 	if (ret != 0)
 		return -EPERM;
@@ -2475,14 +2509,12 @@ int BPF_PROG(lota_ptrace_access_check, struct task_struct *child,
 
 	lota_mode = get_mode();
 
-	child_pid = BPF_CORE_READ(child, pid);
-
 	if (lota_ptrace_agent_read_exempt(mode, is_current_lota_agent_task()))
 		return 0;
 
+	current = (struct task_struct *)bpf_get_current_task_btf();
 	target_protected = task_instance(child, &target_id);
 	if (target_protected) {
-		current = (struct task_struct *)bpf_get_current_task_btf();
 		inside = lota_inside_instance(
 			task_instance(current, &actor_id), actor_id.root_tgid,
 			actor_id.root_start_ticks, target_protected,
@@ -2494,37 +2526,7 @@ int BPF_PROG(lota_ptrace_access_check, struct task_struct *child,
 				     is_lota_agent_task(child),
 				     target_protected && !inside);
 
-	emit_event = should_emit_event(lota_mode, blocked,
-				       blocked ? LOTA_EVENT_PTRACE_BLOCKED :
-						 LOTA_EVENT_PTRACE);
-	if (emit_event) {
-		event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
-	}
-	if (event) {
-		__builtin_memset(event, 0, sizeof(*event));
-		event->timestamp_ns = bpf_ktime_get_ns();
-		event->event_type = blocked ? LOTA_EVENT_PTRACE_BLOCKED :
-					      LOTA_EVENT_PTRACE;
-		if (inside)
-			event->flags |= LOTA_EVENT_FLAG_INSIDE_INSTANCE;
-		event->tgid = bpf_get_current_pid_tgid() >> 32;
-		event->pid = bpf_get_current_pid_tgid() & 0xFFFFFFFF;
-		event->uid = (u32)(bpf_get_current_uid_gid() & 0xFFFFFFFF);
-		event->target_pid = child_pid;
-
-		bpf_get_current_comm(event->comm, sizeof(event->comm));
-
-		const char *child_comm = BPF_CORE_READ(child, comm);
-		if (child_comm) {
-			bpf_probe_read_kernel_str(
-				event->filename, LOTA_MAX_COMM_LEN, child_comm);
-		}
-
-		bpf_ringbuf_submit(event, 0);
-		inc_stat(STAT_EVENTS_SENT);
-	} else if (emit_event) {
-		inc_stat(STAT_RINGBUF_DROPS);
-	}
+	report_ptrace(current, child, lota_mode, blocked, inside);
 
 	if (blocked) {
 		inc_stat(STAT_PTRACE_BLOCKED);
@@ -2538,6 +2540,62 @@ int BPF_PROG(lota_ptrace_access_check, struct task_struct *child,
 			lota_ptrace_is_attach(mode) ?
 				LOTA_INSTANCE_ACTOR_PTRACE_ATTACH :
 				LOTA_INSTANCE_ACTOR_PTRACE_READ);
+
+	return 0;
+}
+
+/* ======================================================================
+ * LSM hook: ptrace_traceme
+ *
+ * PTRACE_TRACEME makes @parent the tracer of the current task and never
+ * asks ptrace_access_check, so it is ruled as an attach by @parent.
+ * ====================================================================== */
+SEC("lsm/ptrace_traceme")
+int BPF_PROG(lota_ptrace_traceme, struct task_struct *parent, int ret)
+{
+	struct lota_instance_entry target_id = {};
+	struct lota_instance_entry actor_id = {};
+	struct task_struct *current;
+	char comm[LOTA_MAX_COMM_LEN] = {};
+	int target_protected;
+	int inside = 0;
+	u32 lota_mode;
+	int blocked;
+
+	if (ret != 0)
+		return -EPERM;
+
+	inc_stat(STAT_PTRACE_ATTEMPTS);
+
+	lota_mode = get_mode();
+	current = (struct task_struct *)bpf_get_current_task_btf();
+
+	target_protected = task_instance(current, &target_id);
+	if (target_protected) {
+		inside = lota_inside_instance(
+			task_instance(parent, &actor_id), actor_id.root_tgid,
+			actor_id.root_start_ticks, target_protected,
+			target_id.root_tgid, target_id.root_start_ticks);
+	}
+
+	blocked = lota_ptrace_denied(LOTA_PTRACE_MODE_ATTACH, lota_mode,
+				     get_config(LOTA_CFG_BLOCK_PTRACE),
+				     is_lota_agent_task(current),
+				     target_protected && !inside);
+
+	report_ptrace(parent, current, lota_mode, blocked, inside);
+
+	if (blocked) {
+		inc_stat(STAT_PTRACE_BLOCKED);
+		return -EPERM;
+	}
+
+	if (inside) {
+		bpf_get_current_comm(comm, sizeof(comm));
+		note_instance_actor(parent, &target_id,
+				    BPF_CORE_READ(current, tgid), comm,
+				    LOTA_INSTANCE_ACTOR_PTRACE_ATTACH);
+	}
 
 	return 0;
 }

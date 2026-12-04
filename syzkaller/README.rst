@@ -93,6 +93,8 @@ Every LSM program the harness attaches has a row naming the
 +------------------------------+------------------------------------------------------+
 | ``ptrace_access_check``      | ``ptrace$setopts`` (PTRACE_SEIZE)                    |
 +------------------------------+------------------------------------------------------+
+| ``ptrace_traceme``           | ``ptrace`` (PTRACE_TRACEME)                          |
++------------------------------+------------------------------------------------------+
 | ``task_kill``                | ``kill``, ``tgkill``, ``pidfd_send_signal``          |
 +------------------------------+------------------------------------------------------+
 | ``file_send_sigiotask``      | ``fcntl$setown``, ``fcntl$setsig``                   |
