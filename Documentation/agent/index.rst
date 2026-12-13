@@ -92,7 +92,10 @@ fails ends the start with the exit status listed below.
    here leaves PCR 14 untouched.
 #. It opens the IPC socket, or takes it from ``lota-agent.socket``, then the
    container listener and D-Bus.
-#. It reads the IOMMU, kernel appraisal and Secure Boot state, and logs it.
+#. It reads the IOMMU, kernel appraisal and Secure Boot state, logs it, and
+   sets ``IOMMU_OK``, ``KERNEL_APPRAISAL`` and ``SECURE_BOOT`` in the status
+   word that ``GET_STATUS``, D-Bus and the flags of every token carry
+   (:doc:`ipc`).
 #. It refuses a host that did not boot via UEFI.
 #. It opens the TPM, binds the first publisher's profile, and provisions the
    AIK (:doc:`tpm`). A profile that does not bind is a warning; tokens are
