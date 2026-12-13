@@ -287,6 +287,11 @@ re-anchored on the low-firmware-assurance path (operator review
 recommended)`` and lists the client under ``GET /api/v1/reanchor/review``
 until an operator acknowledges it.
 
+The firmware version comes from the report's ESRT entry, which the quote does
+not bind (:doc:`report-format`). It decides the firmware-version escalations,
+the path and its interval; the Secure Boot conditions come from the event log
+the quoted PCRs prove.
+
 Boot entries
 ------------
 

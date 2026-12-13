@@ -211,10 +211,13 @@ Offset Size Field                    Content
 ====== ==== ======================== ======================================
 
 Offsets are from the start of the entry. The agent reads it from
-``/sys/firmware/efi/esrt/entries``. The firmware version guards a
-self-service re-anchor against rollback. ``present`` 0 puts it on the
-low-firmware-assurance path when the pinned baseline had no ESRT either, and
-escalates it when the baseline had one ("Re-anchor" in :doc:`index`).
+``/sys/firmware/efi/esrt/entries``. The entry is the agent's declaration:
+neither the binding nonce nor the event log covers it. In a self-service
+re-anchor it decides the firmware-version escalations, the path and its
+interval; the Secure Boot conditions come from the event log. ``present``
+0 puts it on the low-firmware-assurance path when the pinned baseline had
+no ESRT either, and escalates it when the baseline had one ("Re-anchor"
+in :doc:`index`).
 
 MOK list
 --------
