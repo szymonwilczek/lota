@@ -20,8 +20,14 @@ ends with ``sudo lota-install`` (:doc:`lota-install`).
 The source RPM
 ==============
 
-COPR runs ``make -f .copr/Makefile srpm outdir=DIR``, which runs ``make
-srpm OUTDIR=DIR`` (:ghsrc:`.copr/Makefile`). ``make srpm``:
+COPR holds no signing key, so it ships the enforcement object the release
+signed. COPR runs ``make -f .copr/Makefile srpm outdir=DIR``
+(:ghsrc:`.copr/Makefile`), which downloads ``lota-agent`` of the release
+tagged ``v`` and ``VERSION`` from GitHub, takes ``lota_lsm.bpf.o``, its
+``.sig`` and ``enforcement.pub`` out of it, and runs ``make srpm OUTDIR=DIR
+SIGNED_OBJECT_DIR=<those files>``, after installing ``curl``, ``cpio``
+and ``git`` into the source RPM chroot, which has none of them. The build
+therefore runs only once the release exists. ``make srpm``:
 
 #. runs ``make check-package-manifests``, which fails when the spec and the
    nfpm configurations describe different packages
@@ -30,6 +36,8 @@ srpm OUTDIR=DIR`` (:ghsrc:`.copr/Makefile`). ``make srpm``:
 #. archives ``HEAD`` with ``git archive``;
 #. fills the spec's ``@VERSION@`` and ``@CHANGELOG@`` from ``VERSION``, the
    version ``0.9.0-rc1`` becoming ``0.9.0~rc1``;
+#. with ``SIGNED_OBJECT_DIR``, adds the three files as sources and sets
+   ``lota_signed_object`` in the spec;
 #. builds the source RPM with ``rpmbuild -bs`` into ``OUTDIR``,
    ``build/srpm`` by default.
 
@@ -45,7 +53,9 @@ Rebuilding
    rpmbuild --rebuild --define "lota_signing_key /path/to/enforcement.key" \
        lota-VERSION.src.rpm
 
-``%build`` refuses before compiling without ``lota_signing_key``, and signs
+A source RPM that carries the release's object builds without a key:
+``%build`` compiles the rest and ships that object, its signature and key.
+Any other refuses before compiling without ``lota_signing_key``, and signs
 the enforcement object with ``make sign-bpf``. The public half is read from
 the key's path ending in ``.pub``, or from ``lota_signing_pubkey``.
 

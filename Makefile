@@ -800,9 +800,13 @@ observability-lint:
 
 # @VERSION@ and @CHANGELOG@ in the spec are filled from VERSION; a changelog
 # entry is added unless the spec holds one for this version and release.
+# SIGNED_OBJECT_DIR holds a release's lota_lsm.bpf.o, its .sig and
+# enforcement.pub, which the package then ships in place of signing.
 SRPM_TREE := $(BUILD_DIR)/srpmtree
 SRPM_SPEC := $(SRPM_TREE)/SPECS/lota.spec
 OUTDIR ?= $(BUILD_DIR)/srpm
+SIGNED_OBJECT_DIR ?=
+SIGNED_OBJECT_FILES := lota_lsm.bpf.o lota_lsm.bpf.o.sig enforcement.pub
 
 .PHONY: srpm
 srpm: check-package-manifests
@@ -810,7 +814,10 @@ srpm: check-package-manifests
 	$(Q)mkdir -p $(SRPM_TREE)/SOURCES $(SRPM_TREE)/SPECS $(OUTDIR)
 	$(Q)git archive --format=tar.gz --prefix=lota-$(RPM_VERSION)/ \
 		-o $(SRPM_TREE)/SOURCES/lota-$(RPM_VERSION).tar.gz HEAD
+	$(Q)$(if $(SIGNED_OBJECT_DIR),cp $(addprefix $(SIGNED_OBJECT_DIR)/,$(SIGNED_OBJECT_FILES)) \
+		$(SRPM_TREE)/SOURCES/)
 	$(Q)awk -v ver='$(RPM_VERSION)' -v src='$(PROJECT_VERSION)' \
+		-v signed='$(if $(SIGNED_OBJECT_DIR),1,0)' \
 		-v date="$$(LC_ALL=C git log -1 --format=%cd --date=format:'%a %b %d %Y')" ' \
 	NR == FNR { \
 		if ($$1 == "Release:") { rel = $$2; sub(/%.*/, "", rel) } \
@@ -824,6 +831,7 @@ srpm: check-package-manifests
 		next; \
 	} \
 	{ gsub(/@VERSION@/, ver) } \
+	$$0 == "@SIGNED_OBJECT@" { print "%global lota_signed_object " signed; next } \
 	$$0 == "@CHANGELOG@" { \
 		if (!released) { \
 			print "* " date " " who " - " ver "-" rel; \
