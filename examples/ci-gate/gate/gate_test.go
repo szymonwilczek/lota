@@ -475,6 +475,25 @@ func TestRelease_RefusesMalformedInput(t *testing.T) {
 	}
 }
 
+func TestRelease_NonceCannotForgeAnAuditLine(t *testing.T) {
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	g := newGate(t, key, flagAttested, 15*time.Minute)
+	var audit bytes.Buffer
+	g.audit = log.New(&audit, "", 0)
+
+	nonce := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	body := `{"nonce":"` + nonce[:4] + `\r\n` + nonce[4:] + `","token":"AAAA"}`
+	w := httptest.NewRecorder()
+	g.routes().ServeHTTP(w, httptest.NewRequest(http.MethodPost,
+		"/release", strings.NewReader(body)))
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status %d", w.Code)
+	}
+	if n := strings.Count(audit.String(), "\n"); n != 1 {
+		t.Fatalf("audit wrote %d lines: %q", n, audit.String())
+	}
+}
+
 func TestParseFlags(t *testing.T) {
 	mask, err := parseFlags("attested, secureboot")
 	if err != nil {

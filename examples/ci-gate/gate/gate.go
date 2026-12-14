@@ -198,6 +198,8 @@ func (g *gate) writeJSON(w http.ResponseWriter, status int, payload any) {
 // shortNonce keeps a prefix of the nonce for the audit log, enough to
 // correlate a request without logging the whole challenge.
 func shortNonce(nonce string) string {
+	nonce = strings.ReplaceAll(nonce, "\n", "")
+	nonce = strings.ReplaceAll(nonce, "\r", "")
 	if len(nonce) > 12 {
 		return nonce[:12] + "..."
 	}
