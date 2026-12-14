@@ -47,19 +47,25 @@ static FILE *open_private(const char *path)
 static int write_anchor(const char *path, EVP_PKEY *pkey, const char *cn)
 {
 	X509 *x = X509_new();
+	X509_NAME *name = X509_NAME_new();
 	FILE *f;
 	int ok = 0;
 
-	if (!x)
+	if (!x || !name) {
+		X509_free(x);
+		X509_NAME_free(name);
 		return -1;
+	}
 	X509_set_version(x, 2);
 	ASN1_INTEGER_set(X509_get_serialNumber(x), 1);
 	X509_gmtime_adj(X509_getm_notBefore(x), 0);
 	X509_gmtime_adj(X509_getm_notAfter(x), 3600);
 	X509_set_pubkey(x, pkey);
-	X509_NAME_add_entry_by_txt(X509_get_subject_name(x), "CN", MBSTRING_ASC,
+	X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
 				   (const unsigned char *)cn, -1, -1, 0);
-	X509_set_issuer_name(x, X509_get_subject_name(x));
+	X509_set_subject_name(x, name);
+	X509_set_issuer_name(x, name);
+	X509_NAME_free(name);
 	if (X509_sign(x, pkey, EVP_sha256())) {
 		f = open_private(path);
 		if (f) {
