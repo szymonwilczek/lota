@@ -13,8 +13,8 @@ through a manufacturer-backed TPM, booted into an approved firmware and Secure
 Boot state, runs the expected LOTA agent image, and enforces the configured
 runtime gates through BPF LSM.
 
-LOTA is not an anti-cheat engine. It is a hardware-backed trust substrate that
-game, anti-cheat and fleet policy can build on.
+Games, anti-cheats, and fleet tools are built on LOTA, using its host
+attestations to make their own access and policy decisions.
 
 Trust chain overview
 ====================
@@ -38,11 +38,26 @@ The production trust chain is::
       - verifies TPM quote freshness
       - enforces PCR, boot, runtime, and token policy
 
-The verifier trusts a CA-issued AIK certificate, not an agent-asserted public
-key. Firmware and Secure Boot state are pinned through PCR 0, PCR 1, and PCR 7.
-LOTA's own boot commitment is bound through PCR14. Runtime protection is
-enforced by the agent and BPF LSM hooks, with fs-verity, SELinux, lockdown,
-module signing, and signed BPF objects forming the production floor.
+Each step has its own page:
+
+- how the Attestation CA validates an EK certificate and issues an AIK one:
+  `Documentation/admin-guide/bringup/ca-enrollment.rst
+  <Documentation/admin-guide/bringup/ca-enrollment.rst>`_
+- what the verifier checks in a round, including the AIK certificate:
+  `Documentation/verifier/index.rst <Documentation/verifier/index.rst>`_
+- the attestation token and the PCRs it quotes:
+  `Documentation/agent/tokens.rst <Documentation/agent/tokens.rst>`_
+- how a relying party interprets boot measurements from PCRs 0, 1, 7, and 14:
+  `Documentation/agent/boot-evidence.rst
+  <Documentation/agent/boot-evidence.rst>`_
+- code mapped into a protected process:
+  `Documentation/agent/runtime-measurement.rst
+  <Documentation/agent/runtime-measurement.rst>`_
+- what BPF LSM blocks from reaching a protected process:
+  `Documentation/agent/protection.rst <Documentation/agent/protection.rst>`_
+- host checks run every time the agent starts:
+  `Documentation/admin-guide/bringup/gate-matrix.rst
+  <Documentation/admin-guide/bringup/gate-matrix.rst>`_
 
 For the complete security boundary, read
 `Documentation/security/threat-model.rst
