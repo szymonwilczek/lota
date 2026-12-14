@@ -762,7 +762,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [43, 44]
+        version: [44, 45]
     container:
       image: fedora:${{ matrix.version }}
     steps:
@@ -971,7 +971,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [43, 44]
+        version: [44, 45]
     container:
       image: fedora:${{ matrix.version }}
     steps:

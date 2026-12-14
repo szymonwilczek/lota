@@ -59,7 +59,7 @@ output of ``tests/lib/summary.sh`` to their summary page.
   ``CLANG=clang-22`` and libbpf built from source.
 
 ``fedora-build``
-  ``make all`` and ``make test-unit`` in Fedora 43 and 44 containers,
+  ``make all`` and ``make test-unit`` in Fedora 44 and 45 containers,
   against the distribution libbpf.
 
 ``examples``
@@ -71,7 +71,7 @@ output of ``tests/lib/summary.sh`` to their summary page.
   ``make SANITIZE=address,undefined test-unit`` under gcc
   (``sanitizers``) and under clang (``sanitizers-clang``),
   ``make SANITIZE=thread test-unit`` (``sanitizers-thread``), and on
-  Fedora 43 and 44 the address and undefined run followed by
+  Fedora 44 and 45 the address and undefined run followed by
   ``make valgrind-unit`` (``sanitizers-fedora``).
 
 ``sanitizers-full-build``
