@@ -106,9 +106,8 @@ verify_reload_downgrade_authorization_fd(int config_fd, const char *config_path,
 	int ret;
 
 	if (!cfg || cfg->policy_pubkey[0] == '\0') {
-		lota_err("Refusing ENFORCE mode downgrade on reload: "
-			 "policy_pubkey is not "
-			 "configured");
+		lota_err("Refusing to weaken enforcement on reload: "
+			 "policy_pubkey is not configured");
 		return -EKEYREJECTED;
 	}
 
@@ -134,6 +133,9 @@ verify_reload_downgrade_authorization_fd(int config_fd, const char *config_path,
 	}
 	if (sig_fd < 0) {
 		ret = -errno ? -errno : -ENOENT;
+		lota_err("Refusing to weaken enforcement on reload: cannot "
+			 "open %s (%s)",
+			 sig_path, strerror(-ret));
 		free(cfg_data);
 		free(sig_path);
 		return ret;
@@ -152,14 +154,53 @@ verify_reload_downgrade_authorization_fd(int config_fd, const char *config_path,
 	free(sig_path);
 
 	if (ret < 0) {
-		lota_err("Refusing ENFORCE mode downgrade on reload: config "
-			 "signature "
-			 "verification failed (%s)",
+		lota_err("Refusing to weaken enforcement on reload: config "
+			 "signature verification failed (%s)",
 			 strerror(-ret));
 		return ret;
 	}
 
 	return 0;
+}
+
+/* A second lookup by path could name a file swapped in after the check */
+static int resolve_trust_libs(const struct lota_config *new_cfg,
+			      struct bpf_trusted_lib_set *keys)
+{
+	keys->count = 0;
+	for (int i = 0; i < new_cfg->trust_lib_count; i++) {
+		int ret = bpf_loader_resolve_trusted_lib(new_cfg->trust_libs[i],
+							 keys);
+
+		if (ret < 0) {
+			lota_err("Cannot resolve trusted lib %s on reload: %s",
+				 new_cfg->trust_libs[i], strerror(-ret));
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static bool reload_weakens_enforcement(const struct lota_config *new_cfg,
+				       int mode, int new_mode, bool strict_mmap,
+				       bool strict_exec, bool block_ptrace,
+				       bool strict_modules,
+				       bool block_anon_exec, bool new_trust)
+{
+	if (mode != LOTA_MODE_ENFORCE)
+		return false;
+
+	if (new_mode == LOTA_MODE_MONITOR)
+		return true;
+	if (strict_mmap && (!new_cfg->strict_mmap || new_trust))
+		return true;
+	if (strict_exec && !new_cfg->strict_exec)
+		return true;
+	if (block_ptrace && !new_cfg->block_ptrace)
+		return true;
+	if (strict_modules && !new_cfg->strict_modules)
+		return true;
+	return block_anon_exec && !new_cfg->block_anon_exec;
 }
 
 static void apply_runtime_flags_transactional(
@@ -495,80 +536,57 @@ static void reload_protected_pids(const struct lota_config *new_cfg,
 	*protect_pid_count = 0;
 }
 
+/* Untrusting by path misses the key of a replaced file */
 static void reload_trust_libs(const struct lota_config *new_cfg,
+			      const struct bpf_trusted_lib_set *keys,
+			      int resolve_ret,
 			      char trust_libs[LOTA_CONFIG_MAX_LIBS][PATH_MAX],
 			      int *trust_lib_count)
 {
-	int old_trust_lib_count = *trust_lib_count;
-	bool trust_reload_failed = false;
-	int applied_libs = 0;
+	struct bpf_trusted_lib_set *saved;
+	int ret;
 
-	char (*old_trust_libs)[PATH_MAX] =
-		calloc(LOTA_CONFIG_MAX_LIBS, sizeof(*old_trust_libs));
+	if (resolve_ret < 0)
+		goto keep;
 
-	if (!old_trust_libs) {
+	saved = calloc(1, sizeof(*saved));
+	if (!saved) {
 		lota_err("Failed to allocate the trusted-library rollback "
 			 "snapshot; keeping the current set");
 		return;
 	}
 
-	for (int k = 0; k < old_trust_lib_count; k++) {
-		copy_path(old_trust_libs[k], trust_libs[k]);
-	}
-
-	for (int k = 0; k < old_trust_lib_count; k++) {
-		int untrust_ret = bpf_loader_untrust_lib(&g_agent.bpf_ctx,
-							 old_trust_libs[k]);
-		if (untrust_ret < 0 && untrust_ret != -ENOENT) {
-			lota_err(
-				"Failed to remove trusted lib %s on reload: %s",
-				old_trust_libs[k], strerror(-untrust_ret));
-			trust_reload_failed = true;
-			break;
+	ret = bpf_loader_take_trusted_libs(&g_agent.bpf_ctx, saved);
+	if (ret < 0) {
+		lota_err("Failed to empty the trusted libraries on reload: %s",
+			 strerror(-ret));
+	} else {
+		ret = bpf_loader_put_trusted_libs(&g_agent.bpf_ctx, keys);
+		if (ret < 0) {
+			lota_err("Failed to trust the libraries on reload: %s",
+				 strerror(-ret));
+			bpf_loader_take_trusted_libs(&g_agent.bpf_ctx, NULL);
 		}
 	}
 
-	for (int k = 0; !trust_reload_failed && k < new_cfg->trust_lib_count;
-	     k++) {
-		const char *lib = new_cfg->trust_libs[k];
-		int trust_ret = bpf_loader_trust_lib(&g_agent.bpf_ctx, lib);
-		if (trust_ret < 0) {
-			lota_err("Failed to trust lib %s on reload: %s", lib,
-				 strerror(-trust_ret));
-			trust_reload_failed = true;
-			break;
-		}
-		copy_path(trust_libs[applied_libs], lib);
-		applied_libs++;
+	if (ret < 0) {
+		ret = bpf_loader_put_trusted_libs(&g_agent.bpf_ctx, saved);
+		if (ret < 0)
+			lota_err("Failed to restore the trusted libraries "
+				 "after reload error: %s",
+				 strerror(-ret));
+		free(saved);
+		goto keep;
 	}
 
-	if (trust_reload_failed) {
-		for (int k = 0; k < applied_libs; k++)
-			bpf_loader_untrust_lib(&g_agent.bpf_ctx, trust_libs[k]);
+	for (int k = 0; k < new_cfg->trust_lib_count; k++)
+		copy_path(trust_libs[k], new_cfg->trust_libs[k]);
+	*trust_lib_count = new_cfg->trust_lib_count;
+	free(saved);
+	return;
 
-		int restored_libs = 0;
-		for (int k = 0; k < old_trust_lib_count; k++) {
-			int restore_ret = bpf_loader_trust_lib(
-				&g_agent.bpf_ctx, old_trust_libs[k]);
-			if (restore_ret < 0) {
-				lota_err("Failed to restore trusted lib %s "
-					 "after reload error: %s",
-					 old_trust_libs[k],
-					 strerror(-restore_ret));
-				continue;
-			}
-			copy_path(trust_libs[restored_libs], old_trust_libs[k]);
-			restored_libs++;
-		}
-		*trust_lib_count = restored_libs;
-		lota_warn(
-			"Keeping previous trusted library set after reload errors");
-		free(old_trust_libs);
-		return;
-	}
-
-	*trust_lib_count = applied_libs;
-	free(old_trust_libs);
+keep:
+	lota_warn("Keeping previous trusted library set after reload errors");
 }
 
 static void warn_startup_switch(const char *key, bool now, bool next)
@@ -671,6 +689,7 @@ int agent_reload_config(const char *config_path, struct lota_config *cfg,
 			char trust_libs[LOTA_CONFIG_MAX_LIBS][PATH_MAX],
 			int *trust_lib_count)
 {
+	struct bpf_trusted_lib_set lib_keys;
 	struct lota_config *new_cfg = NULL;
 	const char *cfg_path = (config_path && config_path[0]) ?
 				       config_path :
@@ -719,11 +738,23 @@ int agent_reload_config(const char *config_path, struct lota_config *cfg,
 	}
 
 	int new_mode = parse_mode(new_cfg->mode);
-	if (*mode == LOTA_MODE_ENFORCE && new_mode == LOTA_MODE_MONITOR) {
+
+	keep_command_line_switches(new_cfg);
+	merge_command_line_state(new_cfg);
+
+	int resolve_ret = resolve_trust_libs(new_cfg, &lib_keys);
+	bool new_trust =
+		resolve_ret < 0 ||
+		bpf_loader_holds_trusted_libs(&g_agent.bpf_ctx, &lib_keys) != 1;
+
+	if (reload_weakens_enforcement(new_cfg, *mode, new_mode, *strict_mmap,
+				       *strict_exec, *block_ptrace,
+				       *strict_modules, *block_anon_exec,
+				       new_trust)) {
 		int auth_ret = verify_reload_downgrade_authorization_fd(
 			cfg_fd, cfg_path, cfg);
 		if (auth_ret < 0) {
-			lota_err("Unauthorized ENFORCE mode downgrade request "
+			lota_err("Unauthorized enforcement downgrade on reload "
 				 "ignored");
 			close(cfg_fd);
 			config_free(new_cfg);
@@ -750,8 +781,6 @@ int agent_reload_config(const char *config_path, struct lota_config *cfg,
 		*mode = new_mode;
 	}
 
-	keep_command_line_switches(new_cfg);
-
 	apply_runtime_flags_transactional(new_cfg, strict_mmap, strict_exec,
 					  block_ptrace, strict_modules,
 					  block_anon_exec);
@@ -760,12 +789,11 @@ int agent_reload_config(const char *config_path, struct lota_config *cfg,
 	if (strcmp(new_cfg->log_level, cfg->log_level) != 0)
 		lota_info("Log level changed to %s", new_cfg->log_level);
 
-	merge_command_line_state(new_cfg);
-
 	reload_protected_pids(new_cfg, protect_pids, protect_pid_count);
 	lota_info("Protected PIDs reloaded (%d entries)", *protect_pid_count);
 
-	reload_trust_libs(new_cfg, trust_libs, trust_lib_count);
+	reload_trust_libs(new_cfg, &lib_keys, resolve_ret, trust_libs,
+			  trust_lib_count);
 	lota_info("Trusted libs reloaded (%d entries)", *trust_lib_count);
 
 	warn_startup_only(cfg, new_cfg);

@@ -2604,6 +2604,104 @@ int bpf_loader_untrust_lib(struct bpf_loader_ctx *ctx, const char *path)
 	return 0;
 }
 
+int bpf_loader_take_trusted_libs(struct bpf_loader_ctx *ctx,
+				 struct bpf_trusted_lib_set *saved)
+{
+	struct trusted_lib_key key;
+
+	if (saved)
+		saved->count = 0;
+
+	if (!ctx || !ctx->loaded)
+		return -EINVAL;
+
+	if (ctx->trusted_libs_fd < 0)
+		return -ENOTSUP;
+
+	for (int i = 0; i <= LOTA_MAX_TRUSTED_LIBS; i++) {
+		if (bpf_map_get_next_key(ctx->trusted_libs_fd, NULL, &key) < 0)
+			return errno == ENOENT ? 0 : -errno;
+		if (bpf_map_delete_elem(ctx->trusted_libs_fd, &key) < 0)
+			return -errno;
+		if (saved && saved->count < LOTA_MAX_TRUSTED_LIBS) {
+			saved->keys[saved->count].dev = key.dev;
+			saved->keys[saved->count].ino = key.ino;
+			saved->count++;
+		}
+	}
+
+	return -EOVERFLOW;
+}
+
+int bpf_loader_put_trusted_libs(struct bpf_loader_ctx *ctx,
+				const struct bpf_trusted_lib_set *saved)
+{
+	uint32_t value = 1;
+	int ret = 0;
+
+	if (!ctx || !ctx->loaded || !saved)
+		return -EINVAL;
+
+	if (ctx->trusted_libs_fd < 0)
+		return -ENOTSUP;
+
+	for (int i = 0; i < saved->count; i++) {
+		struct trusted_lib_key key = { .dev = saved->keys[i].dev,
+					       .ino = saved->keys[i].ino };
+
+		if (bpf_map_update_elem(ctx->trusted_libs_fd, &key, &value,
+					BPF_ANY) < 0 &&
+		    ret == 0)
+			ret = -errno;
+	}
+
+	return ret;
+}
+
+int bpf_loader_resolve_trusted_lib(const char *path,
+				   struct bpf_trusted_lib_set *set)
+{
+	struct trusted_lib_key key = { 0 };
+	int ret;
+
+	if (!path || !set)
+		return -EINVAL;
+
+	if (set->count >= LOTA_MAX_TRUSTED_LIBS)
+		return -ENOSPC;
+
+	ret = trusted_lib_key_for_file(path, &key);
+	if (ret < 0)
+		return ret;
+
+	set->keys[set->count].dev = key.dev;
+	set->keys[set->count].ino = key.ino;
+	set->count++;
+	return 0;
+}
+
+int bpf_loader_holds_trusted_libs(struct bpf_loader_ctx *ctx,
+				  const struct bpf_trusted_lib_set *set)
+{
+	uint32_t value;
+
+	if (!ctx || !ctx->loaded || !set)
+		return -EINVAL;
+
+	if (ctx->trusted_libs_fd < 0)
+		return -ENOTSUP;
+
+	for (int i = 0; i < set->count; i++) {
+		struct trusted_lib_key key = { .dev = set->keys[i].dev,
+					       .ino = set->keys[i].ino };
+
+		if (bpf_map_lookup_elem(ctx->trusted_libs_fd, &key, &value) < 0)
+			return errno == ENOENT ? 0 : -errno;
+	}
+
+	return 1;
+}
+
 static int read_stat(int stats_fd, uint32_t key, uint64_t *out)
 {
 	uint64_t value;
