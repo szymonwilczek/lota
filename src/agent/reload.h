@@ -24,7 +24,7 @@
  * @trust_libs: Current trusted libraries; rewritten when applied.
  * @trust_lib_count: Their number.
  *
- * Leaving enforce for monitor needs the file's .sig to verify against the
+ * Weakening enforce mode needs the file's .sig to verify against the
  * policy_pubkey in @cfg. A change that fails to apply is logged and the old
  * state restored where the agent can, and the call still returns 0.
  * allow_verity, bench, kernel_path, the seal_* switches and

@@ -105,7 +105,7 @@ column says what ``SIGHUP`` does with a changed value (`Reloading`_).
      - Next start.
    * - ``policy_pubkey``
      - Path of the key that verifies the object's signature, and the
-       file's own signature on a reload that leaves ``enforce``.
+       file's own signature on a reload that weakens ``enforce``.
      - Next start.
    * - ``bench``
      - Boolean, default false: write ``/run/lota/bench.json``.
@@ -221,12 +221,22 @@ A file that does not load leaves the running state untouched, and a missing
 file is a warning.
 
 The daemon applies a changed ``mode``, the five switches, ``protect_pid``,
-``trust_lib``, ``log_level`` and the profiles at once. A reload that leaves
-``enforce`` needs a ``<file>.sig`` beside the file that verifies under the
-key the daemon started with (``--policy-pubkey``, ``policy_pubkey``,
-``/etc/lota/policy.pub``, then ``enforcement.pub``); otherwise the reload is
-refused whole. A switch, library or PID given on the command
-line stays in effect even when the file drops it.
+``trust_lib``, ``log_level`` and the profiles at once. In ``enforce``, a
+reload that switches to ``monitor``, turns off a switch that is on, or, while
+``strict_mmap`` is on, trusts a file not trusted yet needs a ``<file>.sig``
+beside the file that verifies under the key the daemon started with
+(``--policy-pubkey``, ``policy_pubkey``, ``/etc/lota/policy.pub``, then
+``enforcement.pub``); otherwise the reload is refused whole. Turning a switch
+on needs no signature. A switch, library or PID given on the command line
+stays in effect even when the file drops it. The reload trusts the file each
+``trust_lib`` path names when it checks the path, so a file replaced under a
+trusted path, as a package update does, is not trusted yet: while
+``strict_mmap`` is on and the file or the command line still names that path,
+every unsigned reload is refused whole, also one that only turns a switch on,
+until a signed file or a restart trusts it.
+
+At start there is no earlier state to weaken: the file and the command line
+set the switches, and the flags of every token show which ones apply.
 
 Every key marked "Next start" keeps the value the agent started with. For
 ``allow_verity``, ``bench``, the three ``seal_*`` keys, ``kernel_path``,

@@ -39,35 +39,109 @@
 
 struct agent_globals g_agent;
 
-/* What the BPF layer currently holds, as this test's stubs see it */
+/* Trusted keys "<path>#<n>": n is 1 for a file replaced under the path */
 static char stub_trusted[LOTA_CONFIG_MAX_LIBS][PATH_MAX];
 static int stub_trusted_count;
 static uint32_t stub_protected[64];
 static int stub_protected_count;
+static const char *stub_replaced_lib;
+static bool stub_replace_after_lookup;
 
-int bpf_loader_trust_lib(struct bpf_loader_ctx *ctx, const char *path)
+/* Set keys: dev is the index here plus one */
+static char stub_keys[2 * LOTA_CONFIG_MAX_LIBS][PATH_MAX];
+static int stub_key_count;
+
+static int stub_key_index(const char *key)
 {
-	(void)ctx;
-	if (!path || stub_trusted_count >= LOTA_CONFIG_MAX_LIBS)
-		return -EINVAL;
-	snprintf(stub_trusted[stub_trusted_count], PATH_MAX, "%s", path);
-	stub_trusted_count++;
+	for (int i = 0; i < stub_key_count; i++) {
+		if (strcmp(stub_keys[i], key) == 0)
+			return i;
+	}
+	if (stub_key_count >= 2 * LOTA_CONFIG_MAX_LIBS)
+		return -1;
+	snprintf(stub_keys[stub_key_count], PATH_MAX, "%s", key);
+	return stub_key_count++;
+}
+
+static bool stub_holds_key(const char *key)
+{
+	for (int i = 0; i < stub_trusted_count; i++) {
+		if (strcmp(stub_trusted[i], key) == 0)
+			return true;
+	}
+	return false;
+}
+
+static int stub_add_to_set(struct bpf_trusted_lib_set *set, const char *key)
+{
+	int idx = stub_key_index(key);
+
+	if (idx < 0 || set->count >= LOTA_MAX_TRUSTED_LIBS)
+		return -ENOSPC;
+	set->keys[set->count].dev = (uint64_t)idx + 1;
+	set->keys[set->count].ino = 1;
+	set->count++;
 	return 0;
 }
 
-int bpf_loader_untrust_lib(struct bpf_loader_ctx *ctx, const char *path)
+int bpf_loader_resolve_trusted_lib(const char *path,
+				   struct bpf_trusted_lib_set *set)
+{
+	char key[PATH_MAX];
+	int file = 0;
+
+	if (stub_replaced_lib && strcmp(path, stub_replaced_lib) == 0) {
+		if (stub_replace_after_lookup)
+			stub_replace_after_lookup = false;
+		else
+			file = 1;
+	}
+	if (strlen(path) + 3 > sizeof(key))
+		return -ENAMETOOLONG;
+	snprintf(key, sizeof(key), "%s#%d", path, file);
+	return stub_add_to_set(set, key);
+}
+
+int bpf_loader_holds_trusted_libs(struct bpf_loader_ctx *ctx,
+				  const struct bpf_trusted_lib_set *set)
 {
 	(void)ctx;
-	for (int i = 0; i < stub_trusted_count; i++) {
-		if (strcmp(stub_trusted[i], path) != 0)
-			continue;
-		for (int k = i; k < stub_trusted_count - 1; k++)
-			snprintf(stub_trusted[k], PATH_MAX, "%s",
-				 stub_trusted[k + 1]);
-		stub_trusted_count--;
-		return 0;
+	for (int i = 0; i < set->count; i++) {
+		if (!stub_holds_key(stub_keys[set->keys[i].dev - 1]))
+			return 0;
 	}
-	return -ENOENT;
+	return 1;
+}
+
+int bpf_loader_take_trusted_libs(struct bpf_loader_ctx *ctx,
+				 struct bpf_trusted_lib_set *saved)
+{
+	(void)ctx;
+	if (saved) {
+		saved->count = 0;
+		for (int i = 0; i < stub_trusted_count; i++)
+			if (stub_add_to_set(saved, stub_trusted[i]) < 0)
+				return -ENOSPC;
+	}
+	stub_trusted_count = 0;
+	return 0;
+}
+
+int bpf_loader_put_trusted_libs(struct bpf_loader_ctx *ctx,
+				const struct bpf_trusted_lib_set *saved)
+{
+	(void)ctx;
+	for (int i = 0; i < saved->count; i++) {
+		const char *key = stub_keys[saved->keys[i].dev - 1];
+
+		if (stub_holds_key(key))
+			continue;
+		if (stub_trusted_count >= LOTA_CONFIG_MAX_LIBS)
+			return -ENOSPC;
+		snprintf(stub_trusted[stub_trusted_count++], PATH_MAX, "%s",
+			 key);
+	}
+	return 0;
 }
 
 int bpf_loader_protect_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
@@ -238,15 +312,19 @@ static void seed_runtime(char trust_libs[LOTA_CONFIG_MAX_LIBS][PATH_MAX],
 	cli_switch_mask = 0;
 
 	stub_trusted_count = 0;
-	snprintf(stub_trusted[stub_trusted_count++], PATH_MAX, "%s", flag_lib);
+	snprintf(stub_trusted[stub_trusted_count++], PATH_MAX, "%s#0",
+		 flag_lib);
 	stub_protected_count = 0;
 	stub_protected[stub_protected_count++] = flag_pid;
 }
 
 static bool stub_holds_lib(const char *path)
 {
+	size_t len = strlen(path);
+
 	for (int i = 0; i < stub_trusted_count; i++) {
-		if (strcmp(stub_trusted[i], path) == 0)
+		if (strncmp(stub_trusted[i], path, len) == 0 &&
+		    stub_trusted[i][len] == '#')
 			return true;
 	}
 	return false;
@@ -277,7 +355,7 @@ static void test_command_line_trust_lib_survives_reload(void)
 	struct lota_config *cfg;
 	char path[PATH_MAX];
 	int mode = LOTA_MODE_ENFORCE;
-	bool t = true, f = false;
+	bool f = false;
 
 	TEST("a trusted library from the command line survives a reload");
 
@@ -295,7 +373,7 @@ static void test_command_line_trust_lib_survives_reload(void)
 	seed_runtime(trust_libs, &trust_lib_count, &protect_pids,
 		     &protect_pid_count);
 
-	agent_reload_config(path, cfg, &mode, &t, &f, &t, &t, &f, &protect_pids,
+	agent_reload_config(path, cfg, &mode, &f, &f, &f, &f, &f, &protect_pids,
 			    &protect_pid_count, trust_libs, &trust_lib_count);
 
 	if (!stub_holds_lib(flag_lib))
@@ -321,7 +399,7 @@ static void test_command_line_protect_pid_survives_reload(void)
 	struct lota_config *cfg;
 	char path[PATH_MAX];
 	int mode = LOTA_MODE_ENFORCE;
-	bool t = true, f = false;
+	bool f = false;
 
 	TEST("a protected PID from the command line survives a reload");
 
@@ -339,7 +417,7 @@ static void test_command_line_protect_pid_survives_reload(void)
 	seed_runtime(trust_libs, &trust_lib_count, &protect_pids,
 		     &protect_pid_count);
 
-	agent_reload_config(path, cfg, &mode, &t, &f, &t, &t, &f, &protect_pids,
+	agent_reload_config(path, cfg, &mode, &f, &f, &f, &f, &f, &protect_pids,
 			    &protect_pid_count, trust_libs, &trust_lib_count);
 
 	if (!stub_holds_pid(flag_pid))
@@ -368,7 +446,7 @@ static void test_config_removal_still_takes_effect(void)
 	struct lota_config *cfg;
 	char path[PATH_MAX];
 	int mode = LOTA_MODE_ENFORCE;
-	bool t = true, f = false;
+	bool f = false;
 
 	TEST("a library dropped from the config leaves the trusted set");
 
@@ -391,7 +469,7 @@ static void test_config_removal_still_takes_effect(void)
 	trust_lib_count++;
 	snprintf(stub_trusted[stub_trusted_count++], PATH_MAX, "%s", file_lib);
 
-	agent_reload_config(path, cfg, &mode, &t, &f, &t, &t, &f, &protect_pids,
+	agent_reload_config(path, cfg, &mode, &f, &f, &f, &f, &f, &protect_pids,
 			    &protect_pid_count, trust_libs, &trust_lib_count);
 
 	if (stub_holds_lib(file_lib))
@@ -422,8 +500,8 @@ static void test_command_line_switch_survives_reload(void)
 	struct lota_config *cfg;
 	char path[PATH_MAX];
 	int mode = LOTA_MODE_ENFORCE;
-	bool strict_mmap = true, strict_exec = true, block_ptrace = true;
-	bool strict_modules = false, block_anon_exec = true;
+	bool strict_mmap = false, strict_exec = true, block_ptrace = false;
+	bool strict_modules = false, block_anon_exec = false;
 
 	TEST("a switch the command line turned on survives a reload");
 
@@ -468,7 +546,7 @@ static void test_switch_not_asked_for_follows_the_file(void)
 	int trust_lib_count = 0, protect_pid_count = 0;
 	struct lota_config *cfg;
 	char path[PATH_MAX];
-	int mode = LOTA_MODE_ENFORCE;
+	int mode = LOTA_MODE_MONITOR;
 	bool strict_mmap = true, strict_exec = true, block_ptrace = true;
 	bool strict_modules = false, block_anon_exec = true;
 
@@ -484,7 +562,7 @@ static void test_switch_not_asked_for_follows_the_file(void)
 		FAIL("out of memory");
 		return;
 	}
-	snprintf(cfg->mode, sizeof(cfg->mode), "enforce");
+	snprintf(cfg->mode, sizeof(cfg->mode), "monitor");
 	seed_runtime(trust_libs, &trust_lib_count, &protect_pids,
 		     &protect_pid_count);
 	cli_switch_mask = 0;
@@ -510,7 +588,7 @@ static void test_fifo_is_refused_without_waiting(void)
 	struct lota_config *cfg;
 	char path[PATH_MAX];
 	int mode = LOTA_MODE_ENFORCE;
-	bool t = true, f = false;
+	bool f = false;
 	int ret;
 
 	TEST("a FIFO at the config path is refused without waiting");
@@ -533,7 +611,7 @@ static void test_fifo_is_refused_without_waiting(void)
 	}
 
 	alarm(10);
-	ret = agent_reload_config(path, cfg, &mode, &t, &f, &t, &t, &f,
+	ret = agent_reload_config(path, cfg, &mode, &f, &f, &f, &f, &f,
 				  &protect_pids, &protect_pid_count, trust_libs,
 				  &trust_lib_count);
 	alarm(0);
@@ -581,7 +659,7 @@ static void test_reload_applies_an_unchanged_log_level(void)
 	struct lota_config *cfg;
 	char path[PATH_MAX];
 	int mode = LOTA_MODE_ENFORCE;
-	bool t = true, f = false;
+	bool f = false;
 
 	TEST("a reload applies log_level even when it did not change");
 
@@ -602,7 +680,7 @@ static void test_reload_applies_an_unchanged_log_level(void)
 		     &protect_pid_count);
 	journal_set_level(LOG_DEBUG);
 
-	agent_reload_config(path, cfg, &mode, &t, &f, &t, &t, &f, &protect_pids,
+	agent_reload_config(path, cfg, &mode, &f, &f, &f, &f, &f, &protect_pids,
 			    &protect_pid_count, trust_libs, &trust_lib_count);
 
 	if (info_is_logged() != 0)
@@ -705,7 +783,7 @@ static int reload_log(const char *extra, struct lota_config *cfg, char *log,
 	int trust_lib_count = 0, protect_pid_count = 0;
 	char path[PATH_MAX];
 	int mode = LOTA_MODE_ENFORCE;
-	bool t = true, f = false;
+	bool f = false;
 	int saved, fd, rc;
 	ssize_t n;
 
@@ -727,7 +805,7 @@ static int reload_log(const char *extra, struct lota_config *cfg, char *log,
 
 	fflush(stderr);
 	dup2(fd, STDERR_FILENO);
-	rc = agent_reload_config(path, cfg, &mode, &t, &f, &t, &f, &f,
+	rc = agent_reload_config(path, cfg, &mode, &f, &f, &f, &f, &f,
 				 &protect_pids, &protect_pid_count, trust_libs,
 				 &trust_lib_count);
 	fflush(stderr);
@@ -901,6 +979,210 @@ out:
 	rmdir(dir);
 }
 
+static void test_switch_off_in_enforce_needs_the_signature(void)
+{
+	char trust_libs[LOTA_CONFIG_MAX_LIBS][PATH_MAX] = { { 0 } };
+	uint32_t *protect_pids = NULL;
+	int trust_lib_count = 0, protect_pid_count = 0;
+	char dir[] = "/tmp/lota-reload-switch-XXXXXX";
+	char priv[PATH_MAX], pub[PATH_MAX];
+	char path[PATH_MAX], sig[PATH_MAX + 8];
+	struct lota_config *cfg = NULL;
+	int mode = LOTA_MODE_ENFORCE;
+	bool strict_mmap = true, f = false;
+	int rc;
+
+	TEST("turning a switch off in enforce mode needs the signed file");
+
+	path[0] = sig[0] = '\0';
+	if (!mkdtemp(dir)) {
+		FAIL("mkdtemp");
+		return;
+	}
+	snprintf(priv, sizeof(priv), "%s/k.pem", dir);
+	snprintf(pub, sizeof(pub), "%s/k.pub", dir);
+	if (policy_sign_generate_keypair(priv, pub) < 0 ||
+	    write_config(path, sizeof(path), "strict_mmap = false\n") < 0) {
+		FAIL("setup");
+		goto out;
+	}
+	snprintf(sig, sizeof(sig), "%s.sig", path);
+	cfg = config_new();
+	if (!cfg) {
+		FAIL("out of memory");
+		goto out;
+	}
+	snprintf(cfg->mode, sizeof(cfg->mode), "enforce");
+	snprintf(cfg->policy_pubkey, sizeof(cfg->policy_pubkey), "%s", pub);
+
+	seed_runtime(trust_libs, &trust_lib_count, &protect_pids,
+		     &protect_pid_count);
+	rc = agent_reload_config(path, cfg, &mode, &strict_mmap, &f, &f, &f, &f,
+				 &protect_pids, &protect_pid_count, trust_libs,
+				 &trust_lib_count);
+	free(protect_pids);
+	protect_pids = NULL;
+	if (rc >= 0 || !strict_mmap || mode != LOTA_MODE_ENFORCE) {
+		FAIL("an unsigned file turned strict_mmap off");
+		goto out;
+	}
+
+	if (policy_sign_file(path, priv, sig) < 0) {
+		FAIL("sign");
+		goto out;
+	}
+	seed_runtime(trust_libs, &trust_lib_count, &protect_pids,
+		     &protect_pid_count);
+	rc = agent_reload_config(path, cfg, &mode, &strict_mmap, &f, &f, &f, &f,
+				 &protect_pids, &protect_pid_count, trust_libs,
+				 &trust_lib_count);
+	if (rc != 0 || strict_mmap || mode != LOTA_MODE_ENFORCE)
+		FAIL("the signed file did not turn strict_mmap off");
+
+out:
+	journal_set_level(LOG_DEBUG);
+	free(protect_pids);
+	config_free(cfg);
+	if (path[0])
+		unlink(path);
+	if (sig[0])
+		unlink(sig);
+	unlink(priv);
+	unlink(pub);
+	rmdir(dir);
+}
+
+static int reload_lib_config(const char *path, const char *priv,
+			     struct lota_config *cfg, int *mode,
+			     bool *strict_mmap,
+			     char trust_libs[LOTA_CONFIG_MAX_LIBS][PATH_MAX],
+			     int *trust_lib_count, uint32_t **protect_pids,
+			     int *protect_pid_count)
+{
+	char sig[PATH_MAX + 8];
+	bool f = false;
+	int rc;
+
+	snprintf(sig, sizeof(sig), "%s.sig", path);
+	if (priv && policy_sign_file(path, priv, sig) < 0)
+		return INT_MIN;
+	rc = agent_reload_config(path, cfg, mode, strict_mmap, &f, &f, &f, &f,
+				 protect_pids, protect_pid_count, trust_libs,
+				 trust_lib_count);
+	unlink(sig);
+	return rc;
+}
+
+static void test_untrusted_lib_under_strict_mmap_needs_the_signature(void)
+{
+	static const char *const lib = "/usr/lib/from-the-file.so";
+	static const char *const swapped_key = "/usr/lib/from-the-file.so#1";
+	char trust_libs[LOTA_CONFIG_MAX_LIBS][PATH_MAX] = { { 0 } };
+	uint32_t *protect_pids = NULL;
+	int trust_lib_count = 0, protect_pid_count = 0;
+	char dir[] = "/tmp/lota-reload-lib-XXXXXX";
+	char priv[PATH_MAX], pub[PATH_MAX];
+	char with_lib[PATH_MAX], without_lib[PATH_MAX];
+	struct lota_config *cfg = NULL;
+	int mode = LOTA_MODE_ENFORCE;
+	bool strict_mmap = false;
+	int rc;
+
+	TEST("an untrusted library under strict_mmap needs the signed file");
+
+	with_lib[0] = without_lib[0] = '\0';
+	if (!mkdtemp(dir)) {
+		FAIL("mkdtemp");
+		return;
+	}
+	snprintf(priv, sizeof(priv), "%s/k.pem", dir);
+	snprintf(pub, sizeof(pub), "%s/k.pub", dir);
+	if (policy_sign_generate_keypair(priv, pub) < 0 ||
+	    write_config(with_lib, sizeof(with_lib),
+			 "strict_mmap = true\n"
+			 "trust_lib = /usr/lib/from-the-file.so\n") < 0 ||
+	    write_config(without_lib, sizeof(without_lib),
+			 "strict_mmap = true\n") < 0) {
+		FAIL("setup");
+		goto out;
+	}
+	cfg = config_new();
+	if (!cfg) {
+		FAIL("out of memory");
+		goto out;
+	}
+	snprintf(cfg->mode, sizeof(cfg->mode), "enforce");
+	snprintf(cfg->policy_pubkey, sizeof(cfg->policy_pubkey), "%s", pub);
+
+#define RELOAD(path, key)                                                  \
+	reload_lib_config(path, key, cfg, &mode, &strict_mmap, trust_libs, \
+			  &trust_lib_count, &protect_pids, &protect_pid_count)
+
+	seed_runtime(trust_libs, &trust_lib_count, &protect_pids,
+		     &protect_pid_count);
+	if (RELOAD(with_lib, NULL) != 0 || !stub_holds_lib(lib)) {
+		FAIL("an unsigned library was refused without strict_mmap");
+		goto out;
+	}
+
+	free(protect_pids);
+	seed_runtime(trust_libs, &trust_lib_count, &protect_pids,
+		     &protect_pid_count);
+	strict_mmap = true;
+	if (RELOAD(with_lib, NULL) >= 0 || stub_holds_lib(lib)) {
+		FAIL("an unsigned file trusted a new library");
+		goto out;
+	}
+	if (RELOAD(with_lib, priv) != 0 || !stub_holds_lib(lib)) {
+		FAIL("the signed file did not trust the library");
+		goto out;
+	}
+	if (RELOAD(with_lib, NULL) != 0) {
+		FAIL("an unsigned reload of the same file was refused");
+		goto out;
+	}
+
+	stub_replaced_lib = lib;
+	stub_replace_after_lookup = true;
+	if (RELOAD(with_lib, NULL) != 0 || stub_holds_key(swapped_key)) {
+		FAIL("an unsigned reload trusted a file swapped in after "
+		     "the check");
+		goto out;
+	}
+
+	if (RELOAD(with_lib, NULL) >= 0) {
+		FAIL("an unsigned reload trusted a file replaced under "
+		     "a path from the config");
+		goto out;
+	}
+
+	rc = RELOAD(without_lib, NULL);
+	if (rc != 0 || stub_holds_lib(lib)) {
+		FAIL("the old file of a dropped library stayed trusted");
+		goto out;
+	}
+
+	stub_replaced_lib = flag_lib;
+	if (RELOAD(without_lib, NULL) >= 0)
+		FAIL("an unsigned reload trusted a file replaced under "
+		     "a path from the command line");
+#undef RELOAD
+
+out:
+	stub_replaced_lib = NULL;
+	stub_replace_after_lookup = false;
+	journal_set_level(LOG_DEBUG);
+	free(protect_pids);
+	config_free(cfg);
+	if (with_lib[0])
+		unlink(with_lib);
+	if (without_lib[0])
+		unlink(without_lib);
+	unlink(priv);
+	unlink(pub);
+	rmdir(dir);
+}
+
 /* A mode the BPF layer refuses fails the reload before anything else */
 static void test_failed_mode_change_fails_the_reload(void)
 {
@@ -968,6 +1250,8 @@ int main(void)
 	test_strict_without_allow_verity_stays_off();
 	test_startup_only_keys_are_reported();
 	test_downgrade_uses_the_startup_key();
+	test_switch_off_in_enforce_needs_the_signature();
+	test_untrusted_lib_under_strict_mmap_needs_the_signature();
 	test_failed_mode_change_fails_the_reload();
 
 	return test_end();

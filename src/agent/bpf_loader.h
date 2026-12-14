@@ -582,6 +582,58 @@ int bpf_loader_probe_trusted_lib(const char *path);
  */
 int bpf_loader_untrust_lib(struct bpf_loader_ctx *ctx, const char *path);
 
+/* Device and inode keys of the trusted-library map */
+struct bpf_trusted_lib_set {
+	int count;
+	struct {
+		uint64_t dev;
+		uint64_t ino;
+	} keys[LOTA_MAX_TRUSTED_LIBS];
+};
+
+/**
+ * bpf_loader_take_trusted_libs() - Empty the trusted-library map.
+ * @ctx: Loaded context.
+ * @saved: Receives the removed keys, or NULL.
+ *
+ * Return: 0 or a negative errno; on error @saved holds the keys removed
+ * so far.
+ */
+int bpf_loader_take_trusted_libs(struct bpf_loader_ctx *ctx,
+				 struct bpf_trusted_lib_set *saved);
+
+/**
+ * bpf_loader_put_trusted_libs() - Add keys to the trusted-library map.
+ * @ctx: Loaded context.
+ * @saved: Keys from bpf_loader_take_trusted_libs() or
+ *         bpf_loader_resolve_trusted_lib().
+ *
+ * Return: 0 or the first negative errno; the other keys are still added.
+ */
+int bpf_loader_put_trusted_libs(struct bpf_loader_ctx *ctx,
+				const struct bpf_trusted_lib_set *saved);
+
+/**
+ * bpf_loader_resolve_trusted_lib() - Add the key of a library to a set.
+ * @path: As for bpf_loader_trust_lib().
+ * @set: Set to append to.
+ *
+ * Return: 0, -ENOSPC when @set is full, or another negative errno.
+ */
+int bpf_loader_resolve_trusted_lib(const char *path,
+				   struct bpf_trusted_lib_set *set);
+
+/**
+ * bpf_loader_holds_trusted_libs() - Is every key of a set trusted?
+ * @ctx: Loaded context.
+ * @set: Keys from bpf_loader_resolve_trusted_lib().
+ *
+ * Return: 1 when every key is in the map, 0 when one is not,
+ * or a negative errno.
+ */
+int bpf_loader_holds_trusted_libs(struct bpf_loader_ctx *ctx,
+				  const struct bpf_trusted_lib_set *set);
+
 struct bpf_extended_stats {
 	uint64_t total_execs;
 	uint64_t events_sent;
