@@ -11,6 +11,7 @@ AGENT_RPM := lota-agent-$(subst -,.,$(VERSION))-1.x86_64.rpm
 OBJECT_DIR := build/release-object
 
 srpm:
+	dnf -y install curl cpio git
 	rm -rf $(OBJECT_DIR)
 	mkdir -p $(OBJECT_DIR)
 	curl -fsSL -o $(OBJECT_DIR)/$(AGENT_RPM) $(RELEASE_URL)/$(AGENT_RPM)

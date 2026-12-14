@@ -25,9 +25,9 @@ signed. COPR runs ``make -f .copr/Makefile srpm outdir=DIR``
 (:ghsrc:`.copr/Makefile`), which downloads ``lota-agent`` of the release
 tagged ``v`` and ``VERSION`` from GitHub, takes ``lota_lsm.bpf.o``, its
 ``.sig`` and ``enforcement.pub`` out of it, and runs ``make srpm OUTDIR=DIR
-SIGNED_OBJECT_DIR=<those files>``. The build therefore runs only once the
-release exists, and the COPR project's source RPM step needs ``curl`` and
-``cpio``. ``make srpm``:
+SIGNED_OBJECT_DIR=<those files>``, after installing ``curl``, ``cpio``
+and ``git`` into the source RPM chroot, which has none of them. The build
+therefore runs only once the release exists. ``make srpm``:
 
 #. runs ``make check-package-manifests``, which fails when the spec and the
    nfpm configurations describe different packages
