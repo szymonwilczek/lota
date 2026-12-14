@@ -48,15 +48,11 @@ Build and tests
 ===============
 
 ``ci.yml`` holds the C build, the tests and the tree gates. Each job is
-independent; only ``examples`` waits for ``build``.
+independent.
 
-``build``, ``fedora-build``, ``sanitizers``, ``sanitizers-clang``,
+``fedora-build``, ``sanitizers``, ``sanitizers-clang``,
 ``sanitizers-thread``, ``sanitizers-fedora`` and ``golangci-lint`` copy the
 output of ``tests/lib/summary.sh`` to their summary page.
-
-``build``
-  ``make all`` and ``make test-unit`` on Ubuntu 22.04 and 24.04, with
-  ``CLANG=clang-22`` and libbpf built from source.
 
 ``fedora-build``
   ``make all`` and ``make test-unit`` in Fedora 44 and 45 containers,
