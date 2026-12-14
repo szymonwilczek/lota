@@ -11,6 +11,11 @@
 # Version and the newest %changelog entry are filled in by `make srpm` from the
 # top-level VERSION file (0.9.0-rc1 -> 0.9.0~rc1), so a version bump touches
 # VERSION alone; build through `make srpm`, not rpmbuild on this file.
+#
+# lota_signed_object is 1 when `make srpm` was given the signed enforcement
+# object of a release (SIGNED_OBJECT_DIR); the build then ships it in place
+# of signing its own. COPR has no key to sign with.
+@SIGNED_OBJECT@
 
 # Ship the built files byte for byte: the agent folds the SHA-256 of its
 # binary into PCR 14 and the verifier pins it, and the BPF object is signed.
@@ -31,6 +36,11 @@ Summary:        Measured-boot TPM attestation with BPF LSM runtime integrity
 License:        MIT AND GPL-2.0-only
 URL:            https://github.com/szymonwilczek/lota
 Source0:        %{name}-%{version}.tar.gz
+%if %{lota_signed_object}
+Source1:        lota_lsm.bpf.o
+Source2:        lota_lsm.bpf.o.sig
+Source3:        enforcement.pub
+%endif
 
 BuildRequires:  gcc
 BuildRequires:  clang
@@ -117,6 +127,7 @@ Requires lota-sdk.
 %build
 # Whoever builds the package signs the enforcement object; the agent will not
 # load it unsigned. Refuse before compiling, as `make packages` does.
+%if ! %{lota_signed_object}
 if [ -z "%{?lota_signing_key}" ]; then
 	cat >&2 <<'LOTA_EOF'
 The enforcement object must be signed by whoever builds this package.
@@ -130,6 +141,7 @@ The public half is read from the same path with a .pub suffix, which is where
 LOTA_EOF
 	exit 1
 fi
+%endif
 
 # go.work puts the build in workspace mode, where modules resolve read-only
 # from the proxy; COPR project must have external network enabled.
@@ -139,7 +151,13 @@ fi
 # so the agent RPM ships it.
 %make_build selinux-pp
 # the .sig and enforcement.pub %files claims
+%if %{lota_signed_object}
+cp %{SOURCE1} build/lota_lsm.bpf.o
+cp %{SOURCE2} build/lota_lsm.bpf.o.sig
+cp %{SOURCE3} build/lota-enforcement.pub
+%else
 %make_build sign-bpf SIGNING_KEY=%{lota_signing_key} %{?lota_signing_pubkey:SIGNING_PUBKEY=%{lota_signing_pubkey}}
+%endif
 
 %install
 # also installs lota.pp and lota.if under %{_datadir}/lota/selinux
