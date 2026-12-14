@@ -242,6 +242,74 @@ static int load_config_into_options(struct cli_options *opts,
 	return 0;
 }
 
+static int add_protect_pid(const char *arg)
+{
+	uint32_t *new_pids;
+	uint32_t *cli_pids;
+	uint32_t v;
+
+	if (safe_parse_u32_dec(arg, &v) < 0 || v == 0) {
+		fprintf(stderr, "Invalid PID: %s\n", arg);
+		return -EINVAL;
+	}
+	if (g_protect_pid_count >= LOTA_MAX_PROTECTED_PIDS) {
+		fprintf(stderr, "Too many --protect-pid entries (max %d)\n",
+			LOTA_MAX_PROTECTED_PIDS);
+		return -EINVAL;
+	}
+	new_pids = realloc(g_protect_pids,
+			   (g_protect_pid_count + 1) * sizeof(uint32_t));
+	if (!new_pids) {
+		fprintf(stderr, "Memory allocation failed for protected PID\n");
+		return -ENOMEM;
+	}
+	g_protect_pids = new_pids;
+	g_protect_pids[g_protect_pid_count++] = v;
+
+	cli_pids = realloc(g_cli_protect_pids,
+			   (g_cli_protect_pid_count + 1) * sizeof(uint32_t));
+	if (!cli_pids) {
+		fprintf(stderr, "Memory allocation failed for protected PID\n");
+		return -ENOMEM;
+	}
+	g_cli_protect_pids = cli_pids;
+	g_cli_protect_pids[g_cli_protect_pid_count++] = v;
+	return 0;
+}
+
+static int add_trust_lib(const char *arg)
+{
+	char (*cli_libs)[PATH_MAX];
+
+	if (validate_path_arg("trust-lib", arg) < 0)
+		return -EINVAL;
+	if (g_trust_lib_count >= LOTA_CONFIG_MAX_LIBS) {
+		fprintf(stderr, "Too many --trust-lib entries (max %d)\n",
+			LOTA_CONFIG_MAX_LIBS);
+		return -EINVAL;
+	}
+	if (copy_string_checked("trust-lib", g_trust_libs[g_trust_lib_count],
+				sizeof(g_trust_libs[g_trust_lib_count]),
+				arg) < 0)
+		return -EINVAL;
+	g_trust_lib_count++;
+
+	cli_libs = realloc(g_cli_trust_libs,
+			   (size_t)(g_cli_trust_lib_count + 1) * PATH_MAX);
+	if (!cli_libs) {
+		fprintf(stderr,
+			"Memory allocation failed for trusted library\n");
+		return -ENOMEM;
+	}
+	g_cli_trust_libs = cli_libs;
+	if (copy_string_checked("trust-lib",
+				g_cli_trust_libs[g_cli_trust_lib_count],
+				PATH_MAX, arg) < 0)
+		return -EINVAL;
+	g_cli_trust_lib_count++;
+	return 0;
+}
+
 static int parse_attest_interval(const char *arg, int *interval)
 {
 	long v;
@@ -572,79 +640,13 @@ int cli_parse(int argc, char **argv, struct cli_options *opts,
 			opts->block_anon_exec = true;
 			g_cli_switch_mask |= LOTA_CLI_SWITCH_BLOCK_ANON_EXEC;
 			break;
-		case 'R': {
-			uint32_t v;
-			if (safe_parse_u32_dec(optarg, &v) < 0 || v == 0) {
-				fprintf(stderr, "Invalid PID: %s\n", optarg);
+		case 'R':
+			if (add_protect_pid(optarg) < 0)
 				return 1;
-			}
-			if (g_protect_pid_count >= LOTA_MAX_PROTECTED_PIDS) {
-				fprintf(stderr,
-					"Too many --protect-pid entries (max %d)\n",
-					LOTA_MAX_PROTECTED_PIDS);
-				return 1;
-			}
-			uint32_t *new_pids = realloc(g_protect_pids,
-						     (g_protect_pid_count + 1) *
-							     sizeof(uint32_t));
-			if (!new_pids) {
-				fprintf(stderr, "Memory allocation failed for "
-						"protected PID\n");
-				return 1;
-			}
-			g_protect_pids = new_pids;
-			g_protect_pids[g_protect_pid_count++] = v;
-
-			uint32_t *cli_pids = realloc(g_cli_protect_pids,
-						     (g_cli_protect_pid_count +
-						      1) * sizeof(uint32_t));
-			if (!cli_pids) {
-				fprintf(stderr, "Memory allocation failed for "
-						"protected PID\n");
-				return 1;
-			}
-			g_cli_protect_pids = cli_pids;
-			g_cli_protect_pids[g_cli_protect_pid_count++] = v;
-		} break;
+			break;
 		case 'L':
-			if (validate_path_arg("trust-lib", optarg) < 0)
+			if (add_trust_lib(optarg) < 0)
 				return 1;
-			if (g_trust_lib_count < LOTA_CONFIG_MAX_LIBS) {
-				if (copy_string_checked(
-					    "trust-lib",
-					    g_trust_libs[g_trust_lib_count],
-					    sizeof(g_trust_libs
-							   [g_trust_lib_count]),
-					    optarg) < 0) {
-					return 1;
-				}
-				g_trust_lib_count++;
-
-				char (*cli_libs)[PATH_MAX] = realloc(
-					g_cli_trust_libs,
-					(size_t)(g_cli_trust_lib_count + 1) *
-						PATH_MAX);
-				if (!cli_libs) {
-					fprintf(stderr,
-						"Memory allocation failed for "
-						"trusted library\n");
-					return 1;
-				}
-				g_cli_trust_libs = cli_libs;
-				if (copy_string_checked(
-					    "trust-lib",
-					    g_cli_trust_libs
-						    [g_cli_trust_lib_count],
-					    PATH_MAX, optarg) < 0) {
-					return 1;
-				}
-				g_cli_trust_lib_count++;
-			} else {
-				fprintf(stderr,
-					"Too many --trust-lib entries (max %d)\n",
-					LOTA_CONFIG_MAX_LIBS);
-				return 1;
-			}
 			break;
 		case 'A':
 			if (g_allow_verity_count >= LOTA_CONFIG_MAX_VERITY) {
