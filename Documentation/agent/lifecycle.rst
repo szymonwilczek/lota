@@ -123,7 +123,8 @@ a random value, records in ``clock_state.dat`` that it did, and logs
 refused as spent by a shutdown. A host stopped this way attests again after
 a reboot, and every relying party sees the pause.
 
-Nothing else stops the daemon (:doc:`protection`):
+Other ways to stop the daemon are refused, or end it the way a kill does
+(:doc:`protection`):
 
 * every signal but 0 and ``SIGHUP`` is refused, from every process
   including PID 1, in every mode;
@@ -133,7 +134,9 @@ Nothing else stops the daemon (:doc:`protection`):
   unified cgroup hierarchy it logs that there is nothing to guard, and a
   guard it cannot set up ends the start;
 * a move of the agent to another cgroup ends the agent and every protected
-  process before the move takes effect, logged as ``AGENT_MOVED``.
+  process before the move takes effect, logged as ``AGENT_MOVED``. Like a
+  kill, it skips the PCR 14 poison, and a start later in that boot
+  carries ``AGENT_RESTARTED``.
 
 So ``systemctl kill`` and ``systemctl freeze`` do not reach the agent, and
 neither does systemd's kill after ``TimeoutStopSec`` when ``--shutdown``

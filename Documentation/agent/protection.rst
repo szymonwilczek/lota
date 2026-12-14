@@ -231,8 +231,9 @@ The digest
 Hashing the page's ``flags``, ``total`` and ``actor_total`` and every
 entry in order, as :ghsrc:`include/lota_registry_digest.h` does, yields
 ``registry_digest``. Every field of every entry is hashed, so a list with
-an entry dropped, reordered or changed, or a list from another round, does
-not match the token. ``round`` only keeps the pages of one listing
+an entry dropped, reordered or changed does not match the token. Nothing
+from the round is hashed: a list from another round matches when its
+content is the same. ``round`` only keeps the pages of one listing
 together. ``lota_server_registry_digest()`` in ``liblotaserver`` computes
 the hash (:doc:`../userspace-api/server`).
 

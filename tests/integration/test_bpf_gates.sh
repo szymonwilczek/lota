@@ -7,7 +7,10 @@
 # End-to-end verification of every BPF LSM gate that scopes to
 # protected_pids. Requires:
 #   - root (BPF + ptrace)
-#   - a running lota-agent in enforce mode with BPF attached
+#   - a running lota-agent in enforce mode with BPF attached;
+#     stage 1 also needs strict_mmap = true, read from `$AGENT_BIN --status`
+#     (default lota-agent), and is skipped without it or when the status
+#     cannot be read
 #   - ${BUILD_DIR}/examples/block_victim + ${BUILD_DIR}/examples/evil.so
 #     (build with `make all examples`, or set BUILD_DIR= to point
 #     at an out-of-tree build root).
@@ -54,6 +57,7 @@ BUILD_DIR="${BUILD_DIR:-${LOTA_BUILD_DIR:-$REPO_DIR/build}}"
 VICTIM_BIN="$BUILD_DIR/examples/block_victim"
 EVIL_SO="$BUILD_DIR/examples/evil.so"
 SOCKET="/run/lota/lota.sock"
+AGENT_BIN="${AGENT_BIN:-lota-agent}"
 
 if [[ ! -S "$SOCKET" ]]; then
     FAIL "agent socket not found: %s" "$SOCKET"
@@ -83,12 +87,19 @@ done
 # of an unauthorised .so from inside a protected process.
 #
 TEST "mmap_file blocks an unauthorised dlopen from a protected task"
-rc=0
-"$VICTIM_BIN" >/dev/null 2>&1 || rc=$?
-if [[ $rc -eq 1 ]]; then
-    FAIL "mmap_file allowed evil.so (gate did not fire)"
-elif [[ $rc -ne 0 ]]; then
-    FAIL "mmap_file stage inconclusive (rc=%d)" "$rc"
+policy=$("$AGENT_BIN" --status 2>/dev/null | sed -n 's/^Policy: *//p') ||
+    policy=""
+if [[ ",${policy%%;*}," != *,strict_mmap,* ]]; then
+    SKIP "mmap_file stage needs enforce mode with strict_mmap (Policy: %s)" \
+	 "${policy:-unknown}"
+else
+    rc=0
+    "$VICTIM_BIN" >/dev/null 2>&1 || rc=$?
+    if [[ $rc -eq 1 ]]; then
+	FAIL "mmap_file allowed evil.so (gate did not fire)"
+    elif [[ $rc -ne 0 ]]; then
+	FAIL "mmap_file stage inconclusive (rc=%d)" "$rc"
+    fi
 fi
 
 #

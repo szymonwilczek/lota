@@ -6,8 +6,9 @@
  * File-backed probes are exercised end to end by the installer's -status mode
  * on a live host.
  *
- * These tests pin the parsers and the PCR14 lock-constant derivation that
- * the reboot-resume logic depends on.
+ * These tests pin the parsers, the PCR14 lock-constant derivation that
+ * the reboot-resume logic depends on, and the stage verdicts and notes
+ * for a stated platform state.
  */
 
 #include <endian.h>
