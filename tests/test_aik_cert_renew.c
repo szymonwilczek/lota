@@ -81,11 +81,15 @@ static int write_test_cert_ex(const char *path, long before, long after,
 	X509_gmtime_adj(X509_getm_notAfter(x), after);
 	X509_set_pubkey(x, pkey);
 
-	name = X509_get_subject_name(x);
+	name = X509_NAME_new();
+	if (!name)
+		goto out;
 	X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
 				   (const unsigned char *)"lota-test", -1, -1,
 				   0);
+	X509_set_subject_name(x, name);
 	X509_set_issuer_name(x, name);
+	X509_NAME_free(name);
 
 	if (!X509_sign(x, pkey, EVP_sha256()))
 		goto out;

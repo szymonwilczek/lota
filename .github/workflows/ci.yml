@@ -18,85 +18,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
-    name: build-${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential clang llvm pkg-config \
-            libelf-dev zlib1g-dev \
-            libtss2-dev \
-            libssl-dev libsystemd-dev libseccomp-dev \
-            libdbus-1-dev \
-            gcc-multilib
-
-      - name: Install clang 22 from apt.llvm.org
-        run: |
-          set -eu
-          sudo apt-get install -y --no-install-recommends \
-            wget gnupg ca-certificates lsb-release
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
-          codename="$(lsb_release -cs)"
-          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] \
-          http://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-22 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-22
-          clang-22 --version
-
-      - name: Install libbpf >= 1.0
-        # Ubuntu 22.04 ships libbpf 0.5; 24.04 ships 1.3. The agent's
-        # bpf_loader requires the libbpf 1.x API surface (kernel_log_level,
-        # bpf_program__set_log_level, bpf_program__type). Pin to the same
-        # stable libbpf release on every matrix entry so the CI toolchain
-        # is deterministic instead of distro-version dependent.
-        env:
-          LIBBPF_VERSION: v1.4.6
-        run: |
-          set -eu
-          sudo apt-get install -y --no-install-recommends git
-          git clone --depth 1 --branch "$LIBBPF_VERSION" \
-            https://github.com/libbpf/libbpf.git /tmp/libbpf
-          make -C /tmp/libbpf/src -j"$(nproc)"
-          sudo make -C /tmp/libbpf/src install \
-            PREFIX=/usr LIBDIR=/usr/lib/x86_64-linux-gnu
-          sudo ldconfig
-          pkg-config --modversion libbpf
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.x'
-          check-latest: true
-          cache-dependency-path: src/verifier/go.sum
-
-      - name: Build all
-        run: make CLANG=clang-22 all
-
-      - name: Run unit tests
-        run: make CLANG=clang-22 test-unit
-
-      - name: Test summary
-        if: always()
-        run: |
-          [ -f build/test-summary.tsv ] || exit 0
-          { echo '```text'
-            LOTA_TEST_COLOR=never tests/lib/summary.sh build/test-summary.tsv
-            echo '```'; } >>"$GITHUB_STEP_SUMMARY" || true
-
   format:
     name: clang-format
     runs-on: ubuntu-24.04
@@ -133,7 +54,6 @@ jobs:
   examples:
     name: examples + setup.sh --dry-run
     runs-on: ubuntu-24.04
-    needs: build
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -141,7 +61,7 @@ jobs:
           persist-credentials: false
 
       - name: Install build dependencies
-        # same agent toolchain as the build job, + SDL2/libcurl
+        # the agent toolchain, + SDL2/libcurl
         # development headers for the examples binaries, and the
         # runtime helpers (curl CLI, swtpm, tpm2-tools) that
         # examples/demo/setup.sh probes via `need_cmd` even in
@@ -762,7 +682,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [43, 44]
+        version: [44, 45]
     container:
       image: fedora:${{ matrix.version }}
     steps:
@@ -971,7 +891,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [43, 44]
+        version: [44, 45]
     container:
       image: fedora:${{ matrix.version }}
     steps:

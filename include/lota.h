@@ -607,7 +607,7 @@ struct lota_exec_event {
 	__u8 hash[LOTA_HASH_SIZE]; /* start of the fs-verity digest, if any */
 	char comm[LOTA_MAX_COMM_LEN];
 	char filename[LOTA_MAX_PATH_LEN];
-} __attribute__((packed));
+} __attribute__((packed, aligned(4)));
 
 #define LOTA_MAX_PROTECTED_PIDS 1024
 

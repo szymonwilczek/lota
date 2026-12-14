@@ -59,7 +59,7 @@ Distributions
      - What runs there
    * - Fedora
      - Supported
-     - CI builds the code and runs the unit tests on Fedora 43 and 44,
+     - CI builds the code and runs the unit tests on Fedora 44 and 45,
        builds the packages on Fedora 44, and loads the enforcement object
        through the kernel's BPF verifier on the Fedora kernel in a virtual
        machine (:ghsrc:`scripts/veristat-gate.sh`).

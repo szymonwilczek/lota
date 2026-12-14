@@ -37,12 +37,15 @@ static X509 *make_cert(EVP_PKEY *key, const char *cn, X509 *issuer,
 		       EVP_PKEY *issuer_key, int is_ca)
 {
 	X509 *x = X509_new();
-	X509_NAME *subject;
+	X509_NAME *subject = X509_NAME_new();
 	X509V3_CTX v3;
 	X509_EXTENSION *ext;
 
-	if (!x)
+	if (!x || !subject) {
+		X509_free(x);
+		X509_NAME_free(subject);
 		return NULL;
+	}
 
 	X509_set_version(x, 2);
 	ASN1_INTEGER_set(X509_get_serialNumber(x), g_serial++);
@@ -50,11 +53,12 @@ static X509 *make_cert(EVP_PKEY *key, const char *cn, X509 *issuer,
 	X509_gmtime_adj(X509_getm_notAfter(x), 3600);
 	X509_set_pubkey(x, key);
 
-	subject = X509_get_subject_name(x);
 	X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
 				   (const unsigned char *)cn, -1, -1, 0);
+	X509_set_subject_name(x, subject);
 	X509_set_issuer_name(x,
 			     issuer ? X509_get_subject_name(issuer) : subject);
+	X509_NAME_free(subject);
 
 	X509V3_set_ctx(&v3, issuer ? issuer : x, x, NULL, NULL, 0);
 	X509V3_set_ctx_nodb(&v3);
