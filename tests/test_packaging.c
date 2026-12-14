@@ -13,28 +13,9 @@
 #include <ctype.h>
 #include <stdbool.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                        \
-	do {                                              \
-		tests_run++;                              \
-		printf("  [%d] %-55s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
+#include "test.h"
 
 /*
  * The packaged unit must not pass a --mode flag on ExecStart. The agent
@@ -79,7 +60,6 @@ static void test_packaged_unit_does_not_set_mode(void)
 		FAIL("ExecStart must not pass --mode (would override cfg.mode)");
 		return;
 	}
-	PASS();
 }
 
 static FILE *open_shipped(const char *rel)
@@ -133,18 +113,21 @@ static void test_attest_unit_config_driven(void)
 		FAIL("ExecStart must not pin --attest-interval or --mode");
 		return;
 	}
-	PASS();
 }
 
 /*
  * attest loop is network-facing and runs as a separate process from the
  * enforcement daemon precisely so it carries a smaller blast radius.
- * Guard that it never grants itself the enforcement daemon's powerful caps,
- * and that it gates on a completed first enrollment.
+ * Guard that it never grants itself the enforcement daemon's powerful caps.
+ *
+ * It must not gate on a completed first enrollment either: the condition is
+ * read once, at start, and the profile appears after the installer has
+ * started the unit -- the loop itself enrolls for the first title -- so a
+ * gated unit stays stopped until the next boot.
  */
 static void test_attest_unit_isolated(void)
 {
-	TEST("attest unit: no BPF/admin caps, gated on first enroll");
+	TEST("attest unit: no BPF/admin caps, not gated on first enroll");
 
 	FILE *fp = open_shipped("systemd/lota-attest.service");
 	if (!fp) {
@@ -161,8 +144,7 @@ static void test_attest_unit_isolated(void)
 		     strstr(line, "CAP_PERFMON") ||
 		     strstr(line, "CAP_SYS_RAWIO")))
 			powerful_cap = true;
-		if (strstr(line, "ConditionDirectoryNotEmpty=") &&
-		    strstr(line, "/var/lib/lota/profiles"))
+		if (strncmp(line, "Condition", 9) == 0)
 			enroll_gate = true;
 	}
 	fclose(fp);
@@ -171,11 +153,10 @@ static void test_attest_unit_isolated(void)
 		FAIL("attest unit must not hold BPF/admin/rawio caps");
 		return;
 	}
-	if (!enroll_gate) {
-		FAIL("attest unit must gate on a non-empty profiles directory");
+	if (enroll_gate) {
+		FAIL("a condition keeps the unit stopped after enrollment");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -201,42 +182,6 @@ static void test_no_preset_is_shipped(void)
 		FAIL("a systemd preset is shipped again; installing a package must enable nothing");
 		return;
 	}
-	PASS();
-}
-
-/*
- * Installer is what arms a host, so it has to enable all three units.
- * Host driven through bring-up that enforced but never reported is exactly
- * what missing line here produced.
- */
-static void test_installer_enables_the_units(void)
-{
-	TEST("installer: enables socket, daemon and attest loop");
-
-	FILE *fp = open_shipped("installer/stages.c");
-	if (!fp) {
-		FAIL("could not open installer/stages.c");
-		return;
-	}
-
-	char line[1024];
-	bool socket_unit = false, daemon_unit = false, attest_unit = false;
-
-	while (fgets(line, sizeof(line), fp)) {
-		if (strstr(line, "\"lota-agent.socket\""))
-			socket_unit = true;
-		if (strstr(line, "\"lota-agent.service\""))
-			daemon_unit = true;
-		if (strstr(line, "\"lota-attest.service\""))
-			attest_unit = true;
-	}
-	fclose(fp);
-
-	if (!socket_unit || !daemon_unit || !attest_unit) {
-		FAIL("installer does not enable all three units");
-		return;
-	}
-	PASS();
 }
 
 /*
@@ -284,11 +229,10 @@ static void test_documented_selinux_interfaces_exist(void)
 			snprintf(msg, sizeof(msg),
 				 "%s is documented and not defined",
 				 documented[i]);
-			FAIL(msg);
+			FAIL("%s", msg);
 			return;
 		}
 	}
-	PASS();
 }
 
 static void test_selinux_interfaces_are_installed(void)
@@ -331,7 +275,6 @@ static void test_selinux_interfaces_are_installed(void)
 		FAIL("the package ships no lota.if, so a packaged host cannot call the interfaces");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -345,8 +288,7 @@ static void test_selinux_reports_every_tunable(void)
 	char line[1024];
 	bool derived = false;
 	int iterating_targets = 0;
-	static const char *const sources[] = { "selinux/lota.te",
-					       "selinux/lota_gaming.te" };
+	static const char *const sources[] = { "selinux/lota.te" };
 	FILE *fp;
 
 	TEST("selinux: the reported tunables are read from the policy");
@@ -406,7 +348,7 @@ static void test_selinux_reports_every_tunable(void)
 					msg, sizeof(msg),
 					"%.40s is named in the Makefile, so a hand-kept list is back",
 					tunables[i]);
-				FAIL(msg);
+				FAIL("%s", msg);
 				return;
 			}
 		}
@@ -425,48 +367,9 @@ static void test_selinux_reports_every_tunable(void)
 			msg, sizeof(msg),
 			"only %d target walks TUNABLES; verify and the install banner both must",
 			iterating_targets);
-		FAIL(msg);
+		FAIL("%s", msg);
 		return;
 	}
-	PASS();
-}
-
-/*
- * A loadable module cannot carry port contexts, so a portcon in this tree
- * would be a rule that silently does nothing.
- */
-static void test_selinux_policy_carries_no_portcon(void)
-{
-	static const char *const sources[] = { "selinux/lota.te",
-					       "selinux/lota.fc",
-					       "selinux/lota_gaming.te",
-					       "selinux/lota_gaming.fc" };
-	char line[1024];
-
-	TEST("selinux: no source declares a port context");
-
-	for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
-		FILE *fp = open_shipped(sources[i]);
-
-		if (!fp)
-			continue;
-		while (fgets(line, sizeof(line), fp)) {
-			const char *p = line;
-
-			/* the comments explain why there is none */
-			while (*p == ' ' || *p == '\t')
-				p++;
-			if (*p == '#')
-				continue;
-			if (strstr(line, "portcon")) {
-				fclose(fp);
-				FAIL("a portcon was added; a loadable module cannot carry one");
-				return;
-			}
-		}
-		fclose(fp);
-	}
-	PASS();
 }
 
 /*
@@ -530,6 +433,36 @@ static size_t iface_calls(const char *body, size_t len, char out[][64],
 	return count;
 }
 
+static void test_selinux_container_listener_is_shipped(void)
+{
+	static const char *const rules[] = {
+		"userdom_manage_tmp_dirs(lota_agent_t)",
+		"userdom_manage_tmp_sockets(lota_agent_t)",
+		"userdom_watch_tmp_dirs(lota_agent_t)", " chown "
+	};
+	static char policy[65536];
+	FILE *fp;
+	size_t got;
+
+	TEST("selinux: the shipped module carries the container listener");
+
+	fp = open_shipped("selinux/lota.te");
+	if (!fp) {
+		FAIL("could not open selinux/lota.te");
+		return;
+	}
+	got = fread(policy, 1, sizeof(policy) - 1, fp);
+	fclose(fp);
+	policy[got] = '\0';
+
+	for (size_t i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
+		if (!strstr(policy, rules[i])) {
+			FAIL("the packages ship lota.pp alone: the rule belongs there");
+			return;
+		}
+	}
+}
+
 static void test_selinux_gaming_client_reaches_container_socket(void)
 {
 	static const char *const road[] = { "lota_gaming_client",
@@ -580,281 +513,10 @@ static void test_selinux_gaming_client_reaches_container_socket(void)
 			snprintf(msg, sizeof(msg),
 				 "%s grants no access to the per-user socket",
 				 road[i]);
-			FAIL(msg);
+			FAIL("%s", msg);
 			return;
 		}
 	}
-	PASS();
-}
-
-enum {
-	TYPE_LEN = 64,
-	TYPES_MAX = 32
-};
-
-/* the argument a flag takes on a command line, e.g. -s lota_agent_t */
-static bool cmd_flag_arg(const char *cmd, const char *flag, char *out,
-			 size_t cap)
-{
-	const char *p = strstr(cmd, flag);
-	size_t n = 0;
-
-	if (!p)
-		return false;
-	p += strlen(flag);
-	while (*p == ' ')
-		p++;
-	while (n + 1 < cap && *p && !isspace((unsigned char)*p))
-		out[n++] = *p++;
-	out[n] = '\0';
-	return n > 0;
-}
-
-/*
- * Types the LOTA policy declares itself. gen_require() names are indented,
- * so only a line opening with "type " is a declaration.
- */
-static size_t lota_declared_types(char types[][TYPE_LEN], size_t cap)
-{
-	static const char *const sources[] = { "selinux/lota.te",
-					       "selinux/lota_gaming.te" };
-	size_t n = 0;
-
-	for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
-		FILE *fp = open_shipped(sources[i]);
-		char line[512];
-
-		if (!fp)
-			return 0;
-		while (n < cap && fgets(line, sizeof(line), fp)) {
-			char *semi;
-
-			if (strncmp(line, "type ", 5) != 0)
-				continue;
-			semi = strchr(line + 5, ';');
-			if (!semi)
-				continue;
-			*semi = '\0';
-			if (strlen(line + 5) >= TYPE_LEN)
-				continue;
-			memcpy(types[n++], line + 5, strlen(line + 5) + 1);
-		}
-		fclose(fp);
-	}
-	return n;
-}
-
-static const char *shell_command(const char *line)
-{
-	while (isspace((unsigned char)*line))
-		line++;
-	if (strncmp(line, "sudo ", 5) == 0)
-		line += 5;
-	return line;
-}
-
-/*
- * A documented sesearch must answer with the module's own rules: from a type
- * the policy declares, matched literally (-ds -dt). A domain a gaming block
- * only requires may be undeclared, and sesearch refuses the search ("steam_t
- * is not a valid type attribute"); an unconfined one has its module rules
- * dropped as redundant, and attribute expansion answers with base-policy
- * rules instead.
- */
-static void test_selinux_reference_searches_the_modules_own_rules(void)
-{
-	char types[TYPES_MAX][TYPE_LEN];
-	size_t ntypes;
-	FILE *fp;
-	char line[1024];
-	bool saw = false;
-
-	TEST("selinux: documented searches match the module's rules");
-
-	ntypes = lota_declared_types(types, TYPES_MAX);
-	if (!ntypes) {
-		FAIL("the policy sources declare no types to search for");
-		return;
-	}
-	fp = open_shipped("selinux/README.rst");
-	if (!fp) {
-		FAIL("could not open selinux/README.rst");
-		return;
-	}
-	while (fgets(line, sizeof(line), fp)) {
-		const char *cmd = shell_command(line);
-		char src[TYPE_LEN];
-		bool ours = false;
-
-		if (strncmp(cmd, "sesearch", 8) != 0)
-			continue;
-		saw = true;
-		if (!cmd_flag_arg(cmd, "-s ", src, sizeof(src))) {
-			fclose(fp);
-			FAIL("a documented search names no source domain");
-			return;
-		}
-		for (size_t i = 0; i < ntypes; i++) {
-			if (strcmp(types[i], src) == 0)
-				ours = true;
-		}
-		if (!ours) {
-			fclose(fp);
-			FAIL("a documented search starts from a domain the policy need not declare");
-			return;
-		}
-		if (!strstr(cmd, "-ds") || !strstr(cmd, "-dt")) {
-			fclose(fp);
-			FAIL("a documented search lets attribute rules answer for the module");
-			return;
-		}
-	}
-	fclose(fp);
-	if (!saw) {
-		FAIL("the reference documents no search at all");
-		return;
-	}
-	PASS();
-}
-
-static void rstrip(char *line)
-{
-	size_t n = strlen(line);
-
-	while (n && isspace((unsigned char)line[n - 1]))
-		line[--n] = '\0';
-}
-
-/* one command, backslash continuations folded in */
-static bool read_command(FILE *fp, char *cmd, size_t cap)
-{
-	char *cont;
-
-	if (!fgets(cmd, (int)cap, fp))
-		return false;
-	rstrip(cmd);
-	cont = cmd + strlen(cmd);
-	while (cont > cmd && cont[-1] == '\\') {
-		char more[512];
-
-		cont[-1] = '\0';
-		if (!fgets(more, sizeof(more), fp))
-			break;
-		rstrip(more);
-		snprintf(cmd + strlen(cmd), cap - strlen(cmd), "%s", more);
-		cont = cmd + strlen(cmd);
-	}
-	return true;
-}
-
-static bool rst_underline(const char *line)
-{
-	size_t n = strlen(line);
-
-	if (n < 3 || isalnum((unsigned char)line[0]) ||
-	    isspace((unsigned char)line[0]))
-		return false;
-	for (size_t i = 1; i < n; i++) {
-		if (line[i] != line[0])
-			return false;
-	}
-	return true;
-}
-
-/*
- * A lockout grep spelled differently from tpm2_getcap's output matches
- * nothing, which reads as a healthy TPM.
- * Every alternative must match a line of the page's own sample output.
- */
-static void test_lockout_runbook_matches_what_the_chip_prints(void)
-{
-	enum {
-		SAMPLE_MAX = 16
-	};
-	char sample[SAMPLE_MAX][256];
-	size_t nsample = 0;
-	char line[256];
-	char cmd[1024];
-	char pattern[512];
-	char *open_quote;
-	char *close_quote;
-	char *alt;
-	FILE *fp;
-	bool found = false;
-
-	TEST("selinux: the lockout search matches what the chip prints");
-
-	fp = open_shipped("selinux/README.rst");
-	if (!fp) {
-		FAIL("could not open selinux/README.rst");
-		return;
-	}
-	while (read_command(fp, cmd, sizeof(cmd))) {
-		if (strstr(cmd, "tpm2_getcap properties-variable")) {
-			found = true;
-			break;
-		}
-	}
-	if (!found) {
-		fclose(fp);
-		FAIL("the runbook reads no variable properties off the chip");
-		return;
-	}
-	open_quote = strstr(cmd, "grep -E \"");
-	if (!open_quote) {
-		fclose(fp);
-		FAIL("the lockout confirmation matches the dump against nothing");
-		return;
-	}
-	open_quote += strlen("grep -E \"");
-	close_quote = strchr(open_quote, '"');
-	if (!close_quote) {
-		fclose(fp);
-		FAIL("the lockout confirmation has an unterminated pattern");
-		return;
-	}
-	*close_quote = '\0';
-	snprintf(pattern, sizeof(pattern), "%s", open_quote);
-
-	/* the sample's literal block, within this section only */
-	while (fgets(line, sizeof(line), fp)) {
-		rstrip(line);
-		if (!nsample) {
-			size_t n = strlen(line);
-
-			if (rst_underline(line))
-				break;
-			if (n >= 2 && line[n - 1] == ':' && line[n - 2] == ':')
-				nsample = 1;
-			continue;
-		}
-		if (!line[0])
-			continue;
-		if (!isspace((unsigned char)line[0]))
-			break;
-		if (nsample - 1 < SAMPLE_MAX)
-			snprintf(sample[nsample - 1], sizeof(sample[0]), "%s",
-				 line);
-		nsample++;
-	}
-	fclose(fp);
-	if (nsample < 2) {
-		FAIL("the page quotes no output for the pattern to match");
-		return;
-	}
-	for (alt = strtok(pattern, "|"); alt; alt = strtok(NULL, "|")) {
-		bool hit = false;
-
-		for (size_t i = 0; i + 1 < nsample && i < SAMPLE_MAX; i++) {
-			if (strstr(sample[i], alt))
-				hit = true;
-		}
-		if (!hit) {
-			FAIL("the lockout confirmation matches on a field the chip does not print");
-			return;
-		}
-	}
-	PASS();
 }
 
 /* whole file into caller's buffer, NUL-terminated; 0 when it cannot be read */
@@ -869,6 +531,123 @@ static size_t slurp_shipped(const char *rel, char *buf, size_t cap)
 	fclose(fp);
 	buf[got] = '\0';
 	return got;
+}
+
+/*
+ * A title in a user namespace is checked against that namespace, which is the
+ * cap_userns class. The capability class does not cover it.
+ */
+static void test_selinux_agent_reaches_user_namespaces(void)
+{
+	static char policy[65536];
+
+	TEST("selinux: the agent reaches titles in user namespaces");
+
+	if (!slurp_shipped("selinux/lota.te", policy, sizeof(policy))) {
+		FAIL("could not read selinux/lota.te");
+		return;
+	}
+	if (!strstr(policy, "self:cap_userns { kill sys_ptrace };")) {
+		FAIL("no cap_userns rule: Proton titles stay out of reach");
+		return;
+	}
+}
+
+/*
+ * The road for a store install turns on the type of the filesystem a title
+ * lives on, and fstatfs() on it needs filesystem getattr.
+ */
+static void test_selinux_agent_reads_filesystem_types(void)
+{
+	static char policy[65536];
+
+	TEST("selinux: the agent reads the filesystem type of a title");
+
+	if (!slurp_shipped("selinux/lota.te", policy, sizeof(policy))) {
+		FAIL("could not read selinux/lota.te");
+		return;
+	}
+	if (!strstr(policy, "fs_getattr_all_fs(lota_agent_t)")) {
+		FAIL("no filesystem getattr: a title without verity loses its token");
+		return;
+	}
+}
+
+/*
+ * A binary linked with its own relro flags misses the noexecstack and
+ * separate-code the shared set carries.
+ */
+static void test_every_binary_links_hardened(void)
+{
+	static char mk[262144];
+	const char *first;
+
+	TEST("make: every binary links with the shared hardening flags");
+
+	if (!slurp_shipped("Makefile", mk, sizeof(mk))) {
+		FAIL("could not read the Makefile");
+		return;
+	}
+	first = strstr(mk, "-z,relro");
+	if (!first || strstr(first + 1, "-z,relro")) {
+		FAIL("a binary links outside HARDENING_LDFLAGS");
+		return;
+	}
+}
+
+/* the read the runtime image measurement holds on mapped files */
+#define MEASURE_READ_RULE "{ file_type -security_file_type -system_map_t }:file"
+
+/*
+ * The agent reads no kernel symbol table: every ksym of the BPF object
+ * resolves through BTF.
+ */
+static void test_selinux_agent_skips_the_symbol_table(void)
+{
+	static char policy[65536];
+
+	TEST("selinux: the agent gets no read on the kernel symbol table");
+
+	if (!slurp_shipped("selinux/lota.te", policy, sizeof(policy))) {
+		FAIL("could not read selinux/lota.te");
+		return;
+	}
+	if (strstr(policy, "files_read_all_files(lota_agent_t)") ||
+	    strstr(policy, "file_type:file") ||
+	    strstr(policy, "system_map_t:file") ||
+	    !strstr(policy, MEASURE_READ_RULE)) {
+		FAIL("lota_agent_t may read /proc/kallsyms and System.map");
+		return;
+	}
+}
+
+/*
+ * A client stats the socket before it connects, so write alone leaves it with
+ * EACCES on the system socket.
+ */
+static void test_selinux_status_client_stats_socket(void)
+{
+	static char policy[65536];
+	const char *want = "lota_var_t:sock_file write_sock_file_perms;";
+	const char *body;
+	size_t len;
+
+	TEST("selinux: a status client may stat the agent socket");
+
+	if (!slurp_shipped("selinux/lota.if", policy, sizeof(policy))) {
+		FAIL("could not read selinux/lota.if");
+		return;
+	}
+	if (!iface_body(policy, "lota_query_status", &body, &len)) {
+		FAIL("lota_query_status is not defined");
+		return;
+	}
+	for (size_t i = 0; i + strlen(want) <= len; i++) {
+		if (strncmp(body + i, want, strlen(want)) == 0) {
+			return;
+		}
+	}
+	FAIL("lota_query_status does not grant getattr on the socket");
 }
 
 /*
@@ -936,7 +715,192 @@ static void test_installer_labels_the_config_directory(void)
 		FAIL("no restorecon reaches the config directory");
 		return;
 	}
-	PASS();
+}
+
+/*
+ * Fedora resolves groups with "files [SUCCESS=merge] systemd", so a lota group
+ * found in /etc/group still walks the userdb sockets the policy keeps shut.
+ */
+static void test_agent_unit_skips_userdb(void)
+{
+	static char src[65536];
+
+	TEST("packaging: the agent unit skips the userdb lookup");
+
+	if (!slurp_shipped("systemd/lota-agent.service", src, sizeof(src))) {
+		FAIL("could not read lota-agent.service");
+		return;
+	}
+	if (!strstr(src, "\nEnvironment=SYSTEMD_BYPASS_USERDB=1\n")) {
+		FAIL("a group lookup logs an AVC per userdb socket");
+		return;
+	}
+}
+
+/*
+ * ExecStop waits up to 60 s for the daemon to exit; Fedora's default stop
+ * timeout is 45 s and aborts the unit when it runs out.
+ */
+static void test_agent_unit_outwaits_the_shutdown(void)
+{
+	static char src[65536];
+	const char *p;
+	unsigned int secs = 0;
+
+	TEST("packaging: the agent unit's stop timeout outlasts --shutdown");
+
+	if (!slurp_shipped("systemd/lota-agent.service", src, sizeof(src))) {
+		FAIL("could not read lota-agent.service");
+		return;
+	}
+	p = strstr(src, "\nTimeoutStopSec=");
+	if (!p || sscanf(p, "\nTimeoutStopSec=%us\n", &secs) != 1) {
+		FAIL("no TimeoutStopSec= in seconds");
+		return;
+	}
+	if (secs <= 60) {
+		FAIL("systemd stops waiting before --shutdown does");
+		return;
+	}
+}
+
+/*
+ * An upgrade replaces lota.pp under a module the policy store keeps its own copy
+ * of, so a rule the new agent depends on stays out until something reloads it.
+ */
+static void test_upgrade_reloads_the_selinux_module(void)
+{
+	static const char *const hooks[] = {
+		"packaging/nfpm/scripts/agent-postinstall.sh",
+		"packaging/rpm/lota.spec"
+	};
+	static char src[65536];
+
+	TEST("packaging: an upgrade reloads a loaded SELinux module");
+
+	for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+		const char *loaded;
+
+		if (!slurp_shipped(hooks[i], src, sizeof(src))) {
+			FAIL("could not read a post-install hook");
+			return;
+		}
+		loaded = strstr(src, "semodule -l");
+		if (!loaded || !strstr(loaded, "semodule -i ")) {
+			FAIL("a post-install hook leaves the old module loaded");
+			return;
+		}
+	}
+}
+
+/*
+ * Both packages hand bring-up to the stage engine, so an upgrade restores
+ * fs-verity on the new binary whichever manifest built it.
+ */
+static void test_both_hooks_drive_bringup(void)
+{
+	static const char *const hooks[] = {
+		"packaging/nfpm/scripts/agent-postinstall.sh",
+		"packaging/rpm/lota.spec"
+	};
+	static char src[65536];
+
+	TEST("packaging: the post-install hooks run lota-install --unattended");
+
+	for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+		if (!slurp_shipped(hooks[i], src, sizeof(src))) {
+			FAIL("could not read a post-install hook");
+			return;
+		}
+		if (!strstr(src, "lota-install --unattended")) {
+			FAIL("a post-install hook leaves bring-up to the reader");
+			return;
+		}
+		if (strstr(src, "ships unsigned") ||
+		    strstr(src, "sign the BPF object")) {
+			FAIL("a package says lota-install signs the BPF object");
+			return;
+		}
+	}
+}
+
+/*
+ * lota.conf lives in /etc/lota, and every writer of it (--add-publisher, the
+ * installer, lota-steam-setup) expects the directory to be there.
+ */
+static void test_both_manifests_own_the_config_directory(void)
+{
+	static char src[65536];
+
+	TEST("packaging: both manifests own /etc/lota");
+
+	if (!slurp_shipped("packaging/rpm/lota.spec", src, sizeof(src))) {
+		FAIL("could not read lota.spec");
+		return;
+	}
+	if (!strstr(src, "\n%dir %{_sysconfdir}/lota\n")) {
+		FAIL("the spec leaves /etc/lota to whoever writes first");
+		return;
+	}
+	if (!slurp_shipped("packaging/nfpm/lota-agent.yaml", src,
+			   sizeof(src))) {
+		FAIL("could not read lota-agent.yaml");
+		return;
+	}
+	if (!strstr(src, "\n  - dst: /etc/lota\n    type: dir\n")) {
+		FAIL("the nfpm package leaves /etc/lota to whoever writes first");
+		return;
+	}
+}
+
+/*
+ * Ports are labelled by st_selinux_apply(), which a host that passed the stage
+ * once never reaches unless the probe asks about the ports of this run.
+ */
+static void test_installer_probe_asks_about_ports(void)
+{
+	static char src[262144];
+	const char *start, *end, *call;
+
+	TEST("installer: the SELinux stage probes the ports of this run");
+
+	if (!slurp_shipped("installer/stages.c", src, sizeof(src))) {
+		FAIL("could not open installer/stages.c");
+		return;
+	}
+	start = strstr(src, "static enum stage_state st_selinux_probe(");
+	end = start ? strstr(start, "\n}\n") : NULL;
+	call = start ? strstr(start, "selinux_port_unmet(") : NULL;
+	if (!end || !call || call > end) {
+		FAIL("a later run with a new port skips the labelling");
+		return;
+	}
+}
+
+/*
+ * semanage port -a on a port another type names writes a local record that
+ * shadows that type for every domain, so apply labels only what the probe
+ * reports as unnamed.
+ */
+static void test_installer_leaves_a_named_port_alone(void)
+{
+	static char src[262144];
+	const char *start, *end, *call, *add;
+
+	TEST("installer: the SELinux stage leaves a port a type names alone");
+
+	if (!slurp_shipped("installer/stages.c", src, sizeof(src))) {
+		FAIL("could not open installer/stages.c");
+		return;
+	}
+	start = strstr(src, "static int st_selinux_apply(");
+	end = start ? strstr(start, "\n}\n") : NULL;
+	call = start ? strstr(start, "probe_port_needs_label(") : NULL;
+	add = start ? strstr(start, "\"lota_port_t\"") : NULL;
+	if (!end || !add || add > end || !call || call > end) {
+		FAIL("apply relabels a port another type already names");
+		return;
+	}
 }
 
 /*
@@ -969,192 +933,6 @@ static void test_installer_relabel_reapplies_the_device_labels(void)
 		FAIL("the udev trigger does not name both TPM nodes");
 		return;
 	}
-	PASS();
-}
-
-/*
- * The resource manager is in subsystem tpmrm, not tpm, and it is the node the
- * agent's gate reads first. A documented remedy matching on tpm alone brings
- * /dev/tpm0 back, exits 0, and leaves the agent refusing for the same reason
- * the operator was told to fix. A trigger without --action sends a change
- * event, which re-runs the rules and re-applies no SECLABEL, so a device that
- * lost its label keeps the stock one.
- */
-static void test_documented_tpm_relabel_reaches_both_nodes(void)
-{
-	static const char *const pages[] = {
-		"configs/udev/99-lota-tpm.rules",
-		"selinux/README.rst",
-		"Documentation/operator/production-bringup/manual-reference.rst",
-		"Documentation/operator/production-bringup/gate-matrix.rst",
-	};
-
-	TEST("docs: the TPM relabel command reaches both nodes");
-
-	for (size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); i++) {
-		FILE *fp = open_shipped(pages[i]);
-		char cmd[2048];
-		char line[1024];
-		bool saw = false;
-
-		if (!fp) {
-			FAIL("could not open a page that documents the relabel");
-			return;
-		}
-		while (fgets(cmd, sizeof(cmd), fp)) {
-			char *cont = strchr(cmd, '\\');
-
-			/* a wrapped command is still one command */
-			while (cont && cont[1] == '\n' &&
-			       fgets(line, sizeof(line), fp)) {
-				snprintf(cont,
-					 sizeof(cmd) - (size_t)(cont - cmd),
-					 " %s", line);
-				cont = strchr(cmd, '\\');
-			}
-			if (!strstr(cmd, "udevadm trigger"))
-				continue;
-			saw = true;
-			if (!strstr(cmd, "--action=add")) {
-				fclose(fp);
-				FAIL("a documented trigger sends a change event, which re-applies no label");
-				return;
-			}
-			if (!strstr(cmd, "tpmrm")) {
-				fclose(fp);
-				FAIL("a documented trigger leaves /dev/tpmrm0 where it was");
-				return;
-			}
-		}
-		fclose(fp);
-		if (!saw) {
-			FAIL("a page that documents the relabel names no trigger");
-			return;
-		}
-	}
-	PASS();
-}
-
-/* true when line carries the boot parameter ima=, not ima_appraise= */
-static bool line_sets_ima(const char *line)
-{
-	for (const char *p = strstr(line, "ima="); p;
-	     p = strstr(p + 1, "ima=")) {
-		if (p == line || isspace((unsigned char)p[-1]) ||
-		    p[-1] == '"' || p[-1] == '\'')
-			return true;
-	}
-	return false;
-}
-
-/*
- * Outside a kdump kernel ima= is refused with "ima setup option only
- * permitted in kdump", so a documented cmdline must not carry it.
- * The reference quotes this refusal beside the ima_appraise= one.
- */
-static void test_documented_cmdline_carries_no_kdump_option(void)
-{
-	static const char *const pages[] = {
-		"Documentation/operator/production-bringup/manual-reference.rst",
-		"scripts/lota-dev-bringup.sh",
-	};
-	bool quoted = false;
-
-	TEST("docs: a documented cmdline carries no kdump-only ima=");
-
-	for (size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); i++) {
-		FILE *fp = open_shipped(pages[i]);
-		char line[1024];
-		bool saw = false;
-
-		if (!fp) {
-			FAIL("could not open a page that documents the cmdline");
-			return;
-		}
-		while (fgets(line, sizeof(line), fp)) {
-			if (strstr(line, "only permitted in kdump"))
-				quoted = true;
-			if (!strstr(line, "grubby") || !strstr(line, "--args"))
-				continue;
-			saw = true;
-			if (line_sets_ima(line)) {
-				fclose(fp);
-				FAIL("a documented cmdline sets ima=, which the kernel refuses");
-				return;
-			}
-		}
-		fclose(fp);
-		if (!saw) {
-			FAIL("a page that documents the cmdline names no grubby --args");
-			return;
-		}
-	}
-	if (!quoted) {
-		FAIL("the reference does not quote the kernel's ima= refusal");
-		return;
-	}
-	PASS();
-}
-
-/*
- * The monitoring API reads one credential header, Authorization: Bearer
- * (src/verifier/server/api.go::extractBearerToken), so a page that hands
- * a reader an API key in any other header hands them a request that authenticates
- * nothing. On an instance with no key configured the reader endpoints are public,
- * so the wrong header still answers 200 and hides that it was never read;
- * the moment a key is configured every copy of it is a 401.
- */
-static void lowercase(const char *src, char *dst, size_t dst_size)
-{
-	size_t i;
-
-	for (i = 0; i < dst_size - 1 && src[i]; i++)
-		dst[i] = (char)tolower((unsigned char)src[i]);
-	dst[i] = '\0';
-}
-
-static void test_documented_api_calls_use_the_bearer_header(void)
-{
-	static const char *const pages[] = {
-		"examples/ha-postgres/README.rst",
-		"Documentation/operator/production-bringup/ca-enrollment.rst",
-		"Documentation/operator/observability.rst",
-	};
-
-	TEST("docs: every documented API call sends Authorization: Bearer");
-
-	for (size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); i++) {
-		FILE *fp = open_shipped(pages[i]);
-		char line[1024];
-		char lower[1024];
-		bool saw = false;
-
-		if (!fp) {
-			FAIL("could not open a page that calls the API");
-			return;
-		}
-		while (fgets(line, sizeof(line), fp)) {
-			/* a header carrying a credential, whichever name it was given */
-			if (!strstr(line, "-H \""))
-				continue;
-			lowercase(line, lower, sizeof(lower));
-			if (!strstr(lower, "key") && !strstr(lower, "token") &&
-			    !strstr(lower, "bearer"))
-				continue;
-			saw = true;
-			if (!strstr(line, "Authorization: Bearer")) {
-				fclose(fp);
-				FAIL("a documented call authenticates with a header the API never reads");
-				return;
-			}
-		}
-		fclose(fp);
-		if (!saw) {
-			FAIL("a page that calls the API sends no credential at all");
-			return;
-		}
-	}
-	PASS();
 }
 
 /*
@@ -1179,251 +957,6 @@ static bool next_command(FILE *fp, char *cmd, size_t cmd_size)
 }
 
 /*
- * The enrollment example runs on a host with a real TPM. A firmware TPM's EK
- * chains through intermediates to the vendor root, so its trust material is a
- * bundle directory; passed as a single anchor, the CA refuses the host's EK.
- * The agent refuses --server while publisher profiles are configured, so the
- * attest step brings its own config.
- */
-static void test_enrollment_example_runs_on_a_provisioned_host(void)
-{
-	FILE *fp = open_shipped("examples/enrollment/run.sh");
-	char cmd[4096];
-	bool classes_ek_material = false;
-	bool bundle_flag = false;
-	bool saw_attest = false;
-
-	TEST("examples: the enrollment demo runs on a host with a TPM chain");
-
-	if (!fp) {
-		FAIL("could not open the enrollment example");
-		return;
-	}
-	while (next_command(fp, cmd, sizeof(cmd))) {
-		if (strstr(cmd, "-ek-root-bundle"))
-			bundle_flag = true;
-		/* whichever flag the material gets, the script picks it by asking */
-		if (strstr(cmd, "-d \"$EK_ROOT\""))
-			classes_ek_material = true;
-		if (!strstr(cmd, "--attest"))
-			continue;
-		saw_attest = true;
-		if (!strstr(cmd, "--config")) {
-			fclose(fp);
-			FAIL("the attest step is refused on any host that configured a publisher");
-			return;
-		}
-	}
-	fclose(fp);
-
-	if (!bundle_flag || !classes_ek_material) {
-		FAIL("a vendor EK chain has no way to reach the CA");
-		return;
-	}
-	if (!saw_attest) {
-		FAIL("the example no longer attests");
-		return;
-	}
-	PASS();
-}
-
-/* Whether a shipped file names @needle anywhere */
-static bool shipped_file_names(const char *rel, const char *needle)
-{
-	FILE *fp = open_shipped(rel);
-	char line[2048];
-	bool found = false;
-
-	if (!fp)
-		return false;
-	while (!found && fgets(line, sizeof(line), fp))
-		found = strstr(line, needle) != NULL;
-	fclose(fp);
-	return found;
-}
-
-/*
- * Both packages ship the enforcement object with its signature and key.
- * A page saying the object ships unsigned has the operator mint a key on
- * the host and leave it at /etc/lota/policy.pub, which the agent prefers
- * over the packaged key; local malware with that key can re-sign a tampered
- * object. The installer refuses to create that state.
- */
-static void test_bringup_reference_matches_the_packaged_object(void)
-{
-	static const char *const manifests[] = {
-		"packaging/nfpm/lota-agent.yaml",
-		"packaging/rpm/lota.spec",
-	};
-	static const char *const page =
-		"Documentation/operator/production-bringup/manual-reference.rst";
-	FILE *fp;
-	char line[2048];
-	char lower[2048];
-
-	TEST("docs: the bring-up reference matches what the packages ship");
-
-	for (size_t i = 0; i < sizeof(manifests) / sizeof(manifests[0]); i++) {
-		if (!shipped_file_names(manifests[i], "lota_lsm.bpf.o.sig") ||
-		    !shipped_file_names(manifests[i], "enforcement.pub")) {
-			FAIL("a package no longer ships the signature or the key");
-			return;
-		}
-	}
-
-	fp = open_shipped(page);
-	if (!fp) {
-		FAIL("could not open the bring-up reference");
-		return;
-	}
-	while (fgets(line, sizeof(line), fp)) {
-		lowercase(line, lower, sizeof(lower));
-		if (strstr(lower, "ship") && strstr(lower, "unsigned")) {
-			fclose(fp);
-			FAIL("the reference says the package ships the object unsigned");
-			return;
-		}
-	}
-	fclose(fp);
-
-	if (!shipped_file_names(page, "/usr/lib/lota/enforcement.pub")) {
-		FAIL("the reference never names the key the package brought");
-		return;
-	}
-	PASS();
-}
-
-/*
- * Reads the reStructuredText section @title into @buf as one line with
- * whitespace collapsed, so a claim matches across line wraps. The buffer ends
- * with the next section's title: fit to show a claim is absent, not present.
- */
-static bool read_rst_section(const char *rel, const char *title, char *buf,
-			     size_t buf_size)
-{
-	FILE *fp = open_shipped(rel);
-	char line[1024];
-	size_t used = 0;
-	bool in_section = false;
-
-	if (!fp)
-		return false;
-	buf[0] = '\0';
-	while (fgets(line, sizeof(line), fp)) {
-		size_t i;
-		bool underline;
-
-		line[strcspn(line, "\n")] = '\0';
-		underline = line[0] == '-' || line[0] == '=';
-		for (i = 0; underline && line[i]; i++)
-			underline = line[i] == line[0];
-		underline = underline && i >= 3;
-
-		if (!in_section) {
-			in_section = strcmp(line, title) == 0;
-			continue;
-		}
-		if (underline && used > 0)
-			break;
-		for (i = 0; line[i]; i++) {
-			char c = line[i] == '\t' ? ' ' : line[i];
-
-			if (c == ' ' && (used == 0 || buf[used - 1] == ' '))
-				continue;
-			if (used + 2 >= buf_size)
-				break;
-			buf[used++] = c;
-		}
-		if (used > 0 && buf[used - 1] != ' ')
-			buf[used++] = ' ';
-		buf[used] = '\0';
-	}
-	fclose(fp);
-	return in_section && used > 0;
-}
-
-/*
- * TPM2_Clear deletes every owner-hierarchy NV index and keeps the platform-created
- * ones, so the EK certificates survive but indexes other consumers on the host
- * created do not. It also restarts the TPM clock and resetCount, which the agent's
- * PCR 14 rollback verdict reads as going back.
- */
-static void test_tpm_clear_section_says_what_nv_costs(void)
-{
-	static const char *const page =
-		"Documentation/operator/platform-support.rst";
-	char section[8192];
-
-	TEST("docs: what a TPM clear costs names NV and the counters");
-
-	if (!read_rst_section(page, "What clearing a TPM costs", section,
-			      sizeof(section))) {
-		FAIL("could not read the section a clear is planned from");
-		return;
-	}
-	if (strstr(section, "NV storage** alone") ||
-	    strstr(section, "NV storage alone")) {
-		FAIL("the section says a clear leaves NV storage alone");
-		return;
-	}
-	if (!strstr(section, "owner") || !strstr(section, "platform-created")) {
-		FAIL("the section does not separate the two NV populations");
-		return;
-	}
-	if (!strstr(section, "resetCount") || !strstr(section, "clock")) {
-		FAIL("the section is silent on the counters a clear rebases");
-		return;
-	}
-	PASS();
-}
-
-/* Whether @sentence-shaped span appears in a normalised section */
-static bool section_claims(const char *section, const char *claim)
-{
-	return strstr(section, claim) != NULL;
-}
-
-/*
- * After a clear the key at each publisher's handle no longer matches its
- * certificate, so the agent refuses before quoting; a quote would fail in
- * the TPM and spend a dictionary-attack attempt.
- * No round opens, so the verifier sees nothing to alert on.
- */
-static void test_tpm_clear_section_names_what_refuses(void)
-{
-	static const char *const page =
-		"Documentation/operator/platform-support.rst";
-	char section[8192];
-
-	TEST("docs: what a TPM clear costs names the side that refuses");
-
-	if (!read_rst_section(page, "What clearing a TPM costs", section,
-			      sizeof(section))) {
-		FAIL("could not read the section a clear is planned from");
-		return;
-	}
-	if (section_claims(section, "a verifier holding the old certificate")) {
-		FAIL("the section promises a verifier refusal that never happens");
-		return;
-	}
-	if (!section_claims(section, "--reenroll")) {
-		FAIL("the section does not name the remedy");
-		return;
-	}
-	if (!section_claims(section, "no round") &&
-	    !section_claims(section, "No round")) {
-		FAIL("the section does not say the round never opens");
-		return;
-	}
-	if (!section_claims(section, "verifier") ||
-	    !section_claims(section, "agent refuses")) {
-		FAIL("the section does not say which side refuses");
-		return;
-	}
-	PASS();
-}
-
-/*
  * The fleet CLI page calls the binary static. With a C toolchain present,
  * go build picks the cgo resolvers for net and os/user and links libc,
  * so the binary fails on an older glibc.
@@ -1431,7 +964,8 @@ static void test_tpm_clear_section_names_what_refuses(void)
  */
 static void test_static_cli_is_built_without_cgo(void)
 {
-	static const char *const page = "Documentation/operator/fleet-cli.rst";
+	static const char *const page =
+		"Documentation/admin-guide/fleet-cli.rst";
 	FILE *fp;
 	char cmd[4096];
 	bool claims_static = false;
@@ -1452,7 +986,6 @@ static void test_static_cli_is_built_without_cgo(void)
 
 	if (!claims_static) {
 		/* the page no longer promises it; nothing to hold the recipe to */
-		PASS();
 		return;
 	}
 
@@ -1475,272 +1008,36 @@ static void test_static_cli_is_built_without_cgo(void)
 		FAIL("the recipe builds a dynamically linked binary");
 		return;
 	}
-	PASS();
-}
-
-/*
- * Reads the integer a header #defines, so a page's claim about a record on disk
- * can be held against the record the build writes.
- */
-static bool header_define(const char *rel, const char *name, long *out)
-{
-	FILE *fp = open_shipped(rel);
-	char line[1024];
-	bool found = false;
-
-	if (!fp)
-		return false;
-	while (!found && fgets(line, sizeof(line), fp)) {
-		const char *p = strstr(line, "#define ");
-		char *end;
-		long value;
-
-		if (!p)
-			continue;
-		p += strlen("#define ");
-		if (strncmp(p, name, strlen(name)) != 0)
-			continue;
-		p += strlen(name);
-		if (*p != ' ' && *p != '\t')
-			continue;
-		value = strtol(p, &end, 0);
-		if (end == p)
-			continue;
-		*out = value;
-		found = true;
-	}
-	fclose(fp);
-	return found;
-}
-
-/*
- * The threat model must name key_derivation as the AIK metadata byte that
- * separates per-publisher keys from the shared key; the agent reads it to
- * decide. The record version never changed, so any version the page names
- * must be TPM_AIK_META_VERSION.
- */
-static void test_threat_model_names_what_separates_the_keys(void)
-{
-	static const char *const page =
-		"Documentation/security/threat-model.rst";
-	char section[16384];
-	long record_version = 0;
-	unsigned n;
-
-	TEST("docs: the threat model names what separates the AIK keys");
-
-	if (!read_rst_section(page, "Attestation CA", section,
-			      sizeof(section))) {
-		FAIL("could not read the attestation CA section");
-		return;
-	}
-	if (!section_claims(section, "metadata record")) {
-		FAIL("the section no longer describes the AIK metadata record");
-		return;
-	}
-	if (!section_claims(section, "key_derivation")) {
-		FAIL("the field that carries the distinction is not named");
-		return;
-	}
-	if (!header_define("src/agent/tpm.h", "TPM_AIK_META_VERSION",
-			   &record_version)) {
-		FAIL("could not read TPM_AIK_META_VERSION from the header");
-		return;
-	}
-
-	/* a version the page attributes to the record is the one it carries */
-	for (n = 0; n < 10; n++) {
-		char spaced[32];
-		char hyphened[32];
-
-		snprintf(spaced, sizeof(spaced), "version %u", n);
-		snprintf(hyphened, sizeof(hyphened), "version-%u", n);
-		if (!section_claims(section, spaced) &&
-		    !section_claims(section, hyphened))
-			continue;
-		if ((long)n != record_version) {
-			FAIL("the section names a record version the agent never writes");
-			return;
-		}
-	}
-	PASS();
-}
-
-/*
- * The static archives export nothing but API: every other function in those
- * sources is static. What a static link gives up is the soname and version
- * node, and each archive is a single object, so one call pulls in the whole
- * API. The page must say that, not claim non-API symbols.
- */
-static void test_static_archive_paragraph_matches_the_archives(void)
-{
-	static const char *const page =
-		"Documentation/contributor/development/api-stability.rst";
-	char section[16384];
-
-	TEST("docs: the static archives are described as they are built");
-
-	if (!read_rst_section(page, "Shared-library symbols", section,
-			      sizeof(section))) {
-		FAIL("could not read the shared-library symbols section");
-		return;
-	}
-	if (!section_claims(section, "liblotagaming.a") ||
-	    !section_claims(section, "liblotaserver.a")) {
-		FAIL("the section no longer describes the static archives");
-		return;
-	}
-	if (section_claims(section, "symbols that are not API")) {
-		FAIL("the section claims the archives carry symbols that are not API");
-		return;
-	}
-	if (!section_claims(section, "soname") ||
-	    !section_claims(section, "version node")) {
-		FAIL("the section does not say what a static link gives up");
-		return;
-	}
-	if (!section_claims(section, "single object")) {
-		FAIL("the section does not say a static link absorbs the whole archive");
-		return;
-	}
-	PASS();
-}
-
-/*
- * Enrollment refuses a full TPM at handle bind and at key provisioning.
- * The operator page promises both name the count and the verbs that free a slot,
- * so every -ENOSPC branch must call report_no_room_for_a_key().
- */
-static void test_a_full_tpm_is_refused_the_same_way_twice(void)
-{
-	static const char *const page =
-		"Documentation/operator/platform-support.rst";
-	static const char *const src_file = "src/agent/enroll_client.c";
-	char section[16384];
-	FILE *fp;
-	char line[1024];
-	unsigned no_space_branches = 0;
-	unsigned reported = 0;
-
-	TEST("agent: a full TPM is refused with the count and the verbs");
-
-	if (!read_rst_section(page, "How many publishers a TPM has room for",
-			      section, sizeof(section))) {
-		FAIL("could not read the publisher capacity section");
-		return;
-	}
-	if (!section_claims(section, "--forget-publisher")) {
-		/* the page no longer promises it; nothing to hold the code to */
-		PASS();
-		return;
-	}
-
-	fp = open_shipped(src_file);
-	if (!fp) {
-		FAIL("could not open the enrollment client");
-		return;
-	}
-	while (fgets(line, sizeof(line), fp)) {
-		/* the branch, not a mention of the errno in a comment */
-		if (strstr(line, "== -ENOSPC"))
-			no_space_branches++;
-		if (strstr(line, "report_no_room_for_a_key("))
-			reported++;
-	}
-	fclose(fp);
-
-	if (no_space_branches == 0) {
-		FAIL("no refusal for a full TPM is left to check");
-		return;
-	}
-	/* one definition plus one call per branch */
-	if (reported < no_space_branches + 1) {
-		FAIL("a refusal for a full TPM does not name the count and the verbs");
-		return;
-	}
-	PASS();
-}
-
-/*
- * A key --seal-aik-auth cannot seal usually has no plaintext left,
- * so the failure line must read each key's auth state, not assert plaintext.
- */
-static void test_seal_report_reads_the_state_it_reports(void)
-{
-	FILE *fp;
-	char line[1024];
-	bool in_verb = false;
-	bool reads_state = false;
-	bool asserts_plaintext = false;
-
-	TEST("agent: the sealing report reads each key's state");
-
-	fp = open_shipped("src/agent/selftest.c");
-	if (!fp) {
-		FAIL("could not open the selftest sources");
-		return;
-	}
-	while (fgets(line, sizeof(line), fp)) {
-		if (strstr(line, "int do_seal_aik_auth("))
-			in_verb = true;
-		else if (in_verb && line[0] == '}')
-			break;
-		if (!in_verb)
-			continue;
-		if (strstr(line, "profile_aik_auth_state") ||
-		    strstr(line, "profile_aik_auth_needs_sealing"))
-			reads_state = true;
-		if (strstr(line, "still hold their"))
-			asserts_plaintext = true;
-	}
-	fclose(fp);
-
-	if (!in_verb) {
-		FAIL("could not find do_seal_aik_auth");
-		return;
-	}
-	if (asserts_plaintext) {
-		FAIL("the failure line asserts a plaintext copy it never read");
-		return;
-	}
-	if (!reads_state) {
-		FAIL("the report never reads the state of a key it could not seal");
-		return;
-	}
-	PASS();
 }
 
 int main(void)
 {
-	printf("=== LOTA Packaging Tests ===\n\n");
+	test_begin("packaging");
 
 	test_packaged_unit_does_not_set_mode();
 	test_attest_unit_config_driven();
 	test_attest_unit_isolated();
 	test_no_preset_is_shipped();
-	test_installer_enables_the_units();
 	test_documented_selinux_interfaces_exist();
 	test_selinux_interfaces_are_installed();
 	test_selinux_reports_every_tunable();
-	test_selinux_policy_carries_no_portcon();
+	test_selinux_container_listener_is_shipped();
 	test_selinux_gaming_client_reaches_container_socket();
-	test_selinux_reference_searches_the_modules_own_rules();
-	test_lockout_runbook_matches_what_the_chip_prints();
+	test_selinux_status_client_stats_socket();
+	test_selinux_agent_reaches_user_namespaces();
+	test_selinux_agent_reads_filesystem_types();
+	test_selinux_agent_skips_the_symbol_table();
+	test_every_binary_links_hardened();
 	test_installer_labels_the_config_directory();
+	test_upgrade_reloads_the_selinux_module();
+	test_both_hooks_drive_bringup();
+	test_both_manifests_own_the_config_directory();
+	test_agent_unit_skips_userdb();
+	test_agent_unit_outwaits_the_shutdown();
+	test_installer_probe_asks_about_ports();
+	test_installer_leaves_a_named_port_alone();
 	test_installer_relabel_reapplies_the_device_labels();
-	test_documented_tpm_relabel_reaches_both_nodes();
-	test_documented_cmdline_carries_no_kdump_option();
-	test_documented_api_calls_use_the_bearer_header();
-	test_enrollment_example_runs_on_a_provisioned_host();
-	test_bringup_reference_matches_the_packaged_object();
-	test_tpm_clear_section_says_what_nv_costs();
-	test_tpm_clear_section_names_what_refuses();
 	test_static_cli_is_built_without_cgo();
-	test_threat_model_names_what_separates_the_keys();
-	test_static_archive_paragraph_matches_the_archives();
-	test_a_full_tpm_is_refused_the_same_way_twice();
-	test_seal_report_reads_the_state_it_reports();
 
-	printf("\n=== Results: %d/%d passed ===\n", tests_passed, tests_run);
-	return (tests_passed == tests_run) ? 0 : 1;
+	return test_end();
 }

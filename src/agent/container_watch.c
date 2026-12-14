@@ -12,11 +12,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/*
- * Events that can start or end a login: logind creates the runtime
- * directory when the user's first session opens and removes it when
- * the last one closes.
- */
 #define WATCH_EVENTS \
 	(IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM | IN_ONLYDIR)
 
@@ -29,40 +24,40 @@ static int watch_slot_of_uid(const struct container_watch *w, uint32_t uid)
 	return -1;
 }
 
-/*
- * A runtime directory is the login's own tmpfs mount,
- * so nothing but a directory at that path is one.
- */
-static bool runtime_dir_present(const struct container_watch *w, uint32_t uid)
+static bool runtime_dir_present(const struct container_watch *w, uint32_t uid,
+				struct stat *st)
 {
 	char path[PATH_MAX];
-	struct stat st;
 	int n;
 
 	n = snprintf(path, sizeof(path), "%s/%u", w->root, uid);
 	if (n < 0 || (size_t)n >= sizeof(path))
 		return false;
 
-	if (stat(path, &st) < 0)
+	if (stat(path, st) < 0)
 		return false;
 
-	return S_ISDIR(st.st_mode);
+	return S_ISDIR(st->st_mode);
 }
 
 /*
- * Reconcile one UID against what is on the filesystem.
- *
- * The events themselves are never read for their contents:
- * a rescan answers the same question without having to trust that every event
- * arrived, which the queue does not guarantee under IN_Q_OVERFLOW, and without
- * a second code path for the directory that appeared while the watch was being
- * installed.
+ * Events are drained unread: a rescan also covers IN_Q_OVERFLOW and a directory
+ * made while the watch went in.
  *
  * Returns 1 when this call bound the UID.
  */
 static int watch_sync_uid(struct container_watch *w, int slot)
 {
-	bool present = runtime_dir_present(w, w->uids[slot]);
+	struct stat st;
+	bool present = runtime_dir_present(w, w->uids[slot], &st);
+
+	/* a mount over the directory hides the socket bound in it */
+	if (w->bound[slot] && (!present || st.st_dev != w->dir_dev[slot] ||
+			       st.st_ino != w->dir_ino[slot])) {
+		w->bound[slot] = false;
+		if (w->ops.unbind)
+			w->ops.unbind(w->uids[slot], w->ops.user);
+	}
 
 	if (present && !w->bound[slot]) {
 		if (!w->ops.bind)
@@ -70,25 +65,14 @@ static int watch_sync_uid(struct container_watch *w, int slot)
 		if (w->ops.bind(w->uids[slot], w->ops.user) < 0)
 			return 0;
 		w->bound[slot] = true;
+		w->dir_dev[slot] = st.st_dev;
+		w->dir_ino[slot] = st.st_ino;
 		return 1;
-	}
-
-	if (!present && w->bound[slot]) {
-		w->bound[slot] = false;
-		if (w->ops.unbind)
-			w->ops.unbind(w->uids[slot], w->ops.user);
 	}
 
 	return 0;
 }
 
-/*
- * Re-read /proc/self/mountinfo to the end.
- *
- * poll(2) reports POLLPRI on that file when the mount table changes,
- * and only a read that reaches EOF re-arms it. The contents are of
- * no interest -- the reconcile below asks the filesystem directly.
- */
 static void watch_drain_mounts(struct container_watch *w)
 {
 	char buf[4096];
@@ -140,7 +124,6 @@ static int watch_start(struct container_watch *w)
 	}
 
 	w->fd = fd;
-	w->wd = wd;
 	return 0;
 }
 
@@ -197,11 +180,6 @@ int container_watch_plan(const uint32_t *cfg_uids, int cfg_uid_count,
 		return cfg_uid_count;
 	}
 
-	/*
-	 * Single-operator host names no UID.
-	 * Its listener still belongs to a login that does not exist when
-	 * the daemon starts, so it is watched like any other.
-	 */
 	if (runtime_dir) {
 		uint32_t uid;
 
@@ -229,7 +207,6 @@ int container_watch_init(struct container_watch *w, const char *root,
 
 	memset(w, 0, sizeof(*w));
 	w->fd = -1;
-	w->wd = -1;
 	w->mnt_fd = -1;
 
 	n = snprintf(w->root, sizeof(w->root), "%s",
@@ -244,11 +221,7 @@ int container_watch_init(struct container_watch *w, const char *root,
 		w->uids[w->uid_count++] = uids[i];
 	}
 
-	/*
-	 * Watch first, scan second.
-	 * A login that lands between the two is seen twice, which costs nothing;
-	 * the other order loses it.
-	 */
+	/* watch before the scan: a login between the two is not lost */
 	ret = watch_start(w);
 
 	for (int i = 0; i < w->uid_count; i++)
@@ -306,6 +279,5 @@ void container_watch_cleanup(struct container_watch *w)
 
 	memset(w, 0, sizeof(*w));
 	w->fd = -1;
-	w->wd = -1;
 	w->mnt_fd = -1;
 }

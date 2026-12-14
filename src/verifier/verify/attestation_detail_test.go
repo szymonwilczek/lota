@@ -5,9 +5,11 @@
 package verify
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/szymonwilczek/lota/verifier/store"
 	"github.com/szymonwilczek/lota/verifier/types"
@@ -18,28 +20,25 @@ import (
 func recordOneRound(t *testing.T, clientID string, report func(nonce [types.NonceSize]byte) []byte) store.AttestationRecord {
 	t.Helper()
 
-	attestLog := store.NewMemoryAttestationLog()
+	attestLog := store.NewSQLiteAttestationLog(testDB(t), store.DefaultCollapseWindow)
 	cfg := DefaultConfig()
 	cfg.RequireBootEnrollment = false
 	cfg.NonceLifetime = 1 * time.Second
 	cfg.AttestationLog = attestLog
-	verifier := NewVerifier(cfg, newCertStore(t))
+	verifier := NewVerifier(cfg, newCertVerifier(t))
 	if err := verifier.AddPolicy(DefaultPolicy()); err != nil {
 		t.Fatalf("AddPolicy(DefaultPolicy) failed: %v", err)
-	}
-	if err := verifier.SetActivePolicy("default"); err != nil {
-		t.Fatalf("SetActivePolicy(default) failed: %v", err)
 	}
 
 	challenge, err := verifier.GenerateChallenge(clientID)
 	if err != nil {
 		t.Fatalf("GenerateChallenge: %v", err)
 	}
-	if _, err := verifier.VerifyReport(clientID, report(challenge.Nonce)); err != nil {
+	if _, err := verifier.VerifyReportFrom(clientID, "", report(challenge.Nonce)); err != nil {
 		t.Logf("round refused: %v", err)
 	}
 
-	records := attestLog.QueryAttestations(1)
+	records := attestLog.QueryAttestations(store.AttestationQuery{Limit: 1})
 	if len(records) != 1 {
 		t.Fatalf("attestation records = %d, want 1", len(records))
 	}
@@ -107,6 +106,32 @@ func TestRecordedReasonIsBounded(t *testing.T) {
 	}
 }
 
+func TestRecordedReasonIsValidUTF8(t *testing.T) {
+	const marker = "...[truncated]"
+	// a two-byte rune straddles the cut
+	long := strings.Repeat("a", MaxRecordedDetail-len(marker)-1) + "é" +
+		strings.Repeat("b", 1000)
+	got := recordedDetail(errors.New(long))
+	if !utf8.ValidString(got) {
+		t.Error("cut reason is not valid UTF-8")
+	}
+	if len(got) > MaxRecordedDetail {
+		t.Errorf("cut reason is %d bytes, want at most %d",
+			len(got), MaxRecordedDetail)
+	}
+	if !strings.HasSuffix(got, marker) {
+		t.Errorf("cut reason does not end in %q", marker)
+	}
+
+	stray := recordedDetail(errors.New("denied parameters [\xff]"))
+	if !utf8.ValidString(stray) {
+		t.Errorf("reason with a stray byte: %q is not UTF-8", stray)
+	}
+	if got := recordedDetail(errors.New("short")); got != "short" {
+		t.Errorf("short reason: got %q, want it unchanged", got)
+	}
+}
+
 // The other half of the same question. A record that names the client
 // identity and not the address answers "which key" but not "which host",
 // which is the one an operator acts on first.
@@ -114,17 +139,14 @@ func TestRecordCarriesTheAddressTheReportCameFrom(t *testing.T) {
 	const clientID = "detail-addr-client"
 	const peer = "192.0.2.10:39412"
 
-	attestLog := store.NewMemoryAttestationLog()
+	attestLog := store.NewSQLiteAttestationLog(testDB(t), store.DefaultCollapseWindow)
 	cfg := DefaultConfig()
 	cfg.RequireBootEnrollment = false
 	cfg.NonceLifetime = 1 * time.Second
 	cfg.AttestationLog = attestLog
-	verifier := NewVerifier(cfg, newCertStore(t))
+	verifier := NewVerifier(cfg, newCertVerifier(t))
 	if err := verifier.AddPolicy(DefaultPolicy()); err != nil {
 		t.Fatalf("AddPolicy(DefaultPolicy) failed: %v", err)
-	}
-	if err := verifier.SetActivePolicy("default"); err != nil {
-		t.Fatalf("SetActivePolicy(default) failed: %v", err)
 	}
 
 	challenge, err := verifier.GenerateChallenge(clientID)
@@ -136,7 +158,7 @@ func TestRecordCarriesTheAddressTheReportCameFrom(t *testing.T) {
 		t.Fatalf("VerifyReportFrom: %v", err)
 	}
 
-	records := attestLog.QueryAttestations(1)
+	records := attestLog.QueryAttestations(store.AttestationQuery{Limit: 1})
 	if len(records) != 1 {
 		t.Fatalf("attestation records = %d, want 1", len(records))
 	}

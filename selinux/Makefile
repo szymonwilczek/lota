@@ -1,45 +1,31 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (C) 2026 Szymon Wilczek
-#
-# LOTA SELinux policy build system
-#
 
 SHELL := /bin/bash
 
-# Policy modules
-MODULES := lota lota_gaming
+MODULES := lota
 
-# Derived file lists
 TE_FILES := $(addsuffix .te,$(MODULES))
 IF_FILES := $(addsuffix .if,$(filter lota,$(MODULES)))
 FC_FILES := $(addsuffix .fc,$(filter lota,$(MODULES)))
 PP_FILES := $(addsuffix .pp,$(MODULES))
 
-# Tunables read from the policy sources, so reports cannot fall behind.
 # '.' matches gen_tunable's '(': a bare one would close $(shell ...) early.
 TUNABLES := $(shell sed -n 's/^gen_tunable.\([a-z_]*\),.*/\1/p' $(TE_FILES))
 
-# SELinux development paths (Fedora/RHEL currently)
 SELINUX_DEVEL := /usr/share/selinux/devel
 SELINUX_MAKEFILE := $(SELINUX_DEVEL)/Makefile
 
-# Installation paths; lota.if goes where the devel Makefile resolves
-# interfaces for other modules
+# lota.if goes where the devel Makefile resolves interfaces for other modules
 SELINUX_MODULE_DIR := /usr/share/selinux/packages
 SELINUX_INTERFACE_DIR := $(SELINUX_DEVEL)/include/contrib
 
-# Port to label lota_port_t. Empty by default: only the fleet knows which
-# port its CA or verifier answers on. lota-install labels the endpoints it
-# is given, and the agent prints the semanage command for one added later.
+# Port install labels lota_port_t; none by default:
 #
 #   sudo make install LOTA_PORT=8573
-#
-# A port the base policy names by number (8443 is http_port_t) is left
-# alone: a local record would take it from every confined service.
 LOTA_PORT :=
 LOTA_PORT_PROTO := tcp
 
-# File paths for restorecon
 LOTA_PATHS := \
 	/usr/bin/lota-agent \
 	/usr/sbin/lota-agent \
@@ -47,27 +33,19 @@ LOTA_PATHS := \
 	/usr/lib64/lota \
 	/etc/lota \
 	/var/lib/lota \
-	/var/log/lota \
 	/run/lota
 
-# Colors for output
 RED := \033[0;31m
 GREEN := \033[0;32m
 YELLOW := \033[0;33m
 BLUE := \033[0;34m
 NC := \033[0m # No Color
 
-#
-# Default target: build policy modules
-#
 .PHONY: all
 all: check-deps $(PP_FILES)
 	@echo -e "$(GREEN)Build complete.$(NC)"
 	@echo "Run 'sudo make install' to install the policy."
 
-#
-# Check for required tools
-#
 .PHONY: check-deps
 check-deps:
 	@echo -e "$(BLUE)Checking dependencies...$(NC)"
@@ -85,21 +63,10 @@ check-deps:
 		 exit 1)
 	@echo -e "$(GREEN)Dependencies OK.$(NC)"
 
-#
-# Build policy modules using SELinux devel Makefile
-#
 %.pp: %.te
 	@echo -e "$(BLUE)Building $@...$(NC)"
 	$(MAKE) -f $(SELINUX_MAKEFILE) $@
 
-#
-# lota_gaming depends on lota
-#
-lota_gaming.pp: lota.pp
-
-#
-# Install policy modules
-#
 .PHONY: install
 install: all
 	@echo -e "$(BLUE)Installing LOTA SELinux policy...$(NC)"
@@ -108,12 +75,11 @@ install: all
 
 	@echo "Installing policy modules..."
 	semodule -i lota.pp
-	semodule -i lota_gaming.pp
 
 	@echo "Installing policy packages and interfaces..."
 	install -d $(SELINUX_MODULE_DIR)
 	install -m 0644 $(PP_FILES) $(SELINUX_MODULE_DIR)/
-	@# The interfaces the reference documents are callable only from here.
+	@# other modules find lota.if only in the devel include tree
 	@if [ -d $(SELINUX_DEVEL)/include ]; then \
 		install -d $(SELINUX_INTERFACE_DIR); \
 		install -m 0644 $(IF_FILES) $(SELINUX_INTERFACE_DIR)/; \
@@ -122,10 +88,8 @@ install: all
 		echo -e "$(YELLOW)  interfaces: $(SELINUX_DEVEL)/include is absent, so lota.if was not installed. A module calling lota_query_status() and the other documented interfaces needs it: install selinux-policy-devel and re-run, or copy lota.if there by hand.$(NC)"; \
 	fi
 
-	@# semanage port -a accepts a port another type owns and shadows it for
-	@# every domain, so look up the owner first. A record naming this port
-	@# (8443 is http_port_t) is left alone; a span such as unreserved_port_t
-	@# is labelled out of, and the message names the span.
+	@# semanage port -a would shadow another type's port for every domain:
+	@# a port a type names is left alone, one inside a range is labelled.
 	@if [ -z "$(LOTA_PORT)" ]; then \
 		echo "No port to label (pass LOTA_PORT=<port> to label one)."; \
 	else \
@@ -156,7 +120,6 @@ install: all
 	mkdir -p /etc/lota/ca
 	mkdir -p /var/lib/lota/aik
 	mkdir -p /var/lib/lota/baseline
-	mkdir -p /var/log/lota
 	mkdir -p /run/lota
 	mkdir -p /usr/lib/lota
 
@@ -175,14 +138,11 @@ install: all
 	@echo "  3. Create config in /etc/lota/"
 	@echo "  4. Run: restorecon -Rv /usr/bin/lota-agent /usr/lib/lota /etc/lota"
 	@echo ""
-	@echo "Tunables (adjust with setsebool, current defaults shown):"
+	@echo "Tunables (adjust with setsebool):"
 	@for bool in $(TUNABLES); do \
-		echo "  $$bool"; \
+		echo "  $$(getsebool $$bool)"; \
 	done
 
-#
-# Uninstall policy modules
-#
 .PHONY: uninstall
 uninstall:
 	@echo -e "$(BLUE)Uninstalling LOTA SELinux policy...$(NC)"
@@ -207,25 +167,16 @@ uninstall:
 		done; \
 	fi
 
-	@# modules
-	-semodule -r lota_gaming 2>/dev/null || true
 	-semodule -r lota 2>/dev/null || true
 
-	@# the copies install put on the filesystem
 	rm -f $(addprefix $(SELINUX_MODULE_DIR)/,$(PP_FILES))
 	rm -f $(addprefix $(SELINUX_INTERFACE_DIR)/,$(IF_FILES))
 
 	@echo -e "$(GREEN)Uninstall complete.$(NC)"
 
-#
-# Reload (uninstall + install)
-#
 .PHONY: reload
 reload: uninstall install
 
-#
-# Check policy syntax
-#
 .PHONY: check
 check: check-deps
 	@echo -e "$(BLUE)Checking policy syntax...$(NC)"
@@ -245,18 +196,12 @@ check: check-deps
 	fi
 	@echo -e "$(GREEN)Syntax check passed.$(NC)"
 
-#
-# Verify installed policy
-#
 .PHONY: verify
 verify:
 	@echo -e "$(BLUE)Verifying installed policy...$(NC)"
-	@semodule -l | grep -q "^lota" && \
+	@semodule -l | grep -qx lota && \
 		echo -e "$(GREEN)lota module: installed$(NC)" || \
 		echo -e "$(RED)lota module: NOT installed$(NC)"
-	@semodule -l | grep -q "^lota_gaming" && \
-		echo -e "$(GREEN)lota_gaming module: installed$(NC)" || \
-		echo -e "$(RED)lota_gaming module: NOT installed$(NC)"
 	@semanage port -l | grep -q "lota_port_t" && \
 		echo -e "$(GREEN)lota_port_t: configured$(NC)" || \
 		echo -e "$(YELLOW)lota_port_t: not configured$(NC)"
@@ -267,18 +212,12 @@ verify:
 			echo "  $$bool: (not available)"; \
 	done
 
-#
-# Show AVC denials related to LOTA
-#
 .PHONY: audit
 audit:
 	@echo -e "$(BLUE)Recent LOTA-related AVC denials:$(NC)"
 	@ausearch -m avc -ts recent 2>/dev/null | grep -E 'lota|steam|wine|games' || \
 		echo "No recent denials found."
 
-#
-# Generate audit2allow suggestions
-#
 .PHONY: suggest
 suggest:
 	@echo -e "$(BLUE)Generating policy suggestions from audit log...$(NC)"
@@ -291,9 +230,6 @@ suggest:
 		echo "No suggestions (no denials found)."; \
 	fi
 
-#
-# Clean build artifacts
-#
 .PHONY: clean
 clean:
 	@echo -e "$(BLUE)Cleaning build artifacts...$(NC)"
@@ -302,9 +238,6 @@ clean:
 	rm -rf tmp/
 	@echo -e "$(GREEN)Clean complete.$(NC)"
 
-#
-# Help
-#
 .PHONY: help
 help:
 	@echo "LOTA SELinux Policy Makefile"

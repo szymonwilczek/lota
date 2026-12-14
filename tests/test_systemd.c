@@ -6,6 +6,8 @@
  * All tests run without systemd supervision, so the sd_notify
  * and journal calls operate in fallback/no-op mode.
  *
+ * sd_notify() is wrapped so a test can read the message it was handed.
+ *
  * Build:
  *   gcc -Wall -Wextra -Werror -O2 -g -Iinclude -D_GNU_SOURCE \
  *       -o build/test_systemd \
@@ -27,6 +29,7 @@
 #include <unistd.h>
 #include <stdint.h>
 
+#include "test.h"
 #include "../src/agent/ipc.h"
 #include "../src/agent/journal.h"
 #include "../src/agent/sdnotify.h"
@@ -37,71 +40,15 @@ void ipc_set_dbus(struct ipc_context *ctx, struct dbus_context *dbus)
 	(void)dbus;
 }
 
-static int tests_run;
-static int tests_passed;
+static char notified[2048];
 
-#define TEST(name)                                        \
-	do {                                              \
-		tests_run++;                              \
-		printf("  [%d] %-55s ", tests_run, name); \
-	} while (0)
+int __real_sd_notify(int unset_environment, const char *state);
+int __wrap_sd_notify(int unset_environment, const char *state);
 
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
-
-static void test_not_under_systemd(void)
+int __wrap_sd_notify(int unset_environment, const char *state)
 {
-	TEST("sdnotify: not under systemd (no env vars)");
-
-	/* ensure test isolation */
-	unsetenv("NOTIFY_SOCKET");
-	unsetenv("INVOCATION_ID");
-
-	if (sdnotify_under_systemd()) {
-		FAIL("expected false");
-		return;
-	}
-	PASS();
-}
-
-static void test_detect_invocation_id(void)
-{
-	TEST("sdnotify: detect INVOCATION_ID");
-
-	unsetenv("NOTIFY_SOCKET");
-	setenv("INVOCATION_ID", "test-id-1234", 1);
-
-	if (!sdnotify_under_systemd()) {
-		unsetenv("INVOCATION_ID");
-		FAIL("expected true");
-		return;
-	}
-	unsetenv("INVOCATION_ID");
-	PASS();
-}
-
-static void test_detect_notify_socket(void)
-{
-	TEST("sdnotify: detect NOTIFY_SOCKET");
-
-	unsetenv("INVOCATION_ID");
-	setenv("NOTIFY_SOCKET", "/run/systemd/notify", 1);
-
-	if (!sdnotify_under_systemd()) {
-		unsetenv("NOTIFY_SOCKET");
-		FAIL("expected true");
-		return;
-	}
-	unsetenv("NOTIFY_SOCKET");
-	PASS();
+	snprintf(notified, sizeof(notified), "%s", state ? state : "");
+	return __real_sd_notify(unset_environment, state);
 }
 
 static void test_ready_no_socket(void)
@@ -115,7 +62,6 @@ static void test_ready_no_socket(void)
 		FAIL("expected 0");
 		return;
 	}
-	PASS();
 }
 
 static void test_ready_rejects_spoofed_notify_socket(void)
@@ -136,8 +82,6 @@ static void test_ready_rejects_spoofed_notify_socket(void)
 		FAIL("expected NOTIFY_SOCKET to be cleared after rejection");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_stopping_no_socket(void)
@@ -150,7 +94,6 @@ static void test_stopping_no_socket(void)
 		FAIL("expected 0");
 		return;
 	}
-	PASS();
 }
 
 static void test_reloading_no_socket(void)
@@ -163,7 +106,6 @@ static void test_reloading_no_socket(void)
 		FAIL("expected 0");
 		return;
 	}
-	PASS();
 }
 
 static void test_status_no_socket(void)
@@ -176,7 +118,6 @@ static void test_status_no_socket(void)
 		FAIL("expected 0");
 		return;
 	}
-	PASS();
 }
 
 static void test_status_null(void)
@@ -188,7 +129,25 @@ static void test_status_null(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
+}
+
+static void test_status_carries_a_verdict_whole(void)
+{
+	char sentence[400];
+	char want[sizeof(sentence) + 32];
+
+	TEST("sdnotify: status() carries the longest verdict sentence whole");
+
+	unsetenv("NOTIFY_SOCKET");
+	memset(sentence, 'v', sizeof(sentence) - 1);
+	sentence[sizeof(sentence) - 1] = '\0';
+	snprintf(want, sizeof(want), "STATUS=Attestation refused: %s",
+		 sentence);
+	notified[0] = '\0';
+	sdnotify_status("Attestation refused: %s", sentence);
+	if (strcmp(notified, want) != 0)
+		FAIL("STATUS= cut to %zu of %zu bytes", strlen(notified),
+		     strlen(want));
 }
 
 static void test_watchdog_not_enabled(void)
@@ -203,7 +162,6 @@ static void test_watchdog_not_enabled(void)
 		FAIL("expected false");
 		return;
 	}
-	PASS();
 }
 
 static void test_watchdog_ping_no_socket(void)
@@ -216,7 +174,6 @@ static void test_watchdog_ping_no_socket(void)
 		FAIL("expected 0");
 		return;
 	}
-	PASS();
 }
 
 static void test_listen_fds_none(void)
@@ -230,7 +187,6 @@ static void test_listen_fds_none(void)
 		FAIL("expected 0");
 		return;
 	}
-	PASS();
 }
 
 static void test_is_unix_socket_stdin(void)
@@ -241,7 +197,6 @@ static void test_is_unix_socket_stdin(void)
 		FAIL("stdin should not be a unix socket");
 		return;
 	}
-	PASS();
 }
 
 static void test_is_unix_socket_real(void)
@@ -275,12 +230,11 @@ static void test_is_unix_socket_real(void)
 		unlink(addr.sun_path);
 		close(fd);
 		if (saved_errno == EPERM || saved_errno == EACCES) {
-			tests_passed++;
-			printf("SKIP (AF_UNIX bind not permitted: %s)\n",
-			       strerror(saved_errno));
+			SKIP("AF_UNIX bind not permitted: %s",
+			     strerror(saved_errno));
 			return;
 		}
-		printf("FAIL: bind/listen failed: %s\n", strerror(saved_errno));
+		FAIL("bind/listen failed: %s", strerror(saved_errno));
 		return;
 	}
 
@@ -293,160 +247,75 @@ static void test_is_unix_socket_real(void)
 
 	unlink(addr.sun_path);
 	close(fd);
-	PASS();
-}
-
-static void test_sd_listen_fds_start(void)
-{
-	TEST("sdnotify: SD_LISTEN_FDS_START == 3");
-
-	if (SD_LISTEN_FDS_START != 3) {
-		FAIL("expected 3");
-		return;
-	}
-	PASS();
-}
-
-static void test_journal_init_null(void)
-{
-	TEST("journal: init(NULL) does not crash");
-	journal_init(NULL);
-	PASS();
-}
-
-static void test_journal_init_ident(void)
-{
-	TEST("journal: init(\"test\") succeeds");
-	journal_init("test");
-	PASS();
-}
-
-static void test_journal_default_level(void)
-{
-	TEST("journal: default level is LOG_DEBUG");
-
-	journal_init("test");
-	if (journal_get_level() != LOG_DEBUG) {
-		FAIL("expected LOG_DEBUG");
-		return;
-	}
-	PASS();
-}
-
-static void test_journal_set_level(void)
-{
-	TEST("journal: set_level(LOG_WARNING) persists");
-
-	journal_init("test");
-	journal_set_level(LOG_WARNING);
-	if (journal_get_level() != LOG_WARNING) {
-		FAIL("level not set");
-		journal_set_level(LOG_DEBUG);
-		return;
-	}
-	journal_set_level(LOG_DEBUG);
-	PASS();
-}
-
-static void test_journal_not_journal_mode(void)
-{
-	TEST("journal: not in journal mode (no JOURNAL_STREAM)");
-
-	unsetenv("JOURNAL_STREAM");
-	unsetenv("INVOCATION_ID");
-	journal_init("test");
-
-	if (journal_use_journal()) {
-		FAIL("expected false");
-		return;
-	}
-	PASS();
-}
-
-static void test_journal_detect_stream(void)
-{
-	TEST("journal: detect JOURNAL_STREAM");
-
-	setenv("JOURNAL_STREAM", "8:12345", 1);
-	journal_init("test");
-
-	if (!journal_use_journal()) {
-		unsetenv("JOURNAL_STREAM");
-		FAIL("expected true");
-		return;
-	}
-	unsetenv("JOURNAL_STREAM");
-	/* reinit to clear */
-	journal_init("test");
-	PASS();
-}
-
-static void test_journal_macros_no_crash(void)
-{
-	TEST("journal: lota_err/warn/info/dbg macros");
-
-	unsetenv("JOURNAL_STREAM");
-	unsetenv("INVOCATION_ID");
-	journal_init("test");
-
-	/* should emit to stderr in fallback mode */
-	lota_err("test error %d", 1);
-	lota_warn("test warning %s", "hello");
-	lota_info("test info");
-	lota_dbg("test debug");
-	lota_notice("test notice");
-	PASS();
 }
 
 static void test_journal_level_filter(void)
 {
+	char out[512] = { 0 };
+	FILE *log;
+	int saved;
+	size_t n;
+
 	TEST("journal: level filter suppresses debug");
 
 	unsetenv("JOURNAL_STREAM");
 	unsetenv("INVOCATION_ID");
 	journal_init("test");
+
+	log = tmpfile();
+	saved = dup(STDERR_FILENO);
+	if (!log || saved < 0) {
+		if (log)
+			fclose(log);
+		if (saved >= 0)
+			close(saved);
+		FAIL("cannot capture stderr");
+		return;
+	}
+	fflush(stderr);
+	dup2(fileno(log), STDERR_FILENO);
+
 	journal_set_level(LOG_WARNING);
+	lota_dbg("below-debug");
+	lota_info("below-info");
+	lota_warn("kept-warn");
+	lota_err("kept-err");
+	journal_set_level(LOG_DEBUG);
 
-	lota_dbg("this should be suppressed");
-	lota_info("this should be suppressed");
-	lota_warn("this should be emitted");
-	lota_err("this should be emitted");
+	fflush(stderr);
+	dup2(saved, STDERR_FILENO);
+	close(saved);
+	rewind(log);
+	n = fread(out, 1, sizeof(out) - 1, log);
+	out[n] = '\0';
+	fclose(log);
 
-	journal_set_level(LOG_DEBUG); /* restore */
-	PASS();
+	if (strstr(out, "below-debug") || strstr(out, "below-info"))
+		FAIL("a message below the level was printed: %s", out);
+	else if (!strstr(out, "kept-warn") || !strstr(out, "kept-err"))
+		FAIL("a message at the level was dropped: %s", out);
 }
 
 int main(void)
 {
-	printf("=== LOTA systemd Integration Tests ===\n\n");
+	test_begin("systemd");
 
 	/* sdnotify tests */
-	test_not_under_systemd();
-	test_detect_invocation_id();
-	test_detect_notify_socket();
 	test_ready_no_socket();
 	test_ready_rejects_spoofed_notify_socket();
 	test_stopping_no_socket();
 	test_reloading_no_socket();
 	test_status_no_socket();
 	test_status_null();
+	test_status_carries_a_verdict_whole();
 	test_watchdog_not_enabled();
 	test_watchdog_ping_no_socket();
 	test_listen_fds_none();
 	test_is_unix_socket_stdin();
 	test_is_unix_socket_real();
-	test_sd_listen_fds_start();
 
 	/* journal tests */
-	test_journal_init_null();
-	test_journal_init_ident();
-	test_journal_default_level();
-	test_journal_set_level();
-	test_journal_not_journal_mode();
-	test_journal_detect_stream();
-	test_journal_macros_no_crash();
 	test_journal_level_filter();
 
-	printf("\n=== Results: %d/%d passed ===\n", tests_passed, tests_run);
-	return (tests_passed == tests_run) ? 0 : 1;
+	return test_end();
 }

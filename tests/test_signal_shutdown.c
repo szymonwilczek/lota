@@ -31,25 +31,7 @@
 #include "../src/agent/tpm.h"
 #include "lota.h"
 
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-55s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(fmt, ...)                                    \
-	do {                                              \
-		printf("FAIL: " fmt "\n", ##__VA_ARGS__); \
-	} while (0)
+#include "test.h"
 
 static volatile sig_atomic_t sig_running = 1;
 static volatile sig_atomic_t sig_reload;
@@ -57,6 +39,7 @@ static volatile int extend_called;
 static volatile int notice_seen;
 static uint32_t extend_pcr;
 static uint8_t extend_digest[LOTA_HASH_SIZE];
+static uint8_t saved_flags;
 
 int tpm_pcr_extend(struct tpm_context *ctx, uint32_t pcr_index,
 		   const uint8_t *digest)
@@ -73,8 +56,8 @@ int tpm_pcr_extend(struct tpm_context *ctx, uint32_t pcr_index,
 /*
  * The poison path records that this host spent its own commitment,
  * so the next start can name a pause instead of accusing a writer.
- * The note is best effort and this test is about the extend,
- * so the three calls it makes are stubbed to the "no state on disk" answer.
+ * The note is best effort: the three calls it makes are stubbed to the
+ * "no state on disk" answer, and the save keeps only the flags it was given.
  */
 int tpm_clock_state_load(const struct tpm_context *ctx,
 			 struct lota_clock_state *out)
@@ -88,7 +71,7 @@ int tpm_clock_state_save(const struct tpm_context *ctx,
 			 const struct lota_clock_state *in)
 {
 	(void)ctx;
-	(void)in;
+	saved_flags = in->flags;
 	return 0;
 }
 
@@ -177,6 +160,7 @@ static void reset_poison_observation(void)
 	notice_seen = 0;
 	extend_pcr = 0;
 	memset(extend_digest, 0, sizeof(extend_digest));
+	saved_flags = 0;
 }
 
 static void test_sigterm_mid_round_reaches_poison_cleanup(void)
@@ -255,8 +239,11 @@ static void test_sigterm_mid_round_reaches_poison_cleanup(void)
 		FAIL("success journal notice was not emitted");
 		goto cleanup_pipes;
 	}
+	if (saved_flags != LOTA_CLOCK_STATE_FLAG_SHUTDOWN_POISON) {
+		FAIL("a requested stop recorded flags 0x%x", saved_flags);
+		goto cleanup_pipes;
+	}
 
-	PASS();
 	goto cleanup_pipes;
 
 cleanup_thread:
@@ -297,17 +284,45 @@ static void test_poison_cleanup_is_gated_on_loaded_bpf(void)
 		FAIL("PCR extend should not run before BPF load");
 		return;
 	}
+}
 
-	PASS();
+static void test_poison_after_an_error_is_not_a_requested_stop(void)
+{
+	struct tpm_context tpm;
+	struct bpf_loader_ctx bpf;
+	int ret;
+
+	TEST("a run that fails after BPF load records an error poison");
+
+	memset(&tpm, 0, sizeof(tpm));
+	memset(&bpf, 0, sizeof(bpf));
+	reset_poison_observation();
+
+	tpm.initialized = true;
+	bpf.loaded = true;
+
+	ret = agent_poison_runtime_pcr_before_bpf_unload(&tpm, &bpf, -EIO);
+	if (ret != -EIO) {
+		FAIL("existing error was changed to %d", ret);
+		return;
+	}
+	if (extend_called != 1) {
+		FAIL("expected one PCR extend, got %d", extend_called);
+		return;
+	}
+	if (saved_flags != LOTA_CLOCK_STATE_FLAG_ERROR_POISON) {
+		FAIL("a failed run recorded flags 0x%x", saved_flags);
+		return;
+	}
 }
 
 int main(void)
 {
-	printf("=== LOTA signal shutdown tests ===\n\n");
+	test_begin("signal shutdown");
 
 	test_sigterm_mid_round_reaches_poison_cleanup();
 	test_poison_cleanup_is_gated_on_loaded_bpf();
+	test_poison_after_an_error_is_not_a_requested_stop();
 
-	printf("\n=== Results: %d/%d passed ===\n", tests_passed, tests_run);
-	return (tests_passed == tests_run) ? 0 : 1;
+	return test_end();
 }

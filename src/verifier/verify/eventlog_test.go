@@ -533,11 +533,6 @@ func TestParseReport_WithEventLog(t *testing.T) {
 	binary.LittleEndian.PutUint32(buf[0:], types.ReportMagic)
 	binary.LittleEndian.PutUint32(buf[4:], types.ReportVersion)
 
-	// event_count = 0
-	eventCountBuf := make([]byte, 4)
-	binary.LittleEndian.PutUint32(eventCountBuf, 0)
-	buf = append(buf, eventCountBuf...)
-
 	// event_log_size = 5, data = "hello"
 	eventLogSizeBuf := make([]byte, 4)
 	binary.LittleEndian.PutUint32(eventLogSizeBuf, 5)
@@ -545,7 +540,7 @@ func TestParseReport_WithEventLog(t *testing.T) {
 	buf = append(buf, []byte("hello")...)
 
 	// mandatory trailing ESRT section (all-zero: present == false)
-	buf = append(buf, make([]byte, types.ESRTWireSize)...)
+	buf = append(buf, make([]byte, types.ESRTWireSize+types.MokListSizeLen)...)
 
 	// update report_size header (offset 8)
 	binary.LittleEndian.PutUint32(buf[8:12], uint32(len(buf)))
@@ -592,7 +587,7 @@ func TestParsePCREvent2_RejectsOversizeEventData(t *testing.T) {
 	off += 4
 	binary.LittleEndian.PutUint32(data[off:], over) // eventDataSize
 
-	if _, _, err := parsePCREvent2(data, nil); err == nil {
+	if _, _, err := parsePCREvent2(data); err == nil {
 		t.Fatal("expected oversize event data to be rejected")
 	}
 }

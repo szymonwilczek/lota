@@ -11,37 +11,19 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/types.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <stdint.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 
+#include "test.h"
 #include "../src/agent/policy_sign.h"
-
-#ifndef EAUTH
-#define EAUTH 80
-#endif
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                        \
-	do {                                              \
-		tests_run++;                              \
-		printf("  [%d] %-50s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
 
 /* temp directory for test artifacts */
 static char tmpdir[64];
@@ -50,8 +32,7 @@ static void setup_tmpdir(void)
 {
 	snprintf(tmpdir, sizeof(tmpdir), "/tmp/lota_test_sign_XXXXXX");
 	if (!mkdtemp(tmpdir)) {
-		fprintf(stderr, "Failed to create temp dir: %s\n",
-			strerror(errno));
+		FAIL("Failed to create temp dir: %s", strerror(errno));
 		exit(1);
 	}
 }
@@ -68,6 +49,17 @@ static void make_paths(const char *base, char *priv, char *pub, size_t len)
 {
 	snprintf(priv, len, "%s/%s.key", tmpdir, base);
 	snprintf(pub, len, "%s/%s.pub", tmpdir, base);
+}
+
+static int path_absent(const char *path)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+	if (fd >= 0) {
+		close(fd);
+		return 0;
+	}
+	return errno == ENOENT;
 }
 
 static int write_file(const char *path, const void *data, size_t len)
@@ -106,7 +98,6 @@ static void test_generate_keypair(void)
 		FAIL("public key file missing");
 		return;
 	}
-	PASS();
 }
 
 static void test_generate_keypair_null_args(void)
@@ -121,7 +112,6 @@ static void test_generate_keypair_null_args(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 
 	TEST("generate keypair null pubkey");
 	ret = policy_sign_generate_keypair(pub, NULL);
@@ -129,7 +119,6 @@ static void test_generate_keypair_null_args(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 }
 
 static void test_sign_verify_buffer(void)
@@ -159,7 +148,6 @@ static void test_sign_verify_buffer(void)
 		FAIL("verify_buffer failed on valid sig");
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_buffer_tampered(void)
@@ -188,11 +176,10 @@ static void test_verify_buffer_tampered(void)
 	msg[0] = 'X';
 
 	ret = policy_verify_buffer(msg, sizeof(msg) - 1, pub, sig);
-	if (ret != -EAUTH) {
-		FAIL("expected -EAUTH for tampered data");
+	if (ret != -EKEYREJECTED) {
+		FAIL("expected -EKEYREJECTED for tampered data");
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_buffer_wrong_key(void)
@@ -227,11 +214,10 @@ static void test_verify_buffer_wrong_key(void)
 
 	/* verify with key2 -> should fail */
 	ret = policy_verify_buffer(msg, sizeof(msg) - 1, pub2, sig);
-	if (ret != -EAUTH) {
-		FAIL("expected -EAUTH for wrong key");
+	if (ret != -EKEYREJECTED) {
+		FAIL("expected -EKEYREJECTED for wrong key");
 		return;
 	}
-	PASS();
 }
 
 static void test_sign_verify_file(void)
@@ -274,7 +260,6 @@ static void test_sign_verify_file(void)
 		FAIL("verify_file failed on valid sig");
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_file_tampered(void)
@@ -307,11 +292,10 @@ static void test_verify_file_tampered(void)
 	write_file(yaml_path, tampered, strlen(tampered));
 
 	ret = policy_verify_file(yaml_path, pub, sig_path);
-	if (ret != -EAUTH) {
-		FAIL("expected -EAUTH for tampered file");
+	if (ret != -EKEYREJECTED) {
+		FAIL("expected -EKEYREJECTED for tampered file");
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_file_truncated_sig(void)
@@ -340,11 +324,87 @@ static void test_verify_file_truncated_sig(void)
 	write_file(sig_path, short_sig, sizeof(short_sig));
 
 	ret = policy_verify_file(yaml_path, pub, sig_path);
-	if (ret != -EAUTH) {
-		FAIL("expected -EAUTH for truncated sig");
+	if (ret != -EKEYREJECTED) {
+		FAIL("expected -EKEYREJECTED for truncated sig");
 		return;
 	}
-	PASS();
+}
+
+static void test_verify_file_sig_size(void)
+{
+	static const size_t sizes[] = { POLICY_SIG_SIZE - 1, POLICY_SIG_SIZE,
+					POLICY_SIG_SIZE + 1 };
+	char priv[PATH_MAX], pub[PATH_MAX];
+	char yaml_path[PATH_MAX], sig_path[PATH_MAX];
+	const char *content = "name: size-test\n";
+	uint8_t sig[POLICY_SIG_SIZE + 1] = { 0 };
+	int ret;
+
+	TEST("verify file takes a signature of exactly POLICY_SIG_SIZE bytes");
+	make_paths("size", priv, pub, sizeof(priv));
+	snprintf(yaml_path, sizeof(yaml_path), "%s/size.yaml", tmpdir);
+	snprintf(sig_path, sizeof(sig_path), "%s/size.yaml.sig", tmpdir);
+
+	if (policy_sign_generate_keypair(priv, pub) != 0) {
+		FAIL("keygen failed");
+		return;
+	}
+	write_file(yaml_path, content, strlen(content));
+	if (policy_sign_buffer((const uint8_t *)content, strlen(content), priv,
+			       sig) != 0) {
+		FAIL("sign failed");
+		return;
+	}
+
+	for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+		write_file(sig_path, sig, sizes[i]);
+		ret = policy_verify_file(yaml_path, pub, sig_path);
+		if (ret != (sizes[i] == POLICY_SIG_SIZE ? 0 : -EKEYREJECTED)) {
+			FAIL("%s", sizes[i] < POLICY_SIG_SIZE  ? "63 bytes" :
+				   sizes[i] == POLICY_SIG_SIZE ? "64 bytes" :
+								 "65 bytes");
+			return;
+		}
+	}
+}
+
+static void test_keygen_refuses_existing_file(void)
+{
+	char priv[PATH_MAX], pub[PATH_MAX], buf[8] = "";
+	struct stat st;
+	int fd;
+
+	TEST("keygen refuses a path that exists and leaves it as it was");
+	make_paths("exist", priv, pub, sizeof(priv));
+
+	write_file(priv, "old\n", 4);
+	chmod(priv, 0644);
+	if (policy_sign_generate_keypair(priv, pub) != -EEXIST) {
+		FAIL("an existing private key is overwritten");
+		return;
+	}
+	fd = open(priv, O_RDONLY | O_CLOEXEC);
+	if (fd < 0 || read(fd, buf, sizeof(buf) - 1) != 4 ||
+	    strcmp(buf, "old\n") != 0 || fstat(fd, &st) != 0 ||
+	    (st.st_mode & 0777) != 0644 || !path_absent(pub)) {
+		if (fd >= 0)
+			close(fd);
+		FAIL("the existing private key changed");
+		return;
+	}
+	close(fd);
+	unlink(priv);
+
+	write_file(pub, "old\n", 4);
+	if (policy_sign_generate_keypair(priv, pub) != -EEXIST) {
+		FAIL("an existing public key is overwritten");
+		return;
+	}
+	if (!path_absent(priv)) {
+		FAIL("half a keypair is left behind");
+		return;
+	}
+	unlink(pub);
 }
 
 static void test_sign_buffer_null_args(void)
@@ -363,7 +423,6 @@ static void test_sign_buffer_null_args(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 
 	TEST("sign_buffer rejects null key path");
 	ret = policy_sign_buffer(msg, sizeof(msg) - 1, NULL, sig);
@@ -371,7 +430,6 @@ static void test_sign_buffer_null_args(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 
 	TEST("sign_buffer rejects null sig_out");
 	ret = policy_sign_buffer(msg, sizeof(msg) - 1, priv, NULL);
@@ -379,7 +437,6 @@ static void test_sign_buffer_null_args(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_buffer_null_args(void)
@@ -399,7 +456,6 @@ static void test_verify_buffer_null_args(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 
 	TEST("verify_buffer rejects null key path");
 	ret = policy_verify_buffer(msg, sizeof(msg) - 1, NULL, sig);
@@ -407,7 +463,6 @@ static void test_verify_buffer_null_args(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 
 	TEST("verify_buffer rejects null sig");
 	ret = policy_verify_buffer(msg, sizeof(msg) - 1, pub, NULL);
@@ -415,7 +470,6 @@ static void test_verify_buffer_null_args(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 }
 
 static void test_sign_file_null_args(void)
@@ -426,7 +480,6 @@ static void test_sign_file_null_args(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 
 	TEST("sign_file rejects null key_path");
 	ret = policy_sign_file("/tmp/f", NULL, "/tmp/s");
@@ -434,7 +487,6 @@ static void test_sign_file_null_args(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 
 	TEST("sign_file rejects null sig_path");
 	ret = policy_sign_file("/tmp/f", "/tmp/k", NULL);
@@ -442,7 +494,6 @@ static void test_sign_file_null_args(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_file_null_args(void)
@@ -453,7 +504,6 @@ static void test_verify_file_null_args(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 
 	TEST("verify_file rejects null key_path");
 	ret = policy_verify_file("/tmp/f", NULL, "/tmp/s");
@@ -461,7 +511,6 @@ static void test_verify_file_null_args(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 
 	TEST("verify_file rejects null sig_path");
 	ret = policy_verify_file("/tmp/f", "/tmp/k", NULL);
@@ -469,7 +518,6 @@ static void test_verify_file_null_args(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 }
 
 static void test_sign_file_nonexistent(void)
@@ -489,7 +537,6 @@ static void test_sign_file_nonexistent(void)
 		FAIL("expected failure for nonexistent file");
 		return;
 	}
-	PASS();
 }
 
 static void test_sign_nonexistent_key(void)
@@ -508,7 +555,6 @@ static void test_sign_nonexistent_key(void)
 		FAIL("expected failure for nonexistent key");
 		return;
 	}
-	PASS();
 }
 
 static void test_empty_message(void)
@@ -533,7 +579,6 @@ static void test_empty_message(void)
 		FAIL("verify_buffer failed on empty");
 		return;
 	}
-	PASS();
 }
 
 static void test_sig_file_size(void)
@@ -572,10 +617,9 @@ static void test_sig_file_size(void)
 		char msg[64];
 		snprintf(msg, sizeof(msg), "sig size is %ld, expected %d",
 			 fsize, POLICY_SIG_SIZE);
-		FAIL(msg);
+		FAIL("%s", msg);
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_missing_sig_file(void)
@@ -599,12 +643,103 @@ static void test_verify_missing_sig_file(void)
 		FAIL("expected failure for missing sig file");
 		return;
 	}
-	PASS();
+}
+
+/* out of descriptors, the key is not missing: a restart may clear it */
+static void test_verify_unopened_key_names_errno(void)
+{
+	char priv[PATH_MAX], pub[PATH_MAX];
+	uint8_t sig[POLICY_SIG_SIZE];
+	const uint8_t msg[] = "name: no-fd\n";
+	struct rlimit old, low;
+	int ret;
+
+	TEST("verify_buffer reports why the key could not be opened");
+	make_paths("nofd", priv, pub, sizeof(priv));
+
+	if (policy_sign_generate_keypair(priv, pub) != 0 ||
+	    policy_sign_buffer(msg, sizeof(msg) - 1, priv, sig) != 0 ||
+	    getrlimit(RLIMIT_NOFILE, &old) != 0) {
+		FAIL("setup failed");
+		return;
+	}
+
+	low = old;
+	low.rlim_cur = 3;
+	if (setrlimit(RLIMIT_NOFILE, &low) != 0) {
+		FAIL("setrlimit failed");
+		return;
+	}
+	ret = policy_verify_buffer(msg, sizeof(msg) - 1, pub, sig);
+	setrlimit(RLIMIT_NOFILE, &old);
+
+	if (ret != -EMFILE) {
+		FAIL("descriptor exhaustion did not return -EMFILE");
+		return;
+	}
+}
+
+/* a key file that holds no Ed25519 key: a restart cannot clear it */
+static void test_verify_non_ed25519_key_is_invalid(void)
+{
+	char priv[PATH_MAX], pub[PATH_MAX];
+	uint8_t sig[POLICY_SIG_SIZE];
+	const uint8_t msg[] = "name: not-ed25519\n";
+	const char garbage[] = "-----BEGIN PUBLIC KEY-----\nnot a key\n"
+			       "-----END PUBLIC KEY-----\n";
+	EVP_PKEY *x25519 = NULL;
+	EVP_PKEY_CTX *ctx;
+	FILE *f;
+	int fd;
+	int ret;
+
+	TEST("verify_buffer returns -EINVAL for a key that is not Ed25519");
+	make_paths("notkey", priv, pub, sizeof(priv));
+
+	if (policy_sign_generate_keypair(priv, pub) != 0 ||
+	    policy_sign_buffer(msg, sizeof(msg) - 1, priv, sig) != 0 ||
+	    write_file(pub, garbage, sizeof(garbage) - 1) != 0) {
+		FAIL("setup failed");
+		return;
+	}
+	ret = policy_verify_buffer(msg, sizeof(msg) - 1, pub, sig);
+	if (ret != -EINVAL) {
+		FAIL("an unparsable key did not return -EINVAL");
+		return;
+	}
+
+	ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_X25519, NULL);
+	if (!ctx || EVP_PKEY_keygen_init(ctx) <= 0 ||
+	    EVP_PKEY_keygen(ctx, &x25519) <= 0) {
+		EVP_PKEY_CTX_free(ctx);
+		FAIL("X25519 keygen failed");
+		return;
+	}
+	EVP_PKEY_CTX_free(ctx);
+	fd = open(pub, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	f = fd >= 0 ? fdopen(fd, "w") : NULL;
+	if (!f || PEM_write_PUBKEY(f, x25519) != 1) {
+		if (f)
+			fclose(f);
+		else if (fd >= 0)
+			close(fd);
+		EVP_PKEY_free(x25519);
+		FAIL("writing the X25519 key failed");
+		return;
+	}
+	fclose(f);
+	EVP_PKEY_free(x25519);
+
+	ret = policy_verify_buffer(msg, sizeof(msg) - 1, pub, sig);
+	if (ret != -EINVAL) {
+		FAIL("an X25519 key did not return -EINVAL");
+		return;
+	}
 }
 
 int main(void)
 {
-	printf("=== LOTA Policy Signing Tests ===\n\n");
+	test_begin("policy sign");
 
 	setup_tmpdir();
 
@@ -616,6 +751,8 @@ int main(void)
 	test_sign_verify_file();
 	test_verify_file_tampered();
 	test_verify_file_truncated_sig();
+	test_verify_file_sig_size();
+	test_keygen_refuses_existing_file();
 	test_sign_buffer_null_args();
 	test_verify_buffer_null_args();
 	test_sign_file_null_args();
@@ -625,9 +762,10 @@ int main(void)
 	test_empty_message();
 	test_sig_file_size();
 	test_verify_missing_sig_file();
+	test_verify_unopened_key_names_errno();
+	test_verify_non_ed25519_key_is_invalid();
 
 	cleanup_tmpdir();
 
-	printf("\n=== Results: %d/%d passed ===\n", tests_passed, tests_run);
-	return (tests_passed == tests_run) ? 0 : 1;
+	return test_end();
 }

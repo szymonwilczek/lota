@@ -103,7 +103,8 @@ scan_c_or_go() {
 	    report "$path:$lineno: $macro falls back to $DEFAULT_DIR/ and no recipe defines it; compile this test with -D$macro='\"\$(BUILD_DIR)/...\"'"
 	    continue
 	fi
-	report "$path:$lineno: names the default build directory; take the path from the build rather than from \"$DEFAULT_DIR/\""
+	report "$path:$lineno: names the default build directory\
+ \"$DEFAULT_DIR/\"; take the path from the build"
     done < <(strip_comments "$path")
 }
 
@@ -139,7 +140,7 @@ main() {
 
     if ((FAILURES != 0)); then
 	printf 'check-test-build-dir: %d line(s) name a directory the build may not have used\n' "$FAILURES" >&2
-	printf 'see Documentation/contributor/development/patch-checks.rst\n' >&2
+	printf 'see Documentation/process/patch-checks.rst\n' >&2
 	return 1
     fi
 

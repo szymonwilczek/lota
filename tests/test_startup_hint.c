@@ -15,33 +15,14 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "test.h"
 #include "../src/agent/startup_hint.h"
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-58s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
 
 int main(void)
 {
 	char buf[512];
 
-	printf("=== daemon startup refusal ===\n\n");
+	test_begin("startup hint");
 
 	TEST("a plain refusal names the PID file lock");
 	startup_busy_message(false, buf, sizeof(buf));
@@ -49,26 +30,20 @@ int main(void)
 		FAIL("the refusal does not say why");
 	else if (strstr(buf, "--protect-pid"))
 		FAIL("a caller that asked for nothing is told about a flag");
-	else
-		PASS();
 
-	TEST("--protect-pid is named as a startup option that did nothing");
+	TEST("--protect-pid is named as read at startup and doing nothing");
 	startup_busy_message(true, buf, sizeof(buf));
 	if (!strstr(buf, "--protect-pid"))
 		FAIL("the flag the operator passed is not mentioned");
-	else if (!strstr(buf, "startup option"))
-		FAIL("nothing says it is not a request to the running daemon");
+	else if (!strstr(buf, "read only at startup"))
+		FAIL("nothing says the running daemon does not read it");
 	else if (!strstr(buf, "did nothing"))
 		FAIL("nothing says the flag had no effect");
-	else
-		PASS();
 
 	TEST("the way to protect a running process is named");
 	startup_busy_message(true, buf, sizeof(buf));
 	if (!strstr(buf, "lota_protect_self"))
 		FAIL("the SDK call that protects a live process is missing");
-	else
-		PASS();
 
 	TEST("a short buffer is still terminated");
 	{
@@ -79,10 +54,7 @@ int main(void)
 		startup_busy_message(true, buf, small);
 		if (strlen(buf) >= small)
 			FAIL("the message overran the buffer");
-		else
-			PASS();
 	}
 
-	printf("\n=== %d/%d passed ===\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

@@ -39,7 +39,7 @@ func repinVerifier(t *testing.T, allowedSeeds ...byte) *Verifier {
 	cfg.NonceLifetime = 1 * time.Second
 	cfg.RequireBootEnrollment = false
 
-	verifier := NewVerifier(cfg, newCertStore(t))
+	verifier := NewVerifier(cfg, newCertVerifier(t))
 	policy := DefaultPolicy()
 	for _, seed := range allowedSeeds {
 		h := fixtureAgentHashSeed(seed)
@@ -47,9 +47,6 @@ func repinVerifier(t *testing.T, allowedSeeds ...byte) *Verifier {
 	}
 	if err := verifier.AddPolicy(policy); err != nil {
 		t.Fatalf("AddPolicy: %v", err)
-	}
-	if err := verifier.SetActivePolicy("default"); err != nil {
-		t.Fatalf("SetActivePolicy: %v", err)
 	}
 	return verifier
 }
@@ -67,7 +64,7 @@ func attestAsBuild(t *testing.T, v *Verifier, clientID string, seed byte) (*type
 	report := createValidReportWithAgentHash(t, clientID, challenge.Nonce,
 		fixturePCR14Seed(seed), productionPCRMask, productionFlags,
 		fixtureAgentHashSeed(seed))
-	return v.VerifyReport(clientID, report)
+	return v.VerifyReportFrom(clientID, "", report)
 }
 
 // The path this whole feature exists for:
@@ -210,7 +207,8 @@ func TestAgentHashRepin_StoreGuardIsAuthoritative(t *testing.T) {
 
 	now := time.Now()
 	outcome := bs.CheckAndUpdateAttestation(baselineKey(clientID),
-		fixturePCR14Seed(repinOldBuild), fixtureAgentHashSeed(repinOldBuild), nil)
+		DefaultTenant,
+		fixturePCR14Seed(repinOldBuild), fixtureAgentHashSeed(repinOldBuild), nil, false)
 	if outcome.AgentHashResult != TOFUFirstUse {
 		t.Fatalf("expected TOFUFirstUse, got %v", outcome.AgentHashResult)
 	}
@@ -250,8 +248,8 @@ func TestAgentHashRepin_SQLitePersistsAndRateLimits(t *testing.T) {
 
 	oldHash := fixtureAgentHashSeed(repinOldBuild)
 	newHash := fixtureAgentHashSeed(repinNewBuild)
-	outcome := bs.CheckAndUpdateAttestation(clientID,
-		fixturePCR14Seed(repinOldBuild), oldHash, nil)
+	outcome := bs.CheckAndUpdateAttestation(clientID, DefaultTenant,
+		fixturePCR14Seed(repinOldBuild), oldHash, nil, false)
 	if outcome.AgentHashResult != TOFUFirstUse {
 		t.Fatalf("expected TOFUFirstUse, got %v", outcome.AgentHashResult)
 	}
@@ -269,8 +267,8 @@ func TestAgentHashRepin_SQLitePersistsAndRateLimits(t *testing.T) {
 	}
 
 	// row now holds the new build, so the same report matches
-	outcome = bs.CheckAndUpdateAttestation(clientID,
-		fixturePCR14Seed(repinNewBuild), newHash, nil)
+	outcome = bs.CheckAndUpdateAttestation(clientID, DefaultTenant,
+		fixturePCR14Seed(repinNewBuild), newHash, nil, false)
 	if outcome.AgentHashResult != TOFUMatch {
 		t.Fatalf("expected TOFUMatch after the re-pin, got %v", outcome.AgentHashResult)
 	}

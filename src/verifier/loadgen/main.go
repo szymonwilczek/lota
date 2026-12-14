@@ -1,20 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Szymon Wilczek
 // LOTA Load Generator - CLI
-//
-// lota-loadgen drives synthetic agent fleet against a live verifier for scale
-// and soak testing.
-// See Documentation/performance for the methodology and the soak runbook.
-//
-//	lota-loadgen setup -dir RIG -agents N [-key-pool K]
-//	lota-loadgen run   -dir RIG -server HOST:PORT (-tls-ca FILE | -insecure)
-//	                   [-agents N] [-mode steady|storm] [-interval D]
-//	                   [-duration D] [-in-flight N] [-timeout D]
-//	                   [-out FILE] [-attest-log FILE]
-//
-// Rig directory carries the throwaway attestation CA and the AIK key pool;
-// hand ca.crt to the verifier as --aik-ca-cert and policy.yaml as --policy
-// so the verifier runs its strict production configuration against the synthetic fleet
 
 package main
 
@@ -70,15 +56,13 @@ Typical rig bring-up:
   lota-loadgen setup -dir rig -agents 10000
   lota-verifier -addr :8443 -generate-cert \
     -aik-ca-cert rig/ca.crt -policy rig/policy.yaml \
-    -aik-store /var/tmp/loadtest-aiks
+    -state-db /var/tmp/loadtest-state.sqlite
   lota-loadgen run -dir rig -server 127.0.0.1:8443 -tls-ca lota-verifier.crt \
     -mode steady -interval 60s -duration 10m -out summary.json
 
 The rig needs certificate verification, which -aik-ca-cert selects: a verifier
-given -db or -pg-dsn and no CA root falls back to the trust-on-first-use store,
-which cannot verify certificate chains, and refuses to start under the default
---require-cert. With a CA root the state backend is free -- -aik-store for a
-single run, a database when the run is against more than one instance.
+with no CA root refuses to start under the default --require-cert. With a CA
+root the state backend is free -- -state-db for a single run, a database when the run is against more than one instance.
 `)
 }
 
@@ -171,9 +155,6 @@ func cmdRun(args []string) (code int) {
 			return 1
 		}
 
-		// close can surface a short write the writes themselves did not report
-		// truncated log silently drops accepted attestations,
-		// so failed close fails the run
 		defer func() {
 			if cerr := f.Close(); cerr != nil {
 				fmt.Fprintf(os.Stderr, "run: close attestation log: %v\n", cerr)
@@ -259,7 +240,8 @@ func printHuman(s *summary) {
 	}
 }
 
-// rateLine renders the verified and attempted rates, flagging unverified attempts
+// rateLine notes when the rate is no throughput ceiling,
+// because some attempts did not verify.
 func rateLine(s *summary) string {
 	line := fmt.Sprintf("%.1f/s verified (%.1f/s attempted", s.RatePerSec, s.AttemptRatePerSec)
 	if s.OK < s.Attempts {

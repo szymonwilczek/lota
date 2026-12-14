@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
  * Copyright (C) 2026 Szymon Wilczek
  *
- * lota-install - Guided, reboot-resumable Player Install
+ * lota-install - Guided, reboot-resumable install
  */
 
 #include <errno.h>
@@ -27,7 +27,7 @@ static void usage(FILE *out)
 	fprintf(out,
 		"Usage: lota-install [options]\n"
 		"\n"
-		"Guided, reboot-resumable install of the LOTA player agent.\n"
+		"Guided, reboot-resumable install of the LOTA agent.\n"
 		"Each stage probes live system state, explains what it is\n"
 		"about to change and why, and asks before changing it.\n"
 		"Re-running after the mid-install reboot resumes at the\n"
@@ -42,9 +42,11 @@ static void usage(FILE *out)
 		"  --verifier HOST        Verifier for the final self-check\n"
 		"  --verifier-port PORT   Verifier port\n"
 		"  --policy-pubkey FILE   Key the enforcement object is verified\n"
-		"                         against. Default: %s when a fleet\n"
-		"                         put its own key there, otherwise the\n"
-		"                         key the package shipped at %s\n"
+		"                         against. Default: the readable key\n"
+		"                         policy_pubkey in %s names,\n"
+		"                         else %s when a fleet put\n"
+		"                         its own key there, else the key the\n"
+		"                         package shipped at %s\n"
 		"  --selinux-module FILE  Compiled LOTA SELinux module\n"
 		"                         (default %s)\n"
 		"\n"
@@ -56,9 +58,10 @@ static void usage(FILE *out)
 		"  --unattended           For a package post-install hook:\n"
 		"                         implies --yes --plain, leaves the\n"
 		"                         boot path alone unless this host\n"
-		"                         opted in (%s)\n"
+		"                         opted in (%s\n"
 		"                         or LOTA_AUTO_BRINGUP=1), and stops\n"
-		"                         at the reboot checkpoint\n"
+		"                         at the reboot checkpoint when it\n"
+		"                         left a stage or needs a reboot\n"
 		"  --verity-manifest FILE Enable fs-verity on every object\n"
 		"                         listed in FILE (one absolute path\n"
 		"                         per line, '#' comments), then stop.\n"
@@ -78,7 +81,7 @@ static void usage(FILE *out)
 		"            2 usage, 10 reboot required (re-run to resume),\n"
 		"            11 boot-path stages left to a person\n"
 		"            (--unattended).\n",
-		PATH_POLICY_PUB_OVERRIDE, PATH_ENFORCEMENT_PUB,
+		PATH_LOTA_CONF, PATH_POLICY_PUB_OVERRIDE, PATH_ENFORCEMENT_PUB,
 		PATH_SELINUX_PP_DEFAULT, PATH_AUTO_BRINGUP);
 }
 
@@ -156,7 +159,6 @@ static int parse_args(int argc, char **argv, struct install_opts *opts)
 			break;
 		case 13:
 			opts->unattended = 1;
-			/* nobody is watching: never prompt, never redraw */
 			opts->yes = 1;
 			opts->plain = 1;
 			break;
@@ -197,15 +199,6 @@ static int parse_args(int argc, char **argv, struct install_opts *opts)
 		exit(EXIT_INSTALL_USAGE);
 	}
 
-	/*
-	 * Every file the operator named, before any stage runs.
-	 *
-	 * A path arrives here only by being typed, so one that does not resolve
-	 * is a mistake in the command line and belongs beside the other
-	 * command-line refusals.
-	 * Reported the same way for all four.
-	 * The SELinux module is passed only when it was named.
-	 */
 	{
 		const struct probe_named_file named[] = {
 			{ "--ca-cert", opts->ca_cert },
@@ -227,7 +220,6 @@ static int parse_args(int argc, char **argv, struct install_opts *opts)
 	return 0;
 }
 
-/* Does a stage note punctuate itself? */
 static int ends_in_stop(const char *note)
 {
 	size_t len = note ? strlen(note) : 0;
@@ -236,8 +228,6 @@ static int ends_in_stop(const char *note)
 		       note[len - 1] == '?');
 }
 
-/* Probe-only report.
- * Never mutates, usable before deciding to run */
 static int run_status(struct install_ctx *ctx)
 {
 	char note[STAGE_NOTE_CAP];
@@ -262,12 +252,11 @@ static int run_status(struct install_ctx *ctx)
 			pending++;
 		if (st == STAGE_BLOCKED)
 			blocked++;
-		/* let later probes account for boot-chain stages */
+		/* st_barrier_probe() reads reboot_needed */
 		if (st == STAGE_REBOOT)
-			ctx->reboot_needed = 1;
+			install_stage_waits_reboot(ctx, i);
 	}
 
-	/* self-check, probed only */
 	{
 		enum stage_state st =
 			install_selfcheck_probe(ctx, note, sizeof(note));
@@ -301,7 +290,6 @@ static void print_reboot_box(struct install_ctx *ctx, const char *note)
 			  "and it resumes exactly where it left off.");
 }
 
-/* Lifecycle veneer: stop the agent through its graceful path. */
 static int do_pause(struct install_ctx *ctx)
 {
 	const char *const argv[] = { PATH_AGENT_BIN, "--shutdown", NULL };
@@ -315,15 +303,19 @@ static int do_pause(struct install_ctx *ctx)
 
 	ui_text(&ctx->ui,
 		"Pausing stops the agent through its own graceful path "
-		"('lota-agent --shutdown'). systemd cannot stop the agent - "
-		"the anti-tamper hook blocks that - so this dedicated path is "
-		"the only clean way down.");
+		"('lota-agent --shutdown', which 'systemctl stop lota-agent' "
+		"runs too). No signal can stop the agent - the anti-tamper "
+		"hook blocks them - so this path is the only way down.");
 	ui_text(&ctx->ui,
 		"On the way down the agent poisons its TPM measurement slot "
 		"(PCR 14) on purpose, so this boot can no longer attest. That "
-		"is the security contract, not a fault: resuming therefore "
-		"needs a reboot (see --resume).");
-	if (!ui_confirm(&ctx->ui, "Pause the agent now?", ctx->opts.yes)) {
+		"is the security contract: resuming therefore needs a reboot "
+		"(see --resume).");
+	ui_text(&ctx->ui,
+		"A game the agent protects ends with it, so save and close "
+		"any that is running first.");
+	if (!ui_confirm(&ctx->ui, "Pause the agent now?", ctx->opts.yes,
+			UI_DEFAULT_NO)) {
 		ui_text(&ctx->ui, "Left running. Nothing changed.");
 		return EXIT_INSTALL_OK;
 	}
@@ -340,20 +332,6 @@ static int do_pause(struct install_ctx *ctx)
 	return EXIT_INSTALL_OK;
 }
 
-/*
- * Make a title's own objects measurable.
- *
- * Runtime measurement folded into every token covers a mapped object only when
- * the kernel holds an fs-verity digest for it.
- * Title's binaries belong to whoever ships the title, so this walks the object
- * list they capture and enables verity on each.
- * Objects belonging to the distribution are deliberately not this tool's business:
- * enabling verity on packaged file lasts until the next update of that package.
- *
- * List is the title's, the privilege is root's and a digest is permanent,
- * so a line only names an object when probe_manifest_line() takes it:
- * absolute, no '..' walking it somewhere else.
- */
 static int do_verity_manifest(struct install_ctx *ctx)
 {
 	unsigned enabled = 0, already = 0, failed = 0;
@@ -415,12 +393,6 @@ static int do_verity_manifest(struct install_ctx *ctx)
 			continue;
 		}
 
-		/*
-		 * digest already set under another hash algorithm cannot be changed
-		 * in place -- it is property of the inode -- so the route is fresh
-		 * copy of the file, which is the operator's call and not something
-		 * to do behind their back.
-		 */
 		snprintf(note, sizeof(note), "%.512s: %s%s", path,
 			 strerror(-rc),
 			 rc == -EEXIST ? " (fs-verity is already enabled under "
@@ -444,20 +416,17 @@ static int do_verity_manifest(struct install_ctx *ctx)
 	return failed == 0 ? EXIT_INSTALL_OK : EXIT_INSTALL_FAIL;
 }
 
-/* Lifecycle veneer: resuming after a pause is a reboot, by design. */
 static int do_resume(struct install_ctx *ctx)
 {
 	const char *const argv[] = { "systemctl", "reboot", NULL };
+	struct probe_service_state state;
 
 	ui_text(&ctx->ui,
 		"Resuming LOTA means rebooting. When the agent paused it "
 		"poisoned PCR 14, and that slot only clears on a hardware "
-		"reset - so same-boot re-attestation is impossible by design, "
-		"not a limitation to work around.");
-	ui_text(&ctx->ui,
-		"After the reboot the agent starts on its own (socket-"
-		"activated), re-measures into a fresh PCR 14, and attests "
-		"again. Nothing else is needed.");
+		"reset - so same-boot re-attestation is impossible by design.");
+	install_service_state(&state);
+	ui_text(&ctx->ui, "%s", install_resume_start(&state));
 	ui_text(&ctx->ui,
 		"A host left paused still boots normally; the agent simply "
 		"refuses to run until then (fail-closed), so pausing never "
@@ -468,7 +437,8 @@ static int do_resume(struct install_ctx *ctx)
 			"Reboot when ready: 'sudo systemctl reboot'.");
 		return EXIT_INSTALL_OK;
 	}
-	if (!ui_confirm(&ctx->ui, "Reboot now to resume?", ctx->opts.yes)) {
+	if (!ui_confirm(&ctx->ui, "Reboot now to resume?", ctx->opts.yes,
+			UI_DEFAULT_NO)) {
 		ui_text(&ctx->ui,
 			"Reboot when ready: 'sudo systemctl reboot'.");
 		return EXIT_INSTALL_OK;
@@ -483,13 +453,6 @@ int install_auto_bringup_opted_in(void)
 	return probe_auto_bringup_at(PATH_AUTO_BRINGUP);
 }
 
-/*
- * Image being built in a chroot or a container has no firmware, no TPM and no
- * boot entries of its own, and the package hook runs there exactly as it does
- * on a machine.
- * Bring-up belongs to the host that eventually boots the image, so a run there
- * is a no-op rather than a wall of blocked stages.
- */
 static int not_a_running_host(void)
 {
 	const char *const argv[] = { "systemd-detect-virt", "--container", "-q",
@@ -516,7 +479,7 @@ int main(int argc, char **argv)
 	ui_init(&ctx.ui, ctx.opts.plain);
 
 	ui_banner(&ctx.ui, "LOTA Guided Install", LOTA_INSTALL_VERSION,
-		  "Hardware-rooted Attestation for the player host");
+		  "Hardware-rooted attestation for this host");
 
 	if (ctx.opts.pause)
 		return do_pause(&ctx);
@@ -548,16 +511,11 @@ int main(int argc, char **argv)
 		return EXIT_INSTALL_USAGE;
 	}
 
-	/* interactive terminal:
-	 * full-screen frontend drives the same stage table
-	 * sequential flow below stays for --plain and non-TTY runs */
 	if (ctx.ui.tty && isatty(STDIN_FILENO)) {
 		int rc = tui_run(&ctx);
 
 		if (rc >= 0)
 			return rc;
-		/* raw mode unavailable
-		 * degrade to the plain flow */
 		ctx.ui.tty = 0;
 		ctx.ui.color = 0;
 	}
@@ -569,12 +527,6 @@ int main(int argc, char **argv)
 
 		ui_stage_begin(&ctx.ui, i + 1, install_step_count, s->title);
 
-		/*
-		 * Everything a package may do on its own is behind us;
-		 * the checkpoint exists to be crossed by whoever chose
-		 * the boot-path change, so unattended run stops here rather than
-		 * reporting reboot nobody asked for.
-		 */
 		if (ctx.opts.unattended && n_deferred && s->barrier) {
 			int rc = install_unattended_checkpoint(
 				note, sizeof(note), deferred, n_deferred);
@@ -599,7 +551,7 @@ int main(int argc, char **argv)
 			ui_text(&ctx.ui, "Before this stage: %s%s", note,
 				ends_in_stop(note) ? "" : ".");
 			if (!ui_confirm(&ctx.ui, "Apply this stage?",
-					ctx.opts.yes)) {
+					ctx.opts.yes, UI_DEFAULT_YES)) {
 				ui_text(&ctx.ui, "Aborted at your request. "
 						 "Nothing further was "
 						 "changed. Re-run to "
@@ -614,11 +566,8 @@ int main(int argc, char **argv)
 			}
 			ctx.applied = 1;
 			applied = 1;
-			st = s->probe(&ctx, note, sizeof(note));
-			/* boot-chain stages stay un-probeable until the reboot
-			 * reboot_needed records their success */
-			if (st == STAGE_PENDING && ctx.reboot_needed)
-				st = STAGE_REBOOT;
+			st = install_stage_after_apply(
+				s, &ctx, s->probe(&ctx, note, sizeof(note)));
 		}
 
 		switch (st) {
@@ -634,7 +583,7 @@ int main(int argc, char **argv)
 				print_reboot_box(&ctx, note);
 				return EXIT_INSTALL_REBOOT;
 			}
-			ctx.reboot_needed = 1;
+			install_stage_waits_reboot(&ctx, i);
 			break;
 		case STAGE_BLOCKED:
 			ui_stage_result(&ctx.ui, UI_BLOCKED, s->title, NULL);
@@ -652,6 +601,8 @@ int main(int argc, char **argv)
 		case STAGE_PENDING:
 			ui_stage_result(&ctx.ui, UI_FAIL, s->title,
 					"still unmet after applying");
+			ui_text(&ctx.ui, "%s%s", note,
+				ends_in_stop(note) ? "" : ".");
 			return EXIT_INSTALL_FAIL;
 		}
 	}

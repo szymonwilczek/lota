@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Szymon Wilczek
-// LOTA Verifier - PCR14 boot-commitment derivation and TOFU tests
 
 package verify
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"testing"
 
 	"github.com/szymonwilczek/lota/verifier/types"
@@ -32,7 +32,7 @@ func referenceInitramfsLockPCR14() [types.HashSize]byte {
 }
 
 func referenceLockedBootCommitmentPCR14(agentHash [types.HashSize]byte) [types.HashSize]byte {
-	const tag = "LOTA-PCR14-BOOT-COMMITMENT-v2"
+	const tag = "LOTA-PCR14-BOOT-COMMITMENT-v1"
 	lockValue := referenceInitramfsLockPCR14()
 
 	commit := sha256.New()
@@ -78,55 +78,6 @@ func TestDeriveLockedBootCommitmentPCR14_ChainsLockBeforeAgentCommit(t *testing.
 	}
 	if got == DeriveInitramfsLockPCR14(zeroBaseline) {
 		t.Fatal("locked two-hop derivation must not collapse to the lock value")
-	}
-}
-
-// The commitment names the agent binary and nothing else.
-// Binding it to the quote's ClockInfo made the register key-specific:
-// a TPM obfuscates resetCount and restartCount per signing key, so every
-// publisher's AIK sees different counters for the same machine and only one of
-// them could ever rederive the single value PCR 14 holds.
-func TestDeriveLockedBootCommitmentPCR14_ClockCountersDoNotBindTheValue(t *testing.T) {
-	var agentHash [types.HashSize]byte
-	for i := range agentHash {
-		agentHash[i] = 0x5A
-	}
-
-	base := DeriveLockedBootCommitmentPCR14(zeroBaseline, agentHash)
-
-	if got := DeriveLockedBootCommitmentPCR14(zeroBaseline, agentHash); got != base {
-		t.Fatal("the derivation is not stable for one binary")
-	}
-
-	var other [types.HashSize]byte
-	for i := range other {
-		other[i] = 0x5B
-	}
-	if DeriveLockedBootCommitmentPCR14(zeroBaseline, other) == base {
-		t.Fatal("the agent hash must still change the committed value")
-	}
-
-	var otherBaseline [types.HashSize]byte
-	otherBaseline[0] = 0x01
-	if DeriveLockedBootCommitmentPCR14(otherBaseline, agentHash) == base {
-		t.Fatal("the platform baseline must still change the committed value")
-	}
-}
-
-// A host that suspended between the extend and the quote needs no skew window
-// to be recognised, because the counters no longer take part
-func TestMatchLockedBootCommitmentPCR14_ResumeNeedsNoSkewWindow(t *testing.T) {
-	var agentHash [types.HashSize]byte
-	for i := range agentHash {
-		agentHash[i] = 0x33
-	}
-
-	target := DeriveLockedBootCommitmentPCR14(zeroBaseline, agentHash)
-
-	expected, matched := MatchLockedBootCommitmentPCR14(
-		zeroBaseline, agentHash, target)
-	if !matched {
-		t.Fatalf("a resumed host was refused: expected %x target %x", expected, target)
 	}
 }
 
@@ -223,7 +174,8 @@ func TestMemoryAtomicAttestation_FirstUseSeedsBothHalves(t *testing.T) {
 		boot.PCR7[i] = 0xB7
 	}
 
-	out := bs.CheckAndUpdateAttestation("atomic-c1", pcr14, agentHash, boot)
+	out := bs.CheckAndUpdateAttestation("atomic-c1", DefaultTenant, pcr14,
+		agentHash, boot, false)
 	if out.AgentHashResult != TOFUFirstUse {
 		t.Fatalf("agent_hash first-use: got %v, want TOFUFirstUse", out.AgentHashResult)
 	}
@@ -240,7 +192,8 @@ func TestMemoryAtomicAttestation_FirstUseSeedsBothHalves(t *testing.T) {
 		rogue.PCR1[i] = 0xBB
 		rogue.PCR7[i] = 0xCC
 	}
-	out2 := bs.CheckAndUpdateAttestation("atomic-c1", pcr14, agentHash, rogue)
+	out2 := bs.CheckAndUpdateAttestation("atomic-c1", DefaultTenant, pcr14,
+		agentHash, rogue, false)
 	if out2.AgentHashResult != TOFUMatch {
 		t.Fatalf("second-round agent_hash: got %v, want TOFUMatch", out2.AgentHashResult)
 	}
@@ -274,7 +227,8 @@ func TestMemoryAtomicAttestation_BootMismatchPreservesAgentHashRow(t *testing.T)
 		rogue.PCR0[i] = 0x99
 	}
 
-	first := bs.CheckAndUpdateAttestation("atomic-c2", pcr14, agentHash, good)
+	first := bs.CheckAndUpdateAttestation("atomic-c2", DefaultTenant, pcr14,
+		agentHash, good, false)
 	if first.AgentHashResult != TOFUFirstUse || first.BootResult != TOFUFirstUse {
 		t.Fatalf("seed call: agent=%v boot=%v",
 			first.AgentHashResult, first.BootResult)
@@ -284,7 +238,8 @@ func TestMemoryAtomicAttestation_BootMismatchPreservesAgentHashRow(t *testing.T)
 			first.AgentHashBaseline.AttestCount)
 	}
 
-	bad := bs.CheckAndUpdateAttestation("atomic-c2", pcr14, agentHash, rogue)
+	bad := bs.CheckAndUpdateAttestation("atomic-c2", DefaultTenant, pcr14,
+		agentHash, rogue, false)
 	if bad.BootResult != TOFUMismatch {
 		t.Fatalf("rogue boot must mismatch, got %v", bad.BootResult)
 	}
@@ -292,7 +247,8 @@ func TestMemoryAtomicAttestation_BootMismatchPreservesAgentHashRow(t *testing.T)
 	// re-attest with good pins; attest_count must still increment from
 	// 1 (the seed write) to 2, proving the mismatch did not bump the
 	// counter behind the operator's back.
-	good2 := bs.CheckAndUpdateAttestation("atomic-c2", pcr14, agentHash, good)
+	good2 := bs.CheckAndUpdateAttestation("atomic-c2", DefaultTenant, pcr14,
+		agentHash, good, false)
 	if good2.AgentHashResult != TOFUMatch || good2.BootResult != TOFUMatch {
 		t.Fatalf("recovery call: agent=%v boot=%v",
 			good2.AgentHashResult, good2.BootResult)
@@ -461,4 +417,181 @@ func TestPCR14BaselineFromEventLog(t *testing.T) {
 func sha256Sum(s string) []byte {
 	d := sha256.Sum256([]byte(s))
 	return d[:]
+}
+
+// swtpm-observed counters from the failing attestation that motivated
+// the fix. Hardcoded so any drift in the derivation produces a stable
+// diff in the test output.
+const (
+	regressionResetCount   uint32 = 1973039075 // 0x75968AE3
+	regressionRestartCount uint32 = 2947164106 // 0xAFAFCB8A
+)
+
+// referenceAgentHash mirrors the agent binary self-hash captured in
+// the failing run (sha256(/usr/bin/lota-agent)). Keeping it as a
+// fixed test input keeps the expected PCR14 stable across machines.
+func referenceAgentHash() [types.HashSize]byte {
+	const hex = "18a8bae816a01387ef2d3ac7d4e5e216f722e2b8fc5a7c5e64a3c75ded7eb0df"
+	var out [types.HashSize]byte
+	for i := 0; i < types.HashSize; i++ {
+		hi := hexDigit(hex[i*2])
+		lo := hexDigit(hex[i*2+1])
+		out[i] = (hi << 4) | lo
+	}
+	return out
+}
+
+func hexDigit(c byte) byte {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0'
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10
+	}
+	panic("bad hex")
+}
+
+// TestRegression_LockedDerivation_DoesNotDrift pins the exact PCR14 the verifier
+// expects for a known agent hash on a zero baseline.  Any change to the tag,
+// the chain order or the hashed inputs shows up here as a byte-level diff.
+func TestRegression_LockedDerivation_DoesNotDrift(t *testing.T) {
+	ah := referenceAgentHash()
+	got := DeriveLockedBootCommitmentPCR14(zeroBaseline, ah)
+	const want = "64a2192a9accbbc60a153cd982373354188e3bdf97395b0395cf2c9cd3093173"
+	if FormatPCR14(got) != want {
+		t.Fatalf("locked derivation drifted: got %s want %s",
+			FormatPCR14(got), want)
+	}
+}
+
+// TestRegression_TPMSAttestParser_PreservesCounters cross-checks the
+// verifier's binary-level parser against the same swtpm counters. The
+// fix moved the agent-side capture to TPM2_Quote.clockInfo, so the
+// verifier's TPMS_ATTEST.clockInfo extraction is now the single source
+// of truth for the verifier-side derivation; any byte/endianness drift
+// in ParseTPMSAttest would re-enable the original mismatch.
+func TestRegression_TPMSAttestParser_PreservesCounters(t *testing.T) {
+	blob := buildAttestWithClockInfo(regressionResetCount,
+		regressionRestartCount)
+	attest, err := ParseTPMSAttest(blob)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if attest.ClockInfo.ResetCount != regressionResetCount {
+		t.Fatalf("ResetCount drifted: got %d want %d",
+			attest.ClockInfo.ResetCount, regressionResetCount)
+	}
+	if attest.ClockInfo.RestartCount != regressionRestartCount {
+		t.Fatalf("RestartCount drifted: got %d want %d",
+			attest.ClockInfo.RestartCount, regressionRestartCount)
+	}
+}
+
+// buildAttestWithClockInfo emits a TPMS_ATTEST_QUOTE byte blob carrying
+// the supplied resetCount/restartCount inside clockInfo. The PCR
+// digest is the zero hash so callers can ignore the quote payload.
+func buildAttestWithClockInfo(reset, restart uint32) []byte {
+	var buf []byte
+
+	// magic
+	buf = appendU32BE(buf, 0xff544347)
+	// type: TPM_ST_ATTEST_QUOTE
+	buf = appendU16BE(buf, 0x8018)
+	// qualifiedSigner (empty)
+	buf = appendU16BE(buf, 0)
+	// extraData (32 bytes of arbitrary data)
+	buf = appendU16BE(buf, 32)
+	for i := 0; i < 32; i++ {
+		buf = append(buf, byte(i^0x33))
+	}
+	// clockInfo: clock (8) || resetCount (4) || restartCount (4) || safe (1)
+	buf = appendU64BE(buf, 0xDEADBEEFCAFEBABE)
+	buf = appendU32BE(buf, reset)
+	buf = appendU32BE(buf, restart)
+	buf = append(buf, 1) // safe
+	// firmwareVersion
+	buf = appendU64BE(buf, 0x0123456789ABCDEF)
+	// quoteInfo: TPML_PCR_SELECTION with one entry covering PCR14
+	buf = appendU32BE(buf, 1)      // count
+	buf = appendU16BE(buf, 0x000B) // SHA-256
+	buf = append(buf, 3)           // sizeofSelect
+	buf = append(buf, 0, 0x40, 0)  // PCR 14 selected
+	// pcrDigest (zeroed, 32 bytes)
+	buf = appendU16BE(buf, 32)
+	for i := 0; i < 32; i++ {
+		buf = append(buf, 0)
+	}
+	return buf
+}
+
+func appendU16BE(buf []byte, v uint16) []byte {
+	var tmp [2]byte
+	binary.BigEndian.PutUint16(tmp[:], v)
+	return append(buf, tmp[:]...)
+}
+
+func appendU32BE(buf []byte, v uint32) []byte {
+	var tmp [4]byte
+	binary.BigEndian.PutUint32(tmp[:], v)
+	return append(buf, tmp[:]...)
+}
+
+func appendU64BE(buf []byte, v uint64) []byte {
+	var tmp [8]byte
+	binary.BigEndian.PutUint64(tmp[:], v)
+	return append(buf, tmp[:]...)
+}
+
+// checkRefusedFirstUseKeepsTenant pins a client of tenant acme, refuses
+// its next round on a moved boot PCR, and lists it under acme alone.
+func checkRefusedFirstUseKeepsTenant(t *testing.T, s interface {
+	AtomicBaselineStorer
+	BaselineStorer
+}) {
+	t.Helper()
+	var pcr14, agentHash [types.HashSize]byte
+	pcr14[0], agentHash[0] = 0x14, 0x44
+	boot := &BootBaseline{}
+	boot.PCR0[0] = 0xB0
+	moved := &BootBaseline{}
+	moved.PCR0[0] = 0xAA
+
+	out := s.CheckAndUpdateAttestation("tenant-c1", "acme", pcr14,
+		agentHash, boot, false)
+	if out.BootResult != TOFUFirstUse {
+		t.Fatalf("first round: boot %v, want TOFUFirstUse",
+			out.BootResult)
+	}
+	out = s.CheckAndUpdateAttestation("tenant-c1", "acme", pcr14,
+		agentHash, moved, false)
+	if out.BootResult != TOFUMismatch {
+		t.Fatalf("moved boot PCR: boot %v, want TOFUMismatch",
+			out.BootResult)
+	}
+	out = s.CheckAndUpdateAttestation("tenant-c2", "acme", pcr14,
+		agentHash, nil, false)
+	if out.PCR14Result != TOFUFirstUse {
+		t.Fatalf("no boot: PCR 14 %v, want TOFUFirstUse",
+			out.PCR14Result)
+	}
+
+	for _, tc := range []struct {
+		tenant string
+		want   int
+	}{{"acme", 2}, {DefaultTenant, 0}} {
+		got, err := s.ListClientsAfter([]string{tc.tenant}, "", 10)
+		if err != nil {
+			t.Fatalf("ListClientsAfter(%s): %v", tc.tenant, err)
+		}
+		if len(got) != tc.want {
+			t.Errorf("ListClientsAfter(%s) = %v, want %d clients",
+				tc.tenant, got, tc.want)
+		}
+	}
+}
+
+func TestMemoryAtomicAttestation_FirstUseKeepsTenant(t *testing.T) {
+	checkRefusedFirstUseKeepsTenant(t, NewBaselineStore())
 }

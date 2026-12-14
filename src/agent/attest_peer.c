@@ -1,15 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (C) 2026 Szymon Wilczek */
-/*
- * The attestation loop's client of the enforcement daemon's IPC socket.
- * See attest_peer.h for why the loop is a client and not a server.
- *
- * Blocking I/O with a short timeout rather than an epoll state machine:
- * the peer is a local socket on the same machine, the frames are a few hundred
- * bytes, and the loop has nothing else to do while the exchange is in flight.
- * The timeout is what keeps a wedged peer from holding the loop, and the
- * systemd watchdog is what catches it if one ever does.
- */
+/* The attestation loop's client of the enforcement daemon's IPC socket */
 
 #include <errno.h>
 #include <poll.h>
@@ -25,14 +16,9 @@
 #include "journal.h"
 #include "profile.h"
 
-/* Long enough for a local round trip under load,
- * short enough that a wedged peer costs one attestation round
- * rather than the watchdog deadline */
+/* Bounds each socket read and write against a wedged peer */
 #define ATTEST_PEER_IO_TIMEOUT_SEC 5
 
-/* Daemon that is down stays down for a while;
- * retrying every round would fill the journal for a host that is deliberately
- * running enforcement-less */
 #define ATTEST_PEER_RETRY_MS 30000
 
 static uint64_t peer_monotonic_ms(void)
@@ -88,7 +74,6 @@ void attest_peer_close(struct attest_peer *peer)
 	peer->fd = -1;
 }
 
-/* Drop the connection and hold off before the next attempt */
 static void peer_drop(struct attest_peer *peer)
 {
 	attest_peer_close(peer);
@@ -172,12 +157,8 @@ static int peer_read_all(int fd, uint8_t *buf, size_t len)
 }
 
 /*
- * Read one frame, skipping pushed notifications.
- *
- * Notification can arrive between the request and its answer
- * -- a title may open a session at any moment -- so a reply is whatever is not
- * a notify. The event itself needs no handling here: the sync in flight is already
- * carrying the state it announces.
+ * Read one frame, skipping pushed notifications: a title may open a session
+ * between a request and its answer.
  */
 static int peer_read_reply(int fd, struct lota_ipc_response *resp,
 			   uint8_t *payload, size_t payload_max)
@@ -204,8 +185,83 @@ static int peer_read_reply(int fd, struct lota_ipc_response *resp,
 			return 0;
 	}
 
-	/* peer pushing notifications without ever answering is broken */
 	return -EPROTO;
+}
+
+int attest_daemon_view(struct enforcement_view *out)
+{
+	struct timeval tv = { .tv_sec = ATTEST_PEER_IO_TIMEOUT_SEC,
+			      .tv_usec = 0 };
+	struct lota_ipc_request req = {
+		.magic = LOTA_IPC_MAGIC,
+		.version = LOTA_IPC_VERSION,
+		.cmd = LOTA_IPC_CMD_GET_STATUS,
+		.payload_len = 0,
+	};
+	uint8_t payload[LOTA_IPC_MAX_PAYLOAD];
+	struct lota_ipc_response resp;
+	struct lota_ipc_status status;
+	struct sockaddr_un addr;
+	struct ucred cred;
+	socklen_t cred_len = sizeof(cred);
+	int fd, ret;
+
+	if (!out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return -errno;
+
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s",
+		 LOTA_IPC_SOCKET_PATH);
+
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		ret = -errno;
+		goto out;
+	}
+
+	/* the answer is reported as enforcement, so the owner must be us */
+	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0) {
+		ret = -errno;
+		goto out;
+	}
+	if (cred_len < sizeof(cred) || cred.uid != geteuid()) {
+		ret = -EPERM;
+		goto out;
+	}
+
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+	ret = peer_write_all(fd, (const uint8_t *)&req, sizeof(req));
+	if (ret < 0)
+		goto out;
+
+	ret = peer_read_reply(fd, &resp, payload, sizeof(payload));
+	if (ret < 0)
+		goto out;
+
+	if (resp.result != LOTA_IPC_OK) {
+		ret = -EACCES;
+		goto out;
+	}
+	if (resp.payload_len < sizeof(status)) {
+		ret = -EBADMSG;
+		goto out;
+	}
+
+	memcpy(&status, payload, sizeof(status));
+	out->answered = true;
+	out->mode = status.mode;
+	out->status_flags = status.flags;
+	ret = 0;
+out:
+	close(fd);
+	return ret;
 }
 
 int attest_peer_fd(const struct attest_peer *peer)
@@ -277,8 +333,9 @@ int attest_peer_sync(struct attest_peer *peer, struct attest_target *targets,
 	if (ret < 0) {
 		if (peer->connected_once) {
 			lota_warn("Cannot reach the enforcement daemon on %s "
-				  "(%s): reporting on, session gating off "
-				  "until it answers",
+				  "(%s): session-gated publishers keep the "
+				  "session counts it last reported until it "
+				  "answers",
 				  LOTA_IPC_SOCKET_PATH, strerror(-ret));
 			peer->connected_once = false;
 		}
@@ -295,6 +352,7 @@ int attest_peer_sync(struct attest_peer *peer, struct attest_target *targets,
 		peer_id_from_hex(targets[i].paths.id,
 				 verdict[emitted].profile_id);
 		verdict[emitted].attested = targets[i].attested ? 1 : 0;
+		verdict[emitted].reenrolling = targets[i].reenrolling ? 1 : 0;
 		memset(verdict[emitted].reserved, 0,
 		       sizeof(verdict[emitted].reserved));
 		verdict[emitted].valid_until = targets[i].valid_until;
@@ -327,12 +385,7 @@ int attest_peer_sync(struct attest_peer *peer, struct attest_target *targets,
 	}
 
 	if (resp.result != LOTA_IPC_OK) {
-		/*
-		 * Refusal is not transport failure, so the connection stays:
-		 * the daemon answered, it just would not accept this peer.
-		 * Dropping and retrying would turn one refusal into reconnect
-		 * loop.
-		 */
+		/* A refusal is no transport failure: the connection stays */
 		lota_warn("The enforcement daemon refused the attestation "
 			  "sync (result %u): session gating and runtime "
 			  "enrollment are off",

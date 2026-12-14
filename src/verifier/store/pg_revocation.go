@@ -1,70 +1,70 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Szymon Wilczek
-// LOTA Verifier - PostgreSQL Revocation, Ban, and Audit Log Stores
-//
-// Postgres counterparts of the SQLite revocation, ban, audit and
-// attestation stores. Same semantics and the same append-only audit
-// trail; only the SQL dialect differs (numbered $N placeholders, BYTEA
-// hardware IDs).
-// All four share the Postgres connection opened by store.OpenPostgresDB()
+// LOTA Verifier - PostgreSQL revocation, ban, audit and attestation logs
 
 package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
-	"strings"
+	"slices"
+	"strconv"
 	"sync"
 	"time"
 )
 
-// PostgresRevocationStore implements RevocationStore using
-// the revocations table
+// PostgresRevocationStore implements RevocationStore on the revocations
+// table.
 type PostgresRevocationStore struct {
 	mu       sync.RWMutex
 	db       *sql.DB
 	auditLog AuditLog
 }
 
-// NewPostgresRevocationStore creates a revocation store backed by
-// the given Postgres database if auditLog is non-nil,
-// all actions are recorded in the audit trail
+// NewPostgresRevocationStore returns a revocation store on db that logs
+// each action to auditLog when it is non-nil.
 func NewPostgresRevocationStore(db *sql.DB, auditLog AuditLog) *PostgresRevocationStore {
 	return &PostgresRevocationStore{db: db, auditLog: auditLog}
 }
 
-func (s *PostgresRevocationStore) Revoke(tenant, clientID string, reason RevocationReason, revokedBy, note string) error {
+func (s *PostgresRevocationStore) Revoke(tenant, clientID string, reason RevocationReason, revokedBy, note string) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var existing string
-	err := s.db.QueryRow("SELECT client_id FROM revocations WHERE client_id = $1", clientID).Scan(&existing)
-	if err == nil {
-		return ErrAlreadyRevoked
-	}
-	if err != sql.ErrNoRows {
+	tx, err := s.db.Begin()
+	if err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil {
+			err = rollbackOnErr(tx, err)
+		}
+	}()
 
-	now := time.Now().UTC()
-	_, err = s.db.Exec(
-		"INSERT INTO revocations (client_id, tenant, reason, revoked_at, revoked_by, note) VALUES ($1, $2, $3, $4, $5, $6)",
-		clientID, tenant, string(reason), now, revokedBy, note,
+	res, err := tx.Exec(
+		"INSERT INTO revocations (client_id, tenant, reason, "+
+			"revoked_at, revoked_by, note) "+
+			"VALUES ($1, $2, $3, $4, $5, $6) "+
+			"ON CONFLICT (client_id) DO NOTHING",
+		clientID, tenant, string(reason), time.Now().UTC(), revokedBy,
+		note,
 	)
 	if err != nil {
 		return err
 	}
-
-	if s.auditLog != nil {
-		if err := s.auditLog.Log(tenant, "revoke", clientID, string(reason), revokedBy, note); err != nil {
-			return err
-		}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrAlreadyRevoked
 	}
 
-	return nil
+	return commitAudited(tx, s.auditLog, tenant, "revoke", clientID,
+		string(reason), revokedBy, note)
 }
 
-func (s *PostgresRevocationStore) IsRevoked(clientID string) (*RevocationEntry, bool) {
+func (s *PostgresRevocationStore) IsRevoked(clientID string,
+) (*RevocationEntry, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -74,35 +74,59 @@ func (s *PostgresRevocationStore) IsRevoked(clientID string) (*RevocationEntry, 
 		"SELECT client_id, tenant, reason, revoked_at, revoked_by, note FROM revocations WHERE client_id = $1",
 		clientID,
 	).Scan(&entry.ClientID, &entry.Tenant, &reason, &entry.RevokedAt, &entry.RevokedBy, &entry.Note)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
 	if err != nil {
-		return nil, false
+		return nil, false, err
 	}
 
 	entry.Reason = RevocationReason(reason)
-	return &entry, true
+	return &entry, true, nil
 }
 
-func (s *PostgresRevocationStore) Unrevoke(clientID, reason, actor, note string) error {
+func (s *PostgresRevocationStore) Unrevoke(clientID, reason, actor, note string) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = rollbackOnErr(tx, err)
+		}
+	}()
+
 	// deleted row carries the tenant the audit entry records
 	var tenant string
-	err := s.db.QueryRow("DELETE FROM revocations WHERE client_id = $1 RETURNING tenant", clientID).Scan(&tenant)
-	if err == sql.ErrNoRows {
+	err = tx.QueryRow("DELETE FROM revocations WHERE client_id = $1 "+
+		"RETURNING tenant", clientID).Scan(&tenant)
+	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotRevoked
 	}
 	if err != nil {
 		return err
 	}
 
-	if s.auditLog != nil {
-		if err := s.auditLog.Log(tenant, "unrevoke", clientID, reason, actor, note); err != nil {
-			return err
-		}
-	}
+	return commitAudited(tx, s.auditLog, tenant, "unrevoke", clientID,
+		reason, actor, note)
+}
 
-	return nil
+func (s *PostgresRevocationStore) CountRevocationsIn(tenants []string) (int,
+	error,
+) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	q, args := countInTenantsQuery("revocations", tenants,
+		func(n int) string { return "$" + strconv.Itoa(n) })
+	var n int
+	if err := s.db.QueryRow(q, args...).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 func (s *PostgresRevocationStore) ListRevocations() []RevocationEntry {
@@ -129,49 +153,52 @@ func (s *PostgresRevocationStore) ListRevocations() []RevocationEntry {
 	return entries
 }
 
-// PostgresBanStore implements BanStore using the hardware_bans table
+// PostgresBanStore implements BanStore on the hardware_bans table.
 type PostgresBanStore struct {
 	db       *sql.DB
 	auditLog AuditLog
 }
 
-// NewPostgresBanStore creates a ban store backed by the given Postgres
-// database if auditLog is non-nil,
-// all actions are recorded in the audit trail
+// NewPostgresBanStore returns a ban store on db that logs each action to
+// auditLog when it is non-nil.
 func NewPostgresBanStore(db *sql.DB, auditLog AuditLog) *PostgresBanStore {
 	return &PostgresBanStore{db: db, auditLog: auditLog}
 }
 
-func (s *PostgresBanStore) BanHardware(tenant string, hardwareID [32]byte, reason RevocationReason, bannedBy, note string) error {
-	var existing []byte
-	err := s.db.QueryRow("SELECT hardware_id FROM hardware_bans WHERE tenant = $1 AND hardware_id = $2",
-		tenant, hardwareID[:]).Scan(&existing)
-	if err == nil {
-		return ErrAlreadyBanned
-	}
-	if err != sql.ErrNoRows {
+func (s *PostgresBanStore) BanHardware(tenant string, hardwareID [32]byte, reason RevocationReason, bannedBy, note string) (err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
 		return err
 	}
+	defer func() {
+		if err != nil {
+			err = rollbackOnErr(tx, err)
+		}
+	}()
 
-	now := time.Now().UTC()
-	_, err = s.db.Exec(
-		"INSERT INTO hardware_bans (tenant, hardware_id, reason, banned_at, banned_by, note) VALUES ($1, $2, $3, $4, $5, $6)",
-		tenant, hardwareID[:], string(reason), now, bannedBy, note,
+	res, err := tx.Exec(
+		"INSERT INTO hardware_bans (tenant, hardware_id, reason, "+
+			"banned_at, banned_by, note) "+
+			"VALUES ($1, $2, $3, $4, $5, $6) "+
+			"ON CONFLICT (tenant, hardware_id) DO NOTHING",
+		tenant, hardwareID[:], string(reason), time.Now().UTC(),
+		bannedBy, note,
 	)
 	if err != nil {
 		return err
 	}
-
-	if s.auditLog != nil {
-		if err := s.auditLog.Log(tenant, "ban", FormatHardwareID(hardwareID), string(reason), bannedBy, note); err != nil {
-			return err
-		}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrAlreadyBanned
 	}
 
-	return nil
+	return commitAudited(tx, s.auditLog, tenant, "ban",
+		FormatHardwareID(hardwareID), string(reason), bannedBy, note)
 }
 
-func (s *PostgresBanStore) IsBanned(tenant string, hardwareID [32]byte) (*BanEntry, bool) {
+func (s *PostgresBanStore) IsBanned(tenant string, hardwareID [32]byte,
+) (*BanEntry, bool, error) {
 	var entry BanEntry
 	var hwid []byte
 	var reason string
@@ -179,20 +206,33 @@ func (s *PostgresBanStore) IsBanned(tenant string, hardwareID [32]byte) (*BanEnt
 		"SELECT tenant, hardware_id, reason, banned_at, banned_by, note FROM hardware_bans WHERE tenant = $1 AND hardware_id = $2",
 		tenant, hardwareID[:],
 	).Scan(&entry.Tenant, &hwid, &reason, &entry.BannedAt, &entry.BannedBy, &entry.Note)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
 	if err != nil {
-		return nil, false
+		return nil, false, err
 	}
 
 	if len(hwid) == 32 {
 		copy(entry.HardwareID[:], hwid)
 	}
 	entry.Reason = RevocationReason(reason)
-	return &entry, true
+	return &entry, true, nil
 }
 
-func (s *PostgresBanStore) UnbanHardware(tenant string, hardwareID [32]byte, reason, actor, note string) error {
-	result, err := s.db.Exec("DELETE FROM hardware_bans WHERE tenant = $1 AND hardware_id = $2",
-		tenant, hardwareID[:])
+func (s *PostgresBanStore) UnbanHardware(tenant string, hardwareID [32]byte, reason, actor, note string) (err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = rollbackOnErr(tx, err)
+		}
+	}()
+
+	result, err := tx.Exec("DELETE FROM hardware_bans "+
+		"WHERE tenant = $1 AND hardware_id = $2", tenant, hardwareID[:])
 	if err != nil {
 		return err
 	}
@@ -205,13 +245,8 @@ func (s *PostgresBanStore) UnbanHardware(tenant string, hardwareID [32]byte, rea
 		return ErrNotBanned
 	}
 
-	if s.auditLog != nil {
-		if err := s.auditLog.Log(tenant, "unban", FormatHardwareID(hardwareID), reason, actor, note); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return commitAudited(tx, s.auditLog, tenant, "unban",
+		FormatHardwareID(hardwareID), reason, actor, note)
 }
 
 func (s *PostgresBanStore) ListBans() []BanEntry {
@@ -326,6 +361,16 @@ func (s *PostgresBanStore) CountBans() int {
 	return total
 }
 
+func (s *PostgresBanStore) CountBansIn(tenants []string) (int, error) {
+	q, args := countInTenantsQuery("hardware_bans", tenants,
+		func(n int) string { return "$" + strconv.Itoa(n) })
+	var n int
+	if err := s.db.QueryRow(q, args...).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 func (s *PostgresBanStore) CountBansE() (int, error) {
 	var total int
 	if err := s.db.QueryRow("SELECT COUNT(*) FROM hardware_bans").Scan(&total); err != nil {
@@ -334,17 +379,12 @@ func (s *PostgresBanStore) CountBansE() (int, error) {
 	return total, nil
 }
 
-// PostgresAuditLog implements AuditLog using the audit_log table
-// No store-level lock:
-// every method is a single statement against the concurrency-safe *sql.DB,
-// and Log runs on operator actions and revocation events -- process-wide mutex
-// here only serializes callers for no correctness gain
+// PostgresAuditLog implements AuditLog on the audit_log table.
 type PostgresAuditLog struct {
 	db *sql.DB
 }
 
-// NewPostgresAuditLog creates an audit log backed by the given
-// Postgres database
+// NewPostgresAuditLog returns an audit log on db.
 func NewPostgresAuditLog(db *sql.DB) *PostgresAuditLog {
 	return &PostgresAuditLog{db: db}
 }
@@ -352,6 +392,18 @@ func NewPostgresAuditLog(db *sql.DB) *PostgresAuditLog {
 func (l *PostgresAuditLog) Log(tenant, action, targetID, reason, actor, note string) error {
 	_, err := l.db.Exec(
 		"INSERT INTO audit_log (timestamp, tenant, action, target_id, reason, actor, note) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+		time.Now().UTC(), tenant, action, targetID, reason, actor, note,
+	)
+	return err
+}
+
+func (l *PostgresAuditLog) logTx(tx *sql.Tx,
+	tenant, action, targetID, reason, actor, note string,
+) error {
+	_, err := tx.Exec(
+		"INSERT INTO audit_log (timestamp, tenant, action, "+
+			"target_id, reason, actor, note) "+
+			"VALUES ($1, $2, $3, $4, $5, $6, $7)",
 		time.Now().UTC(), tenant, action, targetID, reason, actor, note,
 	)
 	return err
@@ -385,85 +437,137 @@ func (l *PostgresAuditLog) Query(limit int) []AuditEntry {
 	return entries
 }
 
-// PostgresAttestationLog implements AttestationLog using
-// the attestation_log table
-// No store-level lock:
-// Record is one INSERT on the attestation hot path (one call per verified report),
-// so process-wide mutex here caps fleet attestation throughput at one commit latency per report
+// PostgresAttestationLog implements AttestationLog on the attestation_log
+// table.
 type PostgresAttestationLog struct {
-	db *sql.DB
+	db     *sql.DB
+	window time.Duration // zero records every round
 }
 
-// NewPostgresAttestationLog creates an attestation log backed by
-// the given Postgres database
-func NewPostgresAttestationLog(db *sql.DB) *PostgresAttestationLog {
-	return &PostgresAttestationLog{db: db}
+// NewPostgresAttestationLog returns an attestation log on db that collapses
+// rounds within window.
+func NewPostgresAttestationLog(db *sql.DB, window time.Duration) *PostgresAttestationLog {
+	return &PostgresAttestationLog{db: db, window: window}
 }
 
-func (l *PostgresAttestationLog) Record(entry AttestationRecord) error {
-	ts := entry.Timestamp
-	if ts.IsZero() {
-		ts = time.Now().UTC()
+const pgStandingQuery = `SELECT ` + attestationStandingCols + `
+	 FROM attestation_log WHERE tenant = $1 AND client_id = $2
+	 ORDER BY id DESC LIMIT 1`
+
+// pgSubjectLock is held until commit and also covers a subject with no row.
+const pgSubjectLock = `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`
+
+// pgSubjectKey joins tenant and client ID with 0x1f; NUL is not valid
+// Postgres text.
+func pgSubjectKey(r *AttestationRecord) string {
+	return r.Tenant + "\x1f" + r.ClientID
+}
+
+// pgLockSubjects locks each subject once, in sorted order, so two batches
+// cannot deadlock.
+func pgLockSubjects(x attestationExecer, entries []AttestationRecord) error {
+	keys := make([]string, 0, len(entries))
+	for i := range entries {
+		keys = append(keys, pgSubjectKey(&entries[i]))
+	}
+	slices.Sort(keys)
+	for _, k := range slices.Compact(keys) {
+		if _, err := x.Exec(pgSubjectLock, k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const pgExtendStanding = `UPDATE attestation_log
+	 SET last_seen = $1, rounds = rounds + 1, duration_ms = $2, remote_addr = $3
+	 WHERE id = $4`
+
+const pgInsertRow = `INSERT INTO attestation_log
+	 (timestamp, tenant, client_id, hardware_id, result, duration_ms, pcr14,
+	  details, remote_addr, kernel_hash, last_seen, rounds)
+	 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1)`
+
+// record extends the standing row or inserts a new one.
+func (l *PostgresAttestationLog) record(x attestationExecer, entry AttestationRecord, now time.Time) error {
+	if entry.Timestamp.IsZero() {
+		entry.Timestamp = now
 	}
 
-	_, err := l.db.Exec(
-		`INSERT INTO attestation_log
-		 (timestamp, tenant, client_id, hardware_id, result, duration_ms, pcr14, details, remote_addr, kernel_hash)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-		ts, entry.Tenant, entry.ClientID, entry.HardwareID, entry.Result,
-		entry.DurationMs, entry.PCR14, entry.Details, entry.RemoteAddr,
-		entry.KernelHash,
-	)
+	// reentrant: free when RecordBatch already holds it
+	if _, err := x.Exec(pgSubjectLock, pgSubjectKey(&entry)); err != nil {
+		return err
+	}
+
+	id, standing := attestationStanding(x, pgStandingQuery, entry.Tenant, entry.ClientID)
+	if id != 0 && attestationCollapses(standing, entry, l.window) {
+		_, err := x.Exec(pgExtendStanding, entry.Timestamp, entry.DurationMs,
+			entry.RemoteAddr, id)
+		return err
+	}
+
+	_, err := x.Exec(pgInsertRow, entry.Timestamp, entry.Tenant, entry.ClientID,
+		entry.HardwareID, entry.Result, entry.DurationMs, entry.PCR14,
+		entry.Details, entry.RemoteAddr, entry.KernelHash, entry.Timestamp)
 	return err
 }
 
+// Record records entry in its own transaction under the subject lock.
+func (l *PostgresAttestationLog) Record(entry AttestationRecord) error {
+	tx, err := l.db.Begin()
+	if err != nil {
+		return err
+	}
+	if err := l.record(tx, entry, time.Now().UTC()); err != nil {
+		return rollbackOnErr(tx, err)
+	}
+	return tx.Commit()
+}
+
+// RecordBatch records entries in one transaction; each round sees the ones
+// before it.
 func (l *PostgresAttestationLog) RecordBatch(entries []AttestationRecord) error {
 	if len(entries) == 0 {
 		return nil
 	}
 
-	const cols = 10
-	var sb strings.Builder
-	sb.WriteString(`INSERT INTO attestation_log
-		 (timestamp, tenant, client_id, hardware_id, result, duration_ms, pcr14, details, remote_addr, kernel_hash) VALUES `)
-	args := make([]any, 0, len(entries)*cols)
+	tx, err := l.db.Begin()
+	if err != nil {
+		return err
+	}
+
+	if err := pgLockSubjects(tx, entries); err != nil {
+		return rollbackOnErr(tx, err)
+	}
+
 	now := time.Now().UTC()
 	for i := range entries {
-		ts := entries[i].Timestamp
-		if ts.IsZero() {
-			ts = now
+		if err := l.record(tx, entries[i], now); err != nil {
+			return rollbackOnErr(tx, err)
 		}
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		base := i * cols
-		fmt.Fprintf(&sb, "($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
-			base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8,
-			base+9, base+10)
-		args = append(args, ts, entries[i].Tenant, entries[i].ClientID,
-			entries[i].HardwareID, entries[i].Result, entries[i].DurationMs,
-			entries[i].PCR14, entries[i].Details, entries[i].RemoteAddr,
-			entries[i].KernelHash)
 	}
-
-	_, err := l.db.Exec(sb.String(), args...)
-	return err
+	return tx.Commit()
 }
 
-func (l *PostgresAttestationLog) QueryAttestations(limit int) []AttestationRecord {
-	query := `SELECT id, timestamp, tenant, client_id, hardware_id, result, duration_ms, pcr14, details, remote_addr, kernel_hash
-	          FROM attestation_log ORDER BY id DESC`
-	if limit > 0 {
-		query += " LIMIT $1"
+const pgAttestationSelect = `SELECT id, timestamp, tenant, client_id, hardware_id,
+	 result, duration_ms, pcr14, details, remote_addr, kernel_hash, last_seen, rounds
+	 FROM attestation_log`
+
+// QueryAttestations returns matching rows, newest first. A zero query
+// returns the whole log.
+func (l *PostgresAttestationLog) QueryAttestations(q AttestationQuery) []AttestationRecord {
+	// timestamptz compares instants; the bound goes as UTC
+	where, args := attestationQueryClauses(q, func(n int) string {
+		return "$" + strconv.Itoa(n)
+	}, func(t time.Time) any { return t.UTC() })
+	// #nosec G202 -- constant fragments and placeholders; values are arguments
+	query := pgAttestationSelect + where + " ORDER BY id DESC"
+	if q.Limit > 0 {
+		query += " LIMIT $" + strconv.Itoa(len(args)+1)
+		args = append(args, q.Limit)
 	}
 
-	var rows *sql.Rows
-	var err error
-	if limit > 0 {
-		rows, err = l.db.Query(query, limit)
-	} else {
-		rows, err = l.db.Query(query)
-	}
+	rows, err := l.db.Query(query, args...)
 	if err != nil {
 		return nil
 	}
@@ -474,7 +578,7 @@ func (l *PostgresAttestationLog) QueryAttestations(limit int) []AttestationRecor
 		var e AttestationRecord
 		if err := rows.Scan(&e.ID, &e.Timestamp, &e.Tenant, &e.ClientID, &e.HardwareID,
 			&e.Result, &e.DurationMs, &e.PCR14, &e.Details, &e.RemoteAddr,
-			&e.KernelHash); err == nil {
+			&e.KernelHash, &e.LastSeen, &e.Rounds); err == nil {
 			entries = append(entries, e)
 		}
 	}

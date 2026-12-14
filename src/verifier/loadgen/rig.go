@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Szymon Wilczek
 // LOTA Load Generator - Rig directory
-//
-// Rig directory is the persisted identity of a synthetic fleet:
-// throwaway attestation CA, AIK key pool and generated verifier policy.
-// Setup writes it once; every run reloads it, so the verifier under test keeps
-// trusting the same CA and re-attesting clients keep their baselines across runs
 
 package main
 
@@ -26,7 +21,6 @@ const (
 	rigMetaFile   = "rig.json"
 )
 
-// rigMeta records the setup-time shape so run can default to it
 type rigMeta struct {
 	Version int    `json:"version"`
 	Agents  int    `json:"agents"`
@@ -34,7 +28,6 @@ type rigMeta struct {
 	Tenant  string `json:"tenant,omitempty"`
 }
 
-// writeRig materializes new rig directory
 func writeRig(dir string, agents, keyPool int, tenant string) error {
 	if keyPool <= 0 {
 		keyPool = synth.DefaultKeyPool
@@ -43,6 +36,15 @@ func writeRig(dir string, agents, keyPool int, tenant string) error {
 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create rig directory: %w", err)
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open rig directory: %w", err)
+	}
+	err = d.Chmod(0o700)
+	d.Close()
+	if err != nil {
+		return fmt.Errorf("chmod rig directory: %w", err)
 	}
 
 	ca, err := synth.NewCA()
@@ -53,9 +55,8 @@ func writeRig(dir string, agents, keyPool int, tenant string) error {
 	if err != nil {
 		return err
 	}
-	// fleet only validates the profile and renders the policy here;
-	// certificates are re-issued from the pool on every load
-	fleet, err := synth.NewFleetWithKeys(ca, agents, keys, tenant)
+	// built for the policy only; loadRig issues the certificates again
+	fleet, err := synth.NewFleet(ca, agents, keys, tenant)
 	if err != nil {
 		return err
 	}
@@ -84,15 +85,40 @@ func writeRig(dir string, agents, keyPool int, tenant string) error {
 		{rigMetaFile, append(meta, '\n'), 0o644},
 	}
 	for _, f := range files {
-		if err := os.WriteFile(filepath.Join(dir, f.name), f.data, f.mode); err != nil {
+		path := filepath.Join(dir, f.name)
+		if err := writeRigFile(path, f.data, f.mode); err != nil {
 			return fmt.Errorf("write %s: %w", f.name, err)
 		}
 	}
 	return nil
 }
 
-// loadRig rebuilds the fleet from rig directory
-// agents <= 0 uses the setup-time fleet size
+// writeRigFile writes data to a new file of mode and renames it onto path,
+// so a descriptor still open on the old file never reads the new data.
+func writeRigFile(path string, data []byte, mode os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".rig-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	err = f.Chmod(mode)
+	if err == nil {
+		_, err = f.Write(data)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
+}
+
+// loadRig rebuilds the fleet from dir. agents <= 0 means the setup size,
+// and more than the setup size is an error.
 func loadRig(dir string, agents int) (*synth.Fleet, *rigMeta, error) {
 	metaRaw, err := os.ReadFile(filepath.Join(dir, rigMetaFile))
 	if err != nil {
@@ -131,8 +157,13 @@ func loadRig(dir string, agents int) (*synth.Fleet, *rigMeta, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// LoadKeyPool skips a damaged block, so a short pool is a damaged one
+	if len(keys) != meta.KeyPool {
+		return nil, nil, fmt.Errorf("AIK key pool damaged: %d of %d "+
+			"keys load; re-run setup", len(keys), meta.KeyPool)
+	}
 
-	fleet, err := synth.NewFleetWithKeys(ca, agents, keys, meta.Tenant)
+	fleet, err := synth.NewFleet(ca, agents, keys, meta.Tenant)
 	if err != nil {
 		return nil, nil, err
 	}

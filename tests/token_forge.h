@@ -36,10 +36,16 @@ int forge_token_sha256(EVP_PKEY *key, uint64_t valid_until, uint32_t flags,
 		       const uint8_t nonce[32], uint8_t *tokbuf,
 		       size_t tokbuf_size, size_t *tok_written);
 
-/* Runtime-protect v2: the same token carrying a per-PID image digest */
-int forge_token_v2(EVP_PKEY *key, uint64_t valid_until, uint32_t flags,
-		   const uint8_t nonce[32], uint8_t *tokbuf, size_t tokbuf_size,
-		   size_t *tok_written);
+/* The same token carrying a protected PID and its registry digest */
+int forge_token_protected(EVP_PKEY *key, uint64_t valid_until, uint32_t flags,
+			  const uint8_t nonce[32], uint8_t *tokbuf,
+			  size_t tokbuf_size, size_t *tok_written);
+
+/* The same with @pid_count protected PIDs, 1 to LOTA_TOKEN_MAX_PROTECT_PIDS */
+int forge_token_protected_n(EVP_PKEY *key, uint64_t valid_until, uint32_t flags,
+			    const uint8_t nonce[32], uint32_t pid_count,
+			    uint8_t *tokbuf, size_t tokbuf_size,
+			    size_t *tok_written);
 
 /*
  * The pieces below build a token by hand, for the tests that need one shaped
@@ -55,7 +61,7 @@ uint8_t *forge_tpms_attest_mixed_banks(const uint8_t *extra_data,
 int forge_quote_nonce(uint64_t valid_until, uint32_t flags, uint32_t pcr_mask,
 		      const uint8_t nonce[32], const uint8_t policy_digest[32],
 		      const uint8_t runtime_protect_digest[32],
-		      uint64_t runtime_protect_epoch, uint8_t out[32]);
+		      uint64_t stopped_ms, uint8_t out[32]);
 
 uint8_t *forge_sign(EVP_PKEY *pkey, const EVP_MD *md, const uint8_t *data,
 		    size_t data_len, size_t *sig_len);

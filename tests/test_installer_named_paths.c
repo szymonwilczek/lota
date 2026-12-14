@@ -26,6 +26,9 @@
  * level;
  * --verity-manifest refuses to be combined with it, so that one runs alone,
  * which reaches no further than the missing file either.
+ *
+ * --help names the same default key order the trust stage resolves,
+ * the lota.conf key first, and closes every parenthesis it opens.
  */
 
 #include <stdio.h>
@@ -33,31 +36,12 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "test.h"
 #include "../installer/install.h"
 
 #ifndef LOTA_INSTALL_BIN
 #define LOTA_INSTALL_BIN "build/lota-install"
 #endif
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-55s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
 
 /*
  * Everything the installer wrote, on both streams.
@@ -123,8 +107,6 @@ static void expect_path_named(const char *what, const char *args,
 		FAIL("the run was not refused for the path it was given");
 		return;
 	}
-
-	PASS();
 }
 
 /* A file that is there must not be turned into a refusal */
@@ -145,18 +127,39 @@ static void expect_not_refused(const char *what, const char *args)
 		FAIL("a readable file was refused as a usage error");
 		return;
 	}
+}
 
-	PASS();
+static void expect_help_text(void)
+{
+	char out[65536];
+	int depth = 0;
+	const char *p;
+
+	TEST("--help names lota.conf and closes its parentheses");
+	if (run_installer("--help", out, sizeof(out)) != 0) {
+		FAIL("--help did not exit 0");
+		return;
+	}
+	for (p = out; *p && depth >= 0; p++)
+		depth += (*p == '(') - (*p == ')');
+	if (depth != 0) {
+		FAIL("a parenthesis is left open or closed twice");
+		return;
+	}
+	if (!strstr(out, "policy_pubkey in " PATH_LOTA_CONF)) {
+		FAIL("the default key order leaves out lota.conf");
+		return;
+	}
 }
 
 int main(void)
 {
 	if (access(LOTA_INSTALL_BIN, X_OK) != 0) {
-		printf("SKIP: %s is not built\n", LOTA_INSTALL_BIN);
+		SKIP("%s is not built", LOTA_INSTALL_BIN);
 		return 0;
 	}
 
-	printf("=== lota-install: a named file that is not there ===\n\n");
+	test_begin("installer named paths");
 
 	expect_path_named("--ca-cert names the file it cannot read",
 			  "--status --ca-cert /nonexistent/lota-ca.crt",
@@ -177,6 +180,7 @@ int main(void)
 	expect_not_refused("a readable file is not a usage error",
 			   "--status --ca-cert /etc/hostname");
 
-	printf("\n=== %d/%d passed ===\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	expect_help_text();
+
+	return test_end();
 }

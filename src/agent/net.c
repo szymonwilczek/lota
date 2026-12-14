@@ -2,8 +2,6 @@
 /*
  * LOTA Agent - Network/TLS client implementation
  *
- * Uses OpenSSL for TLS 1.3 communication with verifier.
- *
  * Copyright (C) 2026 Szymon Wilczek
  */
 
@@ -13,8 +11,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
@@ -31,24 +31,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "attestation.h"
+#include "config.h"
 #include "journal.h"
 #include "lota.h"
 
-/* TLS socket I/O timeout */
 #define NET_IO_TIMEOUT_SEC 30
 
-/* Where the kernel publishes SELinux state.
- * Read directly, so the agent needs no libselinux at link time */
+/* read directly: the agent does not link libselinux */
 #define NET_SELINUX_ROOT "/sys/fs/selinux"
-/* The tunable that decides whether the agent's domain may reach the network
- * at all; selinux/README.rst documents it as an operator's switch */
 #define NET_ATTEST_BOOLEAN "lota_network_attest"
 
-/*
- * Wire-format size assertions.
- * Protocol sends these structures as flat byte arrays; any compiler
- * padding would silently break the protocol
- */
 _Static_assert(sizeof(struct verifier_challenge) == 48,
 	       "verifier_challenge must be 48 bytes on wire");
 _Static_assert(sizeof(struct verifier_result) == 24,
@@ -56,11 +49,7 @@ _Static_assert(sizeof(struct verifier_result) == 24,
 
 static int ssl_initialized = 0;
 
-/*
- * Ensure runtime sockets do not alias standard descriptors (0/1/2).
- * Avoids fd confusion if stdio was closed earlier and socket()
- * reused one of those descriptor numbers.
- */
+/* with stdio closed, socket() can hand out 0, 1 or 2 */
 static int normalize_socket_fd(int fd)
 {
 	if (fd < 0)
@@ -91,7 +80,7 @@ int net_transport_error(int ssl_err, int sock_errno)
 	case SSL_ERROR_ZERO_RETURN:
 		return -LOTA_ERR_NET_PEER_CLOSED;
 	case SSL_ERROR_SYSCALL:
-		/* SO_RCVTIMEO/SO_SNDTIMEO expiry arrives as EAGAIN */
+		/* EAGAIN: SO_RCVTIMEO/SO_SNDTIMEO expired */
 		if (sock_errno == EAGAIN || sock_errno == EWOULDBLOCK)
 			return -ETIMEDOUT;
 		if (sock_errno)
@@ -106,15 +95,18 @@ int net_transport_error(int ssl_err, int sock_errno)
 }
 
 /*
- * Wait for SSL socket to become ready using poll().
- * Prevents busy-waiting on SSL_ERROR_WANT_READ/WRITE.
+ * The socket blocks with SO_RCVTIMEO/SO_SNDTIMEO: EAGAIN is their expiry,
+ * which OpenSSL reports as WANT_READ or WANT_WRITE.
+ * Other wants, such as a signal, wait here for the socket.
  */
-static int ssl_wait(SSL *ssl, int event)
+static int ssl_wait(SSL *ssl, int event, int sock_errno)
 {
 	int fd = SSL_get_fd(ssl);
 	struct pollfd pfd;
 	int ret;
 
+	if (sock_errno == EAGAIN || sock_errno == EWOULDBLOCK)
+		return -ETIMEDOUT;
 	if (fd < 0)
 		return -EINVAL;
 
@@ -129,7 +121,6 @@ static int ssl_wait(SSL *ssl, int event)
 	else
 		return -EINVAL;
 
-	/* wait with timeout */
 	ret = poll(&pfd, 1, NET_IO_TIMEOUT_SEC * 1000);
 	if (ret == 0)
 		return -ETIMEDOUT;
@@ -199,18 +190,13 @@ int net_context_init(struct net_context *ctx, const char *server, int port,
 	SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_3_VERSION);
 
 	if (skip_verify) {
-		/*
-		 * INSECURE: Skip all certificate verification.
-		 * This makes the connection vulnerable to MITM attacks.
-		 * Intended only for development/testing with self-signed certs
-		 * when the CA certificate is not available.
-		 */
 		lota_warn(
 			"TLS certificate verification DISABLED (--no-verify-tls)");
 		lota_warn("Connection is vulnerable to MITM attacks!");
 		lota_warn("Do NOT use in production.");
 		SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
 	} else if (ca_cert_path) {
+		snprintf(ctx->anchor, sizeof(ctx->anchor), "%s", ca_cert_path);
 		/* pinned anchor: a CA or the listener's own certificate */
 		if (SSL_CTX_load_verify_locations(ssl_ctx, ca_cert_path,
 						  NULL) != 1) {
@@ -227,11 +213,6 @@ int net_context_init(struct net_context *ctx, const char *server, int port,
 					    X509_V_FLAG_PARTIAL_CHAIN);
 		SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER, NULL);
 	} else {
-		/*
-		 * No custom CA - use system default certificate store.
-		 * This verifies the verifier's certificate against trusted
-		 * system CAs.
-		 */
 		if (SSL_CTX_set_default_verify_paths(ssl_ctx) != 1) {
 			lota_err("Failed to load system CA certificates. "
 				 "Use --ca-cert to specify verifier's CA "
@@ -275,7 +256,6 @@ int net_connect(struct net_context *ctx)
 	if (ctx->connected)
 		return 0;
 
-	/* resolve server address */
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
@@ -315,8 +295,7 @@ int net_connect(struct net_context *ctx)
 		ret = connect(sock, rp->ai_addr, rp->ai_addrlen);
 		last_errno = errno;
 		if (ret == 0) {
-			/* immediate success */
-			fcntl(sock, F_SETFL, flags); /* restore blocking */
+			fcntl(sock, F_SETFL, flags);
 			break;
 		}
 
@@ -339,7 +318,6 @@ int net_connect(struct net_context *ctx)
 					    err != 0)
 						last_errno = err;
 					if (err == 0) {
-						/* connected successfully */
 						close(epfd);
 						fcntl(sock, F_SETFL,
 						      flags); /* restore
@@ -363,11 +341,7 @@ int net_connect(struct net_context *ctx)
 		const char *cause = net_connect_refusal_hint(
 			last_errno, ctx->server_port, NULL, hint, sizeof(hint));
 
-		/*
-		 * Caller renders the errno, which for a refusal by the policy
-		 * is "Permission denied" against a server that is running.
-		 * Say the rest here, where the port is known.
-		 */
+		/* the caller prints only the errno; the port is known here */
 		if (cause)
 			lota_err("Cannot reach %s:%d. %s", ctx->server_addr,
 				 ctx->server_port, cause);
@@ -383,6 +357,12 @@ int net_connect(struct net_context *ctx)
 		setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	}
 
+	{
+		int one = 1;
+
+		setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	}
+
 	ssl = SSL_new(ctx->ssl_ctx);
 	if (!ssl) {
 		close(sock);
@@ -393,12 +373,13 @@ int net_connect(struct net_context *ctx)
 	SSL_set_fd(ssl, sock);
 	SSL_set_tlsext_host_name(ssl, ctx->server_addr);
 
-	/*
-	 * Hostname verification: ensure the certificate CN or SAN matches
-	 * the server that is intended to connect to.
-	 */
 	if (!ctx->skip_verify) {
-		if (SSL_set1_host(ssl, ctx->server_addr) != 1) {
+		X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+		const char *addr = ctx->server_addr;
+
+		/* an IP literal matches IP SANs only */
+		if (X509_VERIFY_PARAM_set1_ip_asc(param, addr) != 1 &&
+		    X509_VERIFY_PARAM_set1_host(param, addr, 0) != 1) {
 			lota_err("Failed to set hostname verification for: %s",
 				 ctx->server_addr);
 			SSL_free(ssl);
@@ -408,11 +389,27 @@ int net_connect(struct net_context *ctx)
 		}
 	}
 
-	/* TLS handshake */
 	ret = SSL_connect(ssl);
 	if (ret != 1) {
 		int ssl_err = SSL_get_error(ssl, ret);
 		unsigned long err_code = ERR_peek_last_error();
+		long verify_result = ctx->skip_verify ?
+					     X509_V_OK :
+					     SSL_get_verify_result(ssl);
+
+		if (verify_result != X509_V_OK) {
+			lota_err("TLS certificate verification failed for "
+				 "%s:%d against %s: %s (code %ld)",
+				 ctx->server_addr, ctx->server_port,
+				 ctx->anchor[0] ? ctx->anchor :
+						  "the system trust store",
+				 X509_verify_cert_error_string(verify_result),
+				 verify_result);
+			SSL_free(ssl);
+			close(sock);
+			ctx->socket_fd = -1;
+			return -LOTA_ERR_NET_TLS_CERT;
+		}
 
 		if (ssl_err == SSL_ERROR_SSL) {
 			lota_err("TLS handshake failed: %s",
@@ -446,25 +443,7 @@ int net_connect(struct net_context *ctx)
 		}
 	}
 
-	/*
-	 * Post-handshake certificate verification.
-	 */
 	if (!ctx->skip_verify) {
-		long verify_result = SSL_get_verify_result(ssl);
-		if (verify_result != X509_V_OK) {
-			lota_err("TLS certificate verification failed: %s "
-				 "(code %ld). "
-				 "Use --ca-cert or --no-verify-tls for testing",
-				 X509_verify_cert_error_string(verify_result),
-				 verify_result);
-			SSL_shutdown(ssl);
-			SSL_free(ssl);
-			close(sock);
-			ctx->socket_fd = -1;
-			return -LOTA_ERR_NET_TLS_CERT;
-		}
-
-		/* verify server presented a certificate */
 		X509 *peer_cert = SSL_get1_peer_certificate(ssl);
 		if (!peer_cert) {
 			lota_err("Verifier did not present a TLS certificate");
@@ -477,10 +456,6 @@ int net_connect(struct net_context *ctx)
 		X509_free(peer_cert);
 	}
 
-	/*
-	 * Certificate pinning: compute SHA-256 fingerprint of the server's
-	 * DER-encoded certificate and compare against the expected pin.
-	 */
 	if (ctx->has_pin) {
 		X509 *peer_cert = SSL_get1_peer_certificate(ssl);
 		if (!peer_cert) {
@@ -510,10 +485,6 @@ int net_connect(struct net_context *ctx)
 		}
 		X509_free(peer_cert);
 
-		/*
-		 * Constant-time comparison to prevent timing side-channels.
-		 * CRYPTO_memcmp returns 0 on match.
-		 */
 		if (CRYPTO_memcmp(digest, ctx->pin_sha256,
 				  LOTA_PIN_SHA256_LEN) != 0) {
 			{
@@ -581,7 +552,8 @@ int net_recv_challenge(struct net_context *ctx,
 			int ssl_err = SSL_get_error(ctx->ssl, ret);
 			if (ssl_err == SSL_ERROR_WANT_READ ||
 			    ssl_err == SSL_ERROR_WANT_WRITE) {
-				int wait_ret = ssl_wait(ctx->ssl, ssl_err);
+				int wait_ret =
+					ssl_wait(ctx->ssl, ssl_err, errno);
 				if (wait_ret < 0)
 					return wait_ret;
 				continue;
@@ -591,7 +563,6 @@ int net_recv_challenge(struct net_context *ctx,
 		total += ret;
 	}
 
-	/* challenge parsing (little-endian wire format) */
 	memcpy(&challenge->magic, buf + 0, 4);
 	memcpy(&challenge->version, buf + 4, 4);
 	memcpy(challenge->nonce, buf + 8, 32);
@@ -626,7 +597,8 @@ int net_send_report(struct net_context *ctx, const void *report,
 			int ssl_err = SSL_get_error(ctx->ssl, ret);
 			if (ssl_err == SSL_ERROR_WANT_READ ||
 			    ssl_err == SSL_ERROR_WANT_WRITE) {
-				int wait_ret = ssl_wait(ctx->ssl, ssl_err);
+				int wait_ret =
+					ssl_wait(ctx->ssl, ssl_err, errno);
 				if (wait_ret < 0)
 					return wait_ret;
 				continue;
@@ -654,7 +626,8 @@ int net_recv_result(struct net_context *ctx, struct verifier_result *result)
 			int ssl_err = SSL_get_error(ctx->ssl, ret);
 			if (ssl_err == SSL_ERROR_WANT_READ ||
 			    ssl_err == SSL_ERROR_WANT_WRITE) {
-				int wait_ret = ssl_wait(ctx->ssl, ssl_err);
+				int wait_ret =
+					ssl_wait(ctx->ssl, ssl_err, errno);
 				if (wait_ret < 0)
 					return wait_ret;
 				continue;
@@ -664,7 +637,6 @@ int net_recv_result(struct net_context *ctx, struct verifier_result *result)
 		total += ret;
 	}
 
-	/* result parsing (little-endian wire format) */
 	memcpy(&result->magic, buf + 0, 4);
 	memcpy(&result->version, buf + 4, 4);
 	memcpy(&result->result, buf + 8, 4);
@@ -700,7 +672,8 @@ int net_write_all(struct net_context *ctx, const void *buf, size_t len)
 			int ssl_err = SSL_get_error(ctx->ssl, ret);
 			if (ssl_err == SSL_ERROR_WANT_READ ||
 			    ssl_err == SSL_ERROR_WANT_WRITE) {
-				int wait_ret = ssl_wait(ctx->ssl, ssl_err);
+				int wait_ret =
+					ssl_wait(ctx->ssl, ssl_err, errno);
 				if (wait_ret < 0)
 					return wait_ret;
 				continue;
@@ -729,7 +702,8 @@ int net_read_full(struct net_context *ctx, void *buf, size_t len)
 			int ssl_err = SSL_get_error(ctx->ssl, ret);
 			if (ssl_err == SSL_ERROR_WANT_READ ||
 			    ssl_err == SSL_ERROR_WANT_WRITE) {
-				int wait_ret = ssl_wait(ctx->ssl, ssl_err);
+				int wait_ret =
+					ssl_wait(ctx->ssl, ssl_err, errno);
 				if (wait_ret < 0)
 					return wait_ret;
 				continue;
@@ -742,42 +716,7 @@ int net_read_full(struct net_context *ctx, void *buf, size_t len)
 	return 0;
 }
 
-int net_attest(struct net_context *ctx, build_report_fn build_report,
-	       void *user_data, struct verifier_result *result)
-{
-	struct verifier_challenge challenge;
-	void *report = NULL;
-	size_t report_size = 0;
-	int ret;
-
-	if (!ctx || !build_report || !result)
-		return -EINVAL;
-
-	ret = net_connect(ctx);
-	if (ret < 0)
-		return ret;
-
-	ret = net_recv_challenge(ctx, &challenge);
-	if (ret < 0)
-		goto out;
-
-	ret = build_report(&challenge, &report, &report_size, user_data);
-	if (ret < 0)
-		goto out;
-
-	ret = net_send_report(ctx, report, report_size);
-	if (ret < 0)
-		goto out;
-
-	ret = net_recv_result(ctx, result);
-
-out:
-	free(report);
-	net_disconnect(ctx);
-	return ret;
-}
-
-/* First byte of a selinuxfs node under @root, or -1 when it cannot be read */
+/* 0 or 1 from the first byte of a selinuxfs node, or -1 */
 static int selinux_node_state(const char *root, const char *rel)
 {
 	char path[256], state[8];
@@ -812,45 +751,33 @@ const char *net_connect_refusal_hint(int err, int port,
 	if (port <= 0 || port > 65535)
 		return NULL;
 
-	/*
-	 * Read the state.
-	 * Where SELinux is absent or permissive the denial did not happen,
-	 * so this EACCES came from somewhere else and the port label is
-	 * the wrong thing to name.
-	 */
+	/* absent or permissive: this EACCES came from somewhere else */
 	if (selinux_node_state(root, "enforce") != 1)
 		return NULL;
 
-	/*
-	 * Name only the cause that was read. The node holds "<active> <pending>";
-	 * without the module there is no node and either applies.
-	 */
+	/* "<active> <pending>"; no node without the module, so either rule */
 	tunable = selinux_node_state(root, "booleans/" NET_ATTEST_BOOLEAN);
 
 	if (tunable == 0)
 		n = snprintf(buf, cap,
 			     "SELinux is enforcing and the " NET_ATTEST_BOOLEAN
 			     " boolean is off, which is "
-			     "what refuses this connect; the policy dontaudits "
-			     "it, so no AVC is logged anywhere. Labelling the "
-			     "port changes nothing while the boolean is off -- "
+			     "what refuses this connect. Labelling the port "
+			     "changes nothing while the boolean is off -- "
 			     "semanage would answer 'already defined' and exit "
 			     "0. Turn it back on:\n"
 			     "  sudo setsebool -P " NET_ATTEST_BOOLEAN " on");
 	else if (tunable == 1)
 		n = snprintf(buf, cap,
 			     "SELinux is enforcing and TCP port %d carries no "
-			     "LOTA label, which is what refuses this connect; "
-			     "the policy dontaudits it, so no AVC is logged "
-			     "anywhere. Label the port and the next round goes "
-			     "through:\n"
+			     "LOTA label, which is what refuses this connect. "
+			     "Label the port and the next round goes through:\n"
 			     "  sudo semanage port -a -t lota_port_t -p tcp %d",
 			     port, port);
 	else
 		n = snprintf(buf, cap,
-			     "SELinux is enforcing and refused this connect; "
-			     "the policy dontaudits it, so no AVC is logged "
-			     "anywhere. Two rules refuse it and this host "
+			     "SELinux is enforcing and refused this connect. "
+			     "Two rules refuse it and this host "
 			     "cannot read which one did: TCP port %d carrying "
 			     "no LOTA label, and the " NET_ATTEST_BOOLEAN
 			     " boolean being off.\n"
@@ -902,15 +829,14 @@ const char *net_result_str(uint32_t result)
 		       "re-anchored";
 	case VERIFY_REVOKED:
 		return "FAIL - This host's attestation key was revoked by the "
-		       "publisher's administrator; re-enrollment is their "
-		       "decision, not this machine's";
+		       "publisher's administrator, who decides on "
+		       "re-enrollment";
 	case VERIFY_BANNED:
 		return "FAIL - This machine is banned by the publisher's "
 		       "administrator; nothing on it changes that answer";
 	case VERIFY_INTERNAL_ERROR:
 		return "FAIL - Verifier internal error";
 	case VERIFY_POLICY_REQUIREMENT:
-		/* unclassified requirement, e.g. an unenrolled firmware baseline */
 		return "FAIL - This host does not meet a requirement the "
 		       "publisher's policy states about it, and the verdict "
 		       "does not say which. The requirements this agent knows "
@@ -935,12 +861,15 @@ const char *net_result_str(uint32_t result)
 		       "enforcement. Boot with module.sig_enforce=1, or a "
 		       "kernel built with CONFIG_MODULE_SIG_FORCE";
 	case VERIFY_ENFORCE_REQUIRED:
-		return "FAIL - The LOTA LSM is loaded on this host but is not "
-		       "enforcing, and the publisher's policy requires it to "
-		       "be. Set enforce = true in /etc/lota/agent.conf and "
-		       "restart lota-agent";
+		return "FAIL - The LOTA enforcement daemon is not enforcing "
+		       "on this host, and the publisher's policy requires it "
+		       "to. Set mode = enforce in " LOTA_CONFIG_DEFAULT_PATH
+		       ", keep lota-agent.service enabled, and reboot: "
+		       "stopping the agent spends this boot's attestation";
 	case VERIFY_IMA_APPRAISAL_REQUIRED:
-		return "FAIL - This host's kernel appraises no executable and "
+		return "FAIL - This host could not show that its kernel "
+		       "appraises executables (appraisal in enforce mode and "
+		       "an appraise rule on BPRM_CHECK or without func=), and "
 		       "the publisher's policy requires IMA appraisal. It is "
 		       "a boot-time policy and a signed filesystem: see the "
 		       "publisher's bring-up instructions before turning it "
@@ -963,7 +892,7 @@ const char *net_result_str(uint32_t result)
 		       "certificate, so the publisher has nothing to identify "
 		       "it by. The enrolment did not finish or its "
 		       "certificate is not on disk. Run lota-agent --reenroll "
-		       "--ca-cert <their anchor>";
+		       "--publisher <their ID>";
 	case VERIFY_CERTIFICATE_VALIDITY:
 		return "FAIL - This host's attestation certificate is outside "
 		       "the window it is valid in. Either it has expired, "
@@ -971,14 +900,34 @@ const char *net_result_str(uint32_t result)
 		       "like, or this machine's clock is behind the "
 		       "publisher's and the certificate is not valid yet. The "
 		       "quote itself is not in question. Check the clock, then "
-		       "run lota-agent --reenroll --ca-cert <their anchor>";
+		       "run lota-agent --reenroll --publisher <their ID>";
 	case VERIFY_IDENTITY_FAIL:
 		return "FAIL - The certificate this host presented does not "
 		       "certify the key it signed with, so the publisher "
 		       "cannot tell which machine this is. A TPM clear leaves "
-		       "exactly this. Run lota-agent --reenroll --ca-cert "
-		       "<their anchor>";
+		       "exactly this. Run lota-agent --reenroll --publisher "
+		       "<their ID>";
 	default:
 		return "FAIL - Unknown error";
 	}
+}
+
+const char *net_verdict_str(uint32_t result, uint32_t report_flags)
+{
+	if (result != VERIFY_ENFORCE_REQUIRED)
+		return net_result_str(result);
+
+	/* BPF_ACTIVE is the daemon's answer that its LSM is loaded */
+	if (report_flags & LOTA_REPORT_FLAG_BPF_ACTIVE)
+		return "FAIL - The LOTA LSM is loaded on this host but is not "
+		       "enforcing, and the publisher's policy requires it to "
+		       "be. Set mode = enforce in " LOTA_CONFIG_DEFAULT_PATH
+		       " and reboot: stopping the agent spends this boot's "
+		       "attestation, so a restart does not bring it back";
+
+	return "FAIL - The LOTA enforcement daemon is not running on this "
+	       "host, or runs without its LSM, and the publisher's policy "
+	       "requires enforcement. Its journal (journalctl -u "
+	       "lota-agent) says why. Keep lota-agent.service enabled, set "
+	       "mode = enforce in " LOTA_CONFIG_DEFAULT_PATH ", and reboot";
 }

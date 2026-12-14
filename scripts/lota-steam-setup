@@ -3,14 +3,9 @@
 #
 # lota-steam-setup -- Configure Steam for LOTA integration
 #
-# Sets up the LOTA agent socket to be accessible from inside
-# Steam Runtime pressure-vessel containers (soldier, sniper, etc.)
-# and configures the LD_PRELOAD hook for automatic loading.
-#
-# What this script does:
-#   1. Creates $XDG_RUNTIME_DIR/lota/ with correct permissions
-#   2. Verifies the LOTA agent is reachable from the container path
-#   3. Prints Steam launch option instructions
+# Checks that the LOTA agent and the hook library are in place for
+# Steam Runtime pressure-vessel containers (soldier, sniper, etc.),
+# creates $XDG_RUNTIME_DIR/lota/ and prints the Steam launch options.
 #
 # Usage:
 #   lota-steam-setup             Run setup checks
@@ -23,11 +18,13 @@ set -euo pipefail
 
 LOTA_GROUP="lota"
 SOCKET_NAME="lota.sock"
-PRIMARY_SOCKET="/run/lota/${SOCKET_NAME}"
+PRIMARY_SOCKET="${LOTA_AGENT_SOCKET:-/run/lota/${SOCKET_NAME}}"
 HOOK_LIB="liblota_wine_hook.so"
+# the soname check_hook_library() found; the package ships no bare .so
+HOOK_PRELOAD=""
 # Mirrors LOTA_HOOK_TOKEN_DIR_NAME in include/lota_wine_hook.h
 HOOK_TOKEN_DIR_NAME="lota-hook"
-LOTA_CONF="/etc/lota/lota.conf"
+LOTA_CONF="${LOTA_CONF:-/etc/lota/lota.conf}"
 
 if [[ -t 1 ]]; then
     RED='\033[0;31m'
@@ -72,8 +69,8 @@ Options:
                               when that user logs in. The agent reads
                               the setting at startup, so it takes
                               effect at the next boot. Supersedes the
-                              drop-in on multi-user hosts. Requires
-                              root.
+                              drop-in on multi-user hosts, and is
+                              refused beside it. Requires root.
   --help                      Show this help message
 
 Environment:
@@ -81,9 +78,12 @@ Environment:
                     session sets it; an account without one has no
                     container socket and no token directory, which
                     the checks that read it report as such.
+  LOTA_AGENT_SOCKET The agent's socket to check (default
+                    /run/lota/lota.sock).
   LOTA_SETUP_DROPIN_DIR
-                    Write the --install-systemd-dropin file under this
-                    directory instead of /etc/systemd/system. For
+                    Directory for the --install-systemd-dropin file
+                    (default
+                    /etc/systemd/system/lota-agent.service.d). For
                     package staging and tests: no systemd on this host
                     is configured, so root is not required either.
 EOF
@@ -108,13 +108,23 @@ check_xdg_runtime_dir() {
 
 check_agent_running() {
     if [[ -S "$PRIMARY_SOCKET" ]]; then
-        ok "LOTA agent socket: $PRIMARY_SOCKET"
-        return 0
+        if [[ -r "$PRIMARY_SOCKET" && -w "$PRIMARY_SOCKET" ]]; then
+            ok "LOTA agent socket: $PRIMARY_SOCKET"
+            return 0
+        fi
+
+        warn "LOTA agent socket exists but this account cannot open it: $PRIMARY_SOCKET"
+        echo "  It is handed to the '$LOTA_GROUP' group:"
+        ls -l "$PRIMARY_SOCKET" 2>/dev/null | sed 's/^/    /'
+        echo "  Check that this user is in the '$LOTA_GROUP' group."
+        return 1
     fi
 
     warn "LOTA agent socket not found at $PRIMARY_SOCKET"
-    echo "  The agent may not be running.  Start it with:"
-    echo "    sudo lota-agent --daemon"
+    echo "  The agent is not running.  It runs under systemd, so do not"
+    echo "  start it by hand; the installer finds out why and says what"
+    echo "  brings it back (after a pause, that is a reboot):"
+    echo "    sudo lota-install"
     return 1
 }
 
@@ -141,28 +151,51 @@ check_lota_group() {
 }
 
 check_hook_library() {
-    local found=""
+    local found="" found32=""
 
-    for candidate in \
-        /usr/lib64/${HOOK_LIB} \
-        /usr/lib/${HOOK_LIB} \
-        /usr/local/lib64/${HOOK_LIB} \
-        /usr/local/lib/${HOOK_LIB}; do
-        if [[ -f "$candidate" ]]; then
-            found="$candidate"
-            break
-        fi
+    for dir in /usr/lib64 /usr/local/lib64; do
+        for candidate in "$dir"/${HOOK_LIB}.[0-9]*; do
+            if [[ -f "$candidate" ]]; then
+                found="$candidate"
+                break 2
+            fi
+        done
     done
 
-    if [[ -n "$found" ]]; then
-        ok "Hook library found: $found"
-    else
-        warn "Hook library ($HOOK_LIB) not found in standard paths"
-        echo "  Install with: sudo make install"
+    for dir in /usr/lib /usr/local/lib; do
+        for candidate in "$dir"/${HOOK_LIB}.[0-9]*; do
+            if [[ -f "$candidate" ]]; then
+                found32="$candidate"
+                break 2
+            fi
+        done
+    done
+
+    if [[ -z "$found" && -z "$found32" ]]; then
+        warn "Hook library ($HOOK_LIB.*) not found in standard paths"
+        echo "  It ships in lota-sdk, which lota-agent pulls in."
+        return
     fi
+    HOOK_PRELOAD=$(basename "${found:-$found32}")
+
+    if [[ -n "$found" && -n "$found32" ]]; then
+        ok "Hook library found, both kinds: $found and $found32"
+        return
+    fi
+
+    ok "Hook library found: ${found:-$found32}"
+    warn "Only one kind of it is installed, so Steam will log a complaint"
+    echo "  Steam starts a game through several small programs of its own,"
+    echo "  and not all of them are the same kind of program. Each is handed"
+    echo "  the same LOTA library to load, and the ones that cannot read this"
+    echo "  copy say so in the log. The game still runs and LOTA still works."
+    echo "  Installing the missing copy stops the message:"
+    echo "    sudo dnf install lota-sdk"
+    echo "  If that is already installed, the package was built without its"
+    echo "  32-bit half; a build from source needs glibc-devel.i686 and"
+    echo "  libatomic.i686."
 }
 
-# no login session, no XDG_RUNTIME_DIR: report it, never expand it bare (set -u)
 no_session_runtime_dir() {
     warn "$1: this account has no session runtime directory"
     echo "  XDG_RUNTIME_DIR is unset, so there is no /run/user/<uid> to use."
@@ -190,7 +223,6 @@ setup_container_socket_dir() {
     mkdir -p "$dir"
     chmod 0750 "$dir"
 
-    # set group if possible
     if getent group "$LOTA_GROUP" >/dev/null 2>&1; then
         chgrp "$LOTA_GROUP" "$dir" 2>/dev/null || true
     fi
@@ -208,9 +240,17 @@ check_container_socket() {
 
     container_socket="${XDG_RUNTIME_DIR}/lota/${SOCKET_NAME}"
 
+    # a directory this user cannot enter hides the socket: it may not be missing
+    if [[ -d "${container_socket%/*}" && ! -x "${container_socket%/*}" ]]; then
+        warn "Cannot look inside ${container_socket%/*}, so the container socket cannot be checked"
+        echo "  It is handed to the '$LOTA_GROUP' group:"
+        ls -ld "${container_socket%/*}" 2>/dev/null | sed 's/^/    /'
+        echo "  Check that this user is in the '$LOTA_GROUP' group, then log"
+        echo "  out and back in."
+        return 1
+    fi
+
     if [[ -S "$container_socket" ]]; then
-        # a socket this user cannot open is not a working one,
-        # and it looks identical to a working one from the outside
         if [[ -r "$container_socket" && -w "$container_socket" ]]; then
             ok "Container socket: $container_socket"
             return 0
@@ -235,12 +275,6 @@ check_container_socket() {
     return 1
 }
 
-# check_hook_token_dir: the hook writes its status and token into a directory
-# of the player's own -- $XDG_RUNTIME_DIR/lota-hook -- and refuses one owned by
-# anybody else, because those files carry a signed token.
-# It creates the directory itself at first launch; what this check catches is
-# a leftover the player cannot use, which is the case that reads as
-# "the hook does nothing".
 check_hook_token_dir() {
     local dir
 
@@ -283,56 +317,49 @@ register_uid=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-    --verify)
-        verify_only=true
-        shift
-        ;;
-    --install-systemd-dropin)
-        install_dropin=true
-        shift
-        ;;
-    --register-uid)
-        register_uid=true
-        shift
-        ;;
-    --help | -h)
-        usage
-        exit 0
-        ;;
-    *)
-        echo "Unknown option: $1" >&2
-        usage >&2
-        exit 1
-        ;;
+        --verify)
+            verify_only=true
+            shift
+            ;;
+        --install-systemd-dropin)
+            install_dropin=true
+            shift
+            ;;
+        --register-uid)
+            register_uid=true
+            shift
+            ;;
+        --help | -h)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 1
+            ;;
     esac
 done
 
-# install_systemd_dropin: lays down the XDG_RUNTIME_DIR override for
-# lota-agent.service so the agent's container-aware secondary
-# listener is created on boot under the operator's /run/user/<uid>.
-# Single-valued by design; multi-user hosts have to pick the user
-# that drives Steam.
+if $install_dropin && $register_uid; then
+    fail "--install-systemd-dropin and --register-uid are alternatives; --register-uid supersedes the drop-in"
+    exit 1
+fi
+
 install_systemd_dropin() {
     local uid dropin_dir dropin redirected=false
 
-    # LOTA_SETUP_DROPIN_DIR moves the drop-in somewhere the caller already
-    # owns: a package staging root, or a test.
-    # Nothing on this host's systemd is being configured then, so the verb
-    # neither asks for root nor reloads anything.
     dropin_dir="/etc/systemd/system/lota-agent.service.d"
     if [[ -n "${LOTA_SETUP_DROPIN_DIR:-}" ]]; then
         dropin_dir="$LOTA_SETUP_DROPIN_DIR"
         redirected=true
     fi
 
-    # Need root to write under /etc/systemd/system. The operator UID
-    # is recovered from $SUDO_UID (sudo sets it) so the drop-in
-    # cannot accidentally pin XDG_RUNTIME_DIR to /run/user/0 when
-    # the caller forgot to wrap with sudo from their own session.
     if ! $redirected && [[ $EUID -ne 0 ]]; then
         fail "--install-systemd-dropin must run as root (try: sudo $(basename "$0") --install-systemd-dropin)"
         return 1
     fi
+    # $SUDO_UID, so the drop-in does not pin XDG_RUNTIME_DIR to /run/user/0
     if [[ -z "${SUDO_UID:-}" ]]; then
         fail "could not determine the operator UID"
         fail "invoke as: sudo $(basename "$0") --install-systemd-dropin"
@@ -342,10 +369,10 @@ install_systemd_dropin() {
 
     uid="$SUDO_UID"
     case "$uid" in
-    '' | *[!0-9]*)
-        fail "SUDO_UID=${SUDO_UID} is not a positive integer"
-        return 1
-        ;;
+        '' | *[!0-9]*)
+            fail "SUDO_UID=${SUDO_UID} is not a positive integer"
+            return 1
+            ;;
     esac
     if [[ "$uid" -eq 0 ]]; then
         fail "SUDO_UID=0; rerun from a non-root login shell"
@@ -354,20 +381,15 @@ install_systemd_dropin() {
 
     dropin="${dropin_dir}/10-xdg-runtime.conf"
 
-    # The listener is built once, when the agent starts, so this drop-in
-    # reaches a running host at its next boot. Say so before writing it:
-    # the alternative is restarting the agent, and lota-agent.socket
-    # Triggers= the service while the service Requires= the socket,
-    # so a socket restart runs ExecStop=lota-agent --shutdown and spends
-    # the boot's PCR 14 commitment -- which stops the host attesting until
-    # it reboots anyway.
-    # --verify tells operators not to do it; this verb is not the exception.
     info "This takes effect at the next boot. The running agent keeps"
     info "serving titles unchanged until then, and nothing here stops it."
 
     info "Installing drop-in: ${dropin}"
-    mkdir -p "$dropin_dir"
-    cat >"$dropin" <<EOF
+    mkdir -p "$dropin_dir" || {
+        fail "cannot create ${dropin_dir}"
+        return 1
+    }
+    cat >"$dropin" <<EOF || {
 # SPDX-License-Identifier: MIT
 # Generated by lota-steam-setup --install-systemd-dropin.
 # See systemd/lota-agent.service.d/10-xdg-runtime.conf.example
@@ -376,11 +398,18 @@ install_systemd_dropin() {
 [Service]
 Environment=XDG_RUNTIME_DIR=/run/user/${uid}
 EOF
-    chmod 0644 "$dropin"
+        fail "cannot write ${dropin}"
+        return 1
+    }
+    chmod 0644 "$dropin" || {
+        fail "cannot make ${dropin} readable to systemd"
+        return 1
+    }
 
-    # Keeps systemd's view of the unit current for its next start.
-    # It does not touch the running service, which is the point.
-    $redirected || systemctl daemon-reload
+    if ! $redirected && ! systemctl daemon-reload; then
+        fail "systemctl daemon-reload failed; run it before the reboot"
+        return 1
+    fi
     ok "drop-in installed for uid=${uid}; reboot to create the listener"
 }
 
@@ -395,14 +424,8 @@ if $install_dropin; then
     exit 0
 fi
 
-# register_container_listener_uid: appends container_listener_uid =
-# $SUDO_UID to /etc/lota/lota.conf so the agent creates an extra
-# /run/user/<uid>/lota/lota.sock listener for every configured
-# operator. Multi-user superset of --install-systemd-dropin: the
-# config knob accepts up to LOTA_CONFIG_MAX_CONTAINER_LISTENERS
-# entries, while the drop-in can only pin one XDG_RUNTIME_DIR.
 register_container_listener_uid() {
-    local uid line backup
+    local uid line backup created=false
 
     if [[ $EUID -ne 0 ]]; then
         fail "--register-uid must run as root (try: sudo $(basename "$0") --register-uid)"
@@ -417,19 +440,24 @@ register_container_listener_uid() {
 
     uid="$SUDO_UID"
     case "$uid" in
-    '' | *[!0-9]*)
-        fail "SUDO_UID=${SUDO_UID} is not a positive integer"
-        return 1
-        ;;
+        '' | *[!0-9]*)
+            fail "SUDO_UID=${SUDO_UID} is not a positive integer"
+            return 1
+            ;;
     esac
     if [[ "$uid" -eq 0 ]]; then
         fail "SUDO_UID=0; rerun from a non-root login shell"
         return 1
     fi
 
-    if [[ ! -f "$LOTA_CONF" ]]; then
-        fail "$LOTA_CONF does not exist; install LOTA before --register-uid"
+    # The package ships the directory, not the file.
+    if [[ ! -d "$(dirname -- "$LOTA_CONF")" ]]; then
+        fail "$(dirname -- "$LOTA_CONF") does not exist; install LOTA before --register-uid"
         return 1
+    fi
+    if [[ ! -e "$LOTA_CONF" ]]; then
+        created=true
+        (umask 022 && : >"$LOTA_CONF")
     fi
 
     line="container_listener_uid = ${uid}"
@@ -438,21 +466,15 @@ register_container_listener_uid() {
         return 0
     fi
 
-    # The listener is built once, when the agent starts, so this change
-    # reaches a running host at its next boot.
-    # Say so before touching the file: the alternative is stopping the agent,
-    # and that spends the boot's PCR 14 commitment, which stops the host
-    # attesting until it reboots anyway.
     info "This takes effect at the next boot. The running agent keeps"
     info "serving titles unchanged until then, and nothing here stops it."
 
     backup="${LOTA_CONF}.lota-steam-setup.bak"
     cp -p -- "$LOTA_CONF" "$backup"
 
-    # container_listener_uid is a global key, and the grammar is sectioned:
-    # everything after the first [profile "..."] header belongs to that profile.
-    # Appending would land it inside the last profile and the whole file would
-    # stop parsing at the next boot, on a host that looks healthy until then.
+    # container_listener_uid is a top-level key: a key after a [profile "..."]
+    # header belongs to that profile, and a top-level key there stops the file
+    # parsing.
     info "Writing '${line}' to ${LOTA_CONF}"
     if grep -Eq '^[[:space:]]*\[profile' "$LOTA_CONF"; then
         awk -v line="$line" '
@@ -466,15 +488,15 @@ register_container_listener_uid() {
         ' "$backup" >"$LOTA_CONF"
     else
         printf '\n# Added by lota-steam-setup --register-uid\n%s\n' \
-            "$line" >>"$LOTA_CONF"
+               "$line" >>"$LOTA_CONF"
     fi
 
-    # Read back what was written.
-    # A writer that leaves an unloadable config must not report success:
-    # the running agent has already read its copy, so the damage would stay
-    # invisible until the host failed to bring the agent up at the next boot.
     if ! lota-agent --dump-config --config "$LOTA_CONF" >/dev/null 2>&1; then
-        cp -p -- "$backup" "$LOTA_CONF"
+        if $created; then
+            rm -f -- "$LOTA_CONF" "$backup"
+        else
+            cp -p -- "$backup" "$LOTA_CONF"
+        fi
         fail "the resulting ${LOTA_CONF} does not parse; restored the original"
         fail "nothing was changed. Report this with the config layout"
         return 1
@@ -524,33 +546,37 @@ echo "=== Steam Launch Options ==="
 echo ""
 echo "  For games launched through Steam's pressure-vessel container"
 echo "  (any Proton title and most native Linux titles on Steam),"
-echo "  the LOTA socket must be bind-mounted into the container and"
-echo "  the hook must be pointed at the operator's user-runtime"
-echo "  listener.  The directory the hook writes its status and token"
-echo "  into is bound too, or the title cannot read back what it was"
-echo "  given.  Paste this string into the game's Properties ->"
-echo "  General -> Launch options:"
+echo "  the LOTA socket must be bind-mounted into the container, and"
+echo "  so must the directory the hook writes its status and token"
+echo "  into -- otherwise those files land inside the container and"
+echo "  nothing on this machine can read them.  The wrapper asks for"
+echo "  both itself, so the line to paste into the game's Properties"
+echo "  -> General -> Launch options is this one:"
 echo ""
 runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-# no session: the path below is a guess for this account, not Steam's
 if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
     warn "No session here, so the paths below are this account's own."
     echo "  Run this from the account that starts Steam for the string"
     echo "  to paste."
     echo ""
 fi
-echo "    PRESSURE_VESSEL_FILESYSTEMS_RW=${runtime_dir}/lota:${runtime_dir}/${HOOK_TOKEN_DIR_NAME} \\"
-echo "    LOTA_HOOK_SOCKET=${runtime_dir}/lota/lota.sock \\"
-echo "    LOTA_HOOK_LOG_LEVEL=info \\"
-echo "    lota-proton-hook %command%"
+echo "    LOTA_HOOK_LOG_LEVEL=info lota-proton-hook %command%"
 echo ""
-echo "  Paste on a single line; the line breaks above are for"
-echo "  readability only."
+echo "  The wrapper binds ${runtime_dir}/lota (the socket) and"
+echo "  ${runtime_dir}/${HOOK_TOKEN_DIR_NAME} (its own output)"
+echo "  into the container, and creates the second one first, so"
+echo "  neither path has to be named here.  A title needing a socket"
+echo "  somewhere else takes LOTA_HOOK_SOCKET, and the wrapper then"
+echo "  binds the directory that socket is in."
 echo ""
 echo "  For a host-side launch outside the pressure-vessel"
 echo "  container (a native binary you run directly):"
 echo ""
-echo "    LOTA_HOOK_LOG_LEVEL=info LD_PRELOAD=${HOOK_LIB} %command%"
+if [[ -n "$HOOK_PRELOAD" ]]; then
+    echo "    LOTA_HOOK_LOG_LEVEL=info LD_PRELOAD=${HOOK_PRELOAD} %command%"
+else
+    echo "    (none: install lota-sdk, which holds the hook library)"
+fi
 echo ""
 echo "  Either way the hook writes lota-status, lota-token.bin and"
 echo "  lota-attestation.bin into ${runtime_dir}/${HOOK_TOKEN_DIR_NAME}/,"

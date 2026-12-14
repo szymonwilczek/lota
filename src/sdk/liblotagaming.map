@@ -9,7 +9,7 @@
  *
  * Adding a function means a new version node (LOTAGAMING_1.1) below this one;
  * removing or changing one is an ABI break and bumps LOTA_ABI_MAJOR.
- * See Documentation/contributor/development/api-stability.rst
+ * See Documentation/userspace-api/stability.rst
  *
  * Copyright (C) 2026 Szymon Wilczek
  */
@@ -21,14 +21,19 @@ LOTAGAMING_1.0 {
 		lota_connect_opts;
 		lota_disconnect;
 		lota_flags_to_string;
+		lota_get_boot_evidence;
 		lota_get_fd;
+		lota_get_refusal;
+		lota_get_registry;
 		lota_get_status;
 		lota_get_token;
 		lota_is_attested;
 		lota_ping;
 		lota_poll_events;
 		lota_protect_self;
+		lota_registry_free;
 		lota_sdk_version;
+		lota_set_request_timeout;
 		lota_strerror;
 		lota_subscribe;
 		lota_token_free;

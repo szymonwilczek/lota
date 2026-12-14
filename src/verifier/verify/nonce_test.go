@@ -25,6 +25,15 @@ type fixedChunkReader struct {
 	idx    int
 }
 
+const zeroIdentity = "00000000000000000000000000000000" +
+	"00000000000000000000000000000000"
+
+func newTestNonceStore(lifetime time.Duration) *NonceStore {
+	cfg := DefaultNonceStoreConfig()
+	cfg.Lifetime = lifetime
+	return NewNonceStoreFromConfig(cfg)
+}
+
 func (r *fixedChunkReader) Read(p []byte) (int, error) {
 	if r.idx >= len(r.chunks) {
 		return 0, io.EOF
@@ -59,7 +68,7 @@ func TestNonceStore_GenerateAndVerify(t *testing.T) {
 	t.Log("SECURITY TEST: Nonce generation and verification")
 	t.Log("Verifies challenge-response protocol correctness")
 
-	store := NewNonceStore(5 * time.Minute)
+	store := newTestNonceStore(5 * time.Minute)
 
 	challenge, err := store.GenerateChallenge("binding-1", 0x00004003)
 	if err != nil {
@@ -82,7 +91,7 @@ func TestNonceStore_GenerateAndVerify(t *testing.T) {
 		t.Error("SECURITY: Nonce is all zeros - no entropy!")
 	}
 
-	t.Logf("✓ Generated nonce: %x", challenge.Nonce)
+	t.Logf("Generated nonce: %x", challenge.Nonce)
 
 	report := &types.AttestationReport{}
 	copy(report.TPM.Nonce[:], challenge.Nonce[:])
@@ -90,62 +99,19 @@ func TestNonceStore_GenerateAndVerify(t *testing.T) {
 	report.TPM.AttestSize = uint16(len(createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce))))
 	copy(report.TPM.AttestData[:], createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce)))
 
-	err = store.VerifyNonce(report, "binding-1", hex.EncodeToString(report.TPM.HardwareID[:]))
+	err = store.VerifyNonce(report, "binding-1", zeroIdentity)
 	if err != nil {
 		t.Fatalf("Nonce verification failed for valid report: %v", err)
 	}
 
-	t.Log("✓ Nonce correctly verified on first use")
-}
-
-func TestNonceStore_GenerateChallengeAdvertisesBootCommitmentV1(t *testing.T) {
-	t.Log("SECURITY TEST: Challenge capability advertisement")
-	t.Log("Verifies every challenge names the boot-commitment v1 derivation")
-
-	store := NewNonceStore(5 * time.Minute)
-
-	challenge, err := store.GenerateChallenge("binding-1", 0x00004003)
-	if err != nil {
-		t.Fatalf("Failed to generate challenge: %v", err)
-	}
-
-	if challenge.Flags&types.ChallengeFlagBootCommitmentV1 == 0 {
-		t.Fatalf("Challenge flags 0x%08X do not advertise boot-commitment v1",
-			challenge.Flags)
-	}
-
-	t.Log("✓ Challenge carries the boot-commitment v1 capability")
-}
-
-func TestNonceStore_AcceptsBootCommitmentV1(t *testing.T) {
-	t.Log("SECURITY TEST: boot-commitment v1 acceptance")
-	t.Log("Accepts the v1 report flags every agent emits")
-
-	store := NewNonceStore(5 * time.Minute)
-
-	challenge, err := store.GenerateChallenge("binding-1", 0x00004003)
-	if err != nil {
-		t.Fatalf("Failed to generate challenge: %v", err)
-	}
-
-	report := &types.AttestationReport{}
-	report.Header.Flags = types.FlagBootCommitmentV1
-	copy(report.TPM.Nonce[:], challenge.Nonce[:])
-	report.TPM.AttestSize = uint16(len(createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce))))
-	copy(report.TPM.AttestData[:], createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce)))
-
-	if err := store.VerifyNonce(report, "binding-1", hex.EncodeToString(report.TPM.HardwareID[:])); err != nil {
-		t.Fatalf("boot-commitment v1 report was rejected: %v", err)
-	}
-
-	t.Log("✓ boot-commitment v1 report accepted")
+	t.Log("Nonce correctly verified on first use")
 }
 
 func TestNonceStore_OneTimeUse(t *testing.T) {
 	t.Log("SECURITY TEST: Nonce one-time use (anti-replay)")
 	t.Log("CRITICAL: Ensures nonces cannot be reused to replay old attestations")
 
-	store := NewNonceStore(5 * time.Minute)
+	store := newTestNonceStore(5 * time.Minute)
 
 	challenge, _ := store.GenerateChallenge("binding-1", 0x00004003)
 
@@ -155,26 +121,24 @@ func TestNonceStore_OneTimeUse(t *testing.T) {
 	copy(report.TPM.AttestData[:], createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce)))
 
 	// should succeed
-	err := store.VerifyNonce(report, "binding-1", hex.EncodeToString(report.TPM.HardwareID[:]))
+	err := store.VerifyNonce(report, "binding-1", zeroIdentity)
 	if err != nil {
 		t.Fatalf("First verification failed: %v", err)
 	}
-	t.Log("✓ First verification succeeded")
+	t.Log("First verification succeeded")
 
 	// MUST FAIL
-	err = store.VerifyNonce(report, "binding-1", hex.EncodeToString(report.TPM.HardwareID[:]))
+	err = store.VerifyNonce(report, "binding-1", zeroIdentity)
 	if err == nil {
 		t.Fatal("SECURITY VIOLATION: Second verification succeeded - replay attack possible!")
 	}
 
-	t.Logf("✓ Correctly rejected replay attempt: %v", err)
+	t.Logf("Correctly rejected replay attempt: %v", err)
 }
 
 func TestNonceStore_Expiration(t *testing.T) {
-	t.Log("SECURITY TEST: Nonce expiration (TTL)")
-	t.Log("Prevents use of stale challenges")
-
-	store := NewNonceStore(100 * time.Millisecond)
+	store := newTestNonceStore(100 * time.Millisecond)
+	store.Close() // only the test sweeps
 	challenge, _ := store.GenerateChallenge("binding-1", 0x00004003)
 
 	report := &types.AttestationReport{}
@@ -185,19 +149,37 @@ func TestNonceStore_Expiration(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 
 	// should fail
-	err := store.VerifyNonce(report, "binding-1", hex.EncodeToString(report.TPM.HardwareID[:]))
+	err := store.VerifyNonce(report, "binding-1", zeroIdentity)
 	if err == nil {
 		t.Fatal("SECURITY: Expired nonce was accepted!")
 	}
+	if got := bindingPending(store, "binding-1"); got != 0 {
+		t.Errorf("binding pending after expiry: got %d, want 0", got)
+	}
 
-	t.Logf("✓ Correctly rejected expired nonce: %v", err)
+	// once the expired entry is gone, a late round is not called a replay
+	for _, sweep := range []bool{false, true} {
+		late, _ := store.GenerateChallenge("binding-1", 0x00004003)
+		r := &types.AttestationReport{}
+		copy(r.TPM.Nonce[:], late.Nonce[:])
+		time.Sleep(150 * time.Millisecond)
+		if sweep {
+			store.cleanup()
+		} else {
+			store.VerifyNonce(r, "binding-1", zeroIdentity)
+		}
+		err = store.VerifyNonce(r, "binding-1", zeroIdentity)
+		if err == nil || err.Error() != "unknown or expired nonce" {
+			t.Errorf("late round (sweep=%v): got %v", sweep, err)
+		}
+	}
 }
 
 func TestNonceStore_UnknownNonce(t *testing.T) {
 	t.Log("SECURITY TEST: Unknown nonce rejection")
 	t.Log("Prevents forged challenges")
 
-	store := NewNonceStore(5 * time.Minute)
+	store := newTestNonceStore(5 * time.Minute)
 
 	report := &types.AttestationReport{}
 	for i := range report.TPM.Nonce {
@@ -206,19 +188,19 @@ func TestNonceStore_UnknownNonce(t *testing.T) {
 	report.TPM.AttestSize = uint16(len(createMockAttestWithNonce(testBindingNonce(report, report.TPM.Nonce))))
 	copy(report.TPM.AttestData[:], createMockAttestWithNonce(testBindingNonce(report, report.TPM.Nonce)))
 
-	err := store.VerifyNonce(report, "binding-1", hex.EncodeToString(report.TPM.HardwareID[:]))
+	err := store.VerifyNonce(report, "binding-1", zeroIdentity)
 	if err == nil {
 		t.Fatal("SECURITY: Unknown nonce was accepted!")
 	}
 
-	t.Logf("✓ Correctly rejected unknown nonce: %v", err)
+	t.Logf("Correctly rejected unknown nonce: %v", err)
 }
 
 func TestNonceStore_ClientBinding(t *testing.T) {
 	t.Log("SECURITY TEST: Nonce binding ID enforcement")
 	t.Log("Prevents using challenge from one transport binding for another")
 
-	store := NewNonceStore(5 * time.Minute)
+	store := newTestNonceStore(5 * time.Minute)
 
 	challenge, _ := store.GenerateChallenge("binding-1", 0x00004003)
 	report := &types.AttestationReport{}
@@ -227,12 +209,13 @@ func TestNonceStore_ClientBinding(t *testing.T) {
 	report.TPM.AttestSize = uint16(len(createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce))))
 	copy(report.TPM.AttestData[:], createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce)))
 
-	err := store.VerifyNonce(report, "binding-2", hex.EncodeToString(report.TPM.HardwareID[:])) // wrong binding ID
+	// wrong binding ID
+	err := store.VerifyNonce(report, "binding-2", zeroIdentity)
 	if err == nil {
 		t.Fatal("SECURITY: Nonce accepted for wrong binding ID!")
 	}
 
-	t.Logf("✓ Correctly rejected nonce for wrong binding ID: %v", err)
+	t.Logf("Correctly rejected nonce for wrong binding ID: %v", err)
 }
 
 func TestNonceStore_UniqueNonces(t *testing.T) {
@@ -261,7 +244,7 @@ func TestNonceStore_UniqueNonces(t *testing.T) {
 		seen[key] = true
 	}
 
-	t.Log("✓ All 100 generated nonces are unique")
+	t.Log("All 100 generated nonces are unique")
 }
 
 func TestNonceStore_GenerateChallenge_RetriesOnPendingCollision(t *testing.T) {
@@ -288,7 +271,6 @@ func TestNonceStore_GenerateChallenge_RetriesOnPendingCollision(t *testing.T) {
 		nonce:     colliding,
 		createdAt: time.Now(),
 		bindingID: "existing-binding",
-		counter:   1,
 	}
 	store.mu.Unlock()
 
@@ -356,7 +338,7 @@ func TestNonceStore_GenerateChallenge_EntropySourceFailure(t *testing.T) {
 func TestNonceStore_PendingCount(t *testing.T) {
 	t.Log("TEST: Pending challenge count tracking")
 
-	store := NewNonceStore(5 * time.Minute)
+	store := newTestNonceStore(5 * time.Minute)
 
 	if store.PendingCount() != 0 {
 		t.Errorf("Initial pending count: got %d, want 0", store.PendingCount())
@@ -370,14 +352,14 @@ func TestNonceStore_PendingCount(t *testing.T) {
 		t.Errorf("After 5 challenges: got %d, want 5", store.PendingCount())
 	}
 
-	t.Logf("✓ Pending count correctly tracks outstanding challenges")
+	t.Logf("Pending count correctly tracks outstanding challenges")
 }
 
 func TestNonceStore_NonceMismatchInAttest(t *testing.T) {
 	t.Log("SECURITY TEST: Nonce mismatch between header and TPMS_ATTEST")
 	t.Log("CRITICAL: Detects tampering where header nonce is modified")
 
-	store := NewNonceStore(5 * time.Minute)
+	store := newTestNonceStore(5 * time.Minute)
 
 	challenge, _ := store.GenerateChallenge("binding-1", 0x00004003)
 	report := &types.AttestationReport{}
@@ -390,19 +372,19 @@ func TestNonceStore_NonceMismatchInAttest(t *testing.T) {
 	report.TPM.AttestSize = uint16(len(createMockAttestWithNonce(wrongNonce)))
 	copy(report.TPM.AttestData[:], createMockAttestWithNonce(wrongNonce))
 
-	err := store.VerifyNonce(report, "binding-1", hex.EncodeToString(report.TPM.HardwareID[:]))
+	err := store.VerifyNonce(report, "binding-1", zeroIdentity)
 	if err == nil {
 		t.Fatal("SECURITY VIOLATION: Accepted report with mismatched nonces!")
 	}
 
-	t.Logf("✓ Correctly detected nonce tampering: %v", err)
+	t.Logf("Correctly detected nonce tampering: %v", err)
 }
 
 func TestNonceStore_UsedNonceHistory(t *testing.T) {
 	t.Log("SECURITY TEST: Used nonce history prevents reuse")
 	t.Log("CRITICAL: Even after nonce deletion, used nonce must be rejected")
 
-	store := NewNonceStore(5 * time.Minute)
+	store := newTestNonceStore(5 * time.Minute)
 
 	challenge, _ := store.GenerateChallenge("client1", 0x00004003)
 	report := &types.AttestationReport{}
@@ -411,7 +393,7 @@ func TestNonceStore_UsedNonceHistory(t *testing.T) {
 	copy(report.TPM.AttestData[:], createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce)))
 
 	// first use - should succeed
-	err := store.VerifyNonce(report, "client1", hex.EncodeToString(report.TPM.HardwareID[:]))
+	err := store.VerifyNonce(report, "client1", zeroIdentity)
 	if err != nil {
 		t.Fatalf("First verification failed: %v", err)
 	}
@@ -422,12 +404,12 @@ func TestNonceStore_UsedNonceHistory(t *testing.T) {
 	}
 
 	// same report should mention "already used"
-	err = store.VerifyNonce(report, "binding-1", hex.EncodeToString(report.TPM.HardwareID[:]))
+	err = store.VerifyNonce(report, "binding-1", zeroIdentity)
 	if err == nil {
 		t.Fatal("SECURITY VIOLATION: Used nonce was accepted on replay!")
 	}
 
-	t.Logf("✓ Used nonce correctly blocked on replay: %v", err)
+	t.Logf("Used nonce correctly blocked on replay: %v", err)
 }
 
 func TestNonceStore_UsedNonceHistoryMax(t *testing.T) {
@@ -452,7 +434,7 @@ func TestNonceStore_UsedNonceHistoryMax(t *testing.T) {
 		report.TPM.AttestSize = uint16(len(createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce))))
 		copy(report.TPM.AttestData[:], createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce)))
 
-		err = store.VerifyNonce(report, "binding-1", hex.EncodeToString(report.TPM.HardwareID[:]))
+		err = store.VerifyNonce(report, "binding-1", zeroIdentity)
 		if err != nil {
 			t.Fatalf("Verification %d failed: %v", i, err)
 		}
@@ -463,7 +445,7 @@ func TestNonceStore_UsedNonceHistoryMax(t *testing.T) {
 		t.Errorf("Used count exceeds max: got %d, want <= 5", store.UsedCount())
 	}
 
-	t.Logf("✓ Used nonce history correctly bounded at max=%d (current=%d)",
+	t.Logf("Used nonce history correctly bounded at max=%d (current=%d)",
 		5, store.UsedCount())
 }
 
@@ -491,7 +473,7 @@ func TestNonceStore_RateLimitPending(t *testing.T) {
 		t.Fatal("SECURITY: Should have rejected challenge exceeding pending limit!")
 	}
 
-	t.Logf("✓ Correctly rejected challenge exceeding pending limit: %v", err)
+	t.Logf("Correctly rejected challenge exceeding pending limit: %v", err)
 
 	// other client should not be affected
 	_, err = store.GenerateChallenge("binding-other", 0x00004003)
@@ -499,7 +481,7 @@ func TestNonceStore_RateLimitPending(t *testing.T) {
 		t.Fatalf("Other client should not be rate limited: %v", err)
 	}
 
-	t.Log("✓ Rate limiting is per-client (other clients unaffected)")
+	t.Log("Rate limiting is per-client (other clients unaffected)")
 }
 
 func TestNonceStore_RateLimitWindow(t *testing.T) {
@@ -526,10 +508,11 @@ func TestNonceStore_RateLimitWindow(t *testing.T) {
 		// consume to free pending slot
 		report := &types.AttestationReport{}
 		copy(report.TPM.Nonce[:], challenge.Nonce[:])
-		copy(report.TPM.HardwareID[:], hwID[:])
 		report.TPM.AttestSize = uint16(len(createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce))))
 		copy(report.TPM.AttestData[:], createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce)))
-		if err := store.VerifyNonce(report, fmt.Sprintf("binding-rate-%d", i), hex.EncodeToString(report.TPM.HardwareID[:])); err != nil {
+		if err := store.VerifyNonce(report,
+			fmt.Sprintf("binding-rate-%d", i),
+			hex.EncodeToString(hwID[:])); err != nil {
 			t.Fatalf("Verify %d should have succeeded: %v", i, err)
 		}
 	}
@@ -541,14 +524,14 @@ func TestNonceStore_RateLimitWindow(t *testing.T) {
 	}
 	report := &types.AttestationReport{}
 	copy(report.TPM.Nonce[:], challenge.Nonce[:])
-	copy(report.TPM.HardwareID[:], hwID[:])
 	report.TPM.AttestSize = uint16(len(createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce))))
 	copy(report.TPM.AttestData[:], createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce)))
-	err = store.VerifyNonce(report, "binding-rate-3", hex.EncodeToString(report.TPM.HardwareID[:]))
+	err = store.VerifyNonce(report, "binding-rate-3",
+		hex.EncodeToString(hwID[:]))
 	if err == nil {
 		t.Fatal("SECURITY: Should have rejected verify exceeding identity rate limit!")
 	}
-	t.Logf("✓ Rate limit enforced: %v", err)
+	t.Logf("Rate limit enforced: %v", err)
 
 	// wait for window to reset
 	time.Sleep(250 * time.Millisecond)
@@ -559,21 +542,21 @@ func TestNonceStore_RateLimitWindow(t *testing.T) {
 	}
 	report = &types.AttestationReport{}
 	copy(report.TPM.Nonce[:], challenge.Nonce[:])
-	copy(report.TPM.HardwareID[:], hwID[:])
 	report.TPM.AttestSize = uint16(len(createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce))))
 	copy(report.TPM.AttestData[:], createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce)))
-	if err := store.VerifyNonce(report, "binding-rate-4", hex.EncodeToString(report.TPM.HardwareID[:])); err != nil {
+	if err := store.VerifyNonce(report, "binding-rate-4",
+		hex.EncodeToString(hwID[:])); err != nil {
 		t.Fatalf("Verify after window reset should succeed: %v", err)
 	}
 
-	t.Log("✓ Rate limit window correctly resets")
+	t.Log("Rate limit window correctly resets")
 }
 
 func TestNonceStore_MonotonicCounter(t *testing.T) {
 	t.Log("TEST: Per-hardware monotonic attestation counter")
 	t.Log("Tracks successful attestations for durable client identity")
 
-	store := NewNonceStore(5 * time.Minute)
+	store := newTestNonceStore(5 * time.Minute)
 	var hwID [types.HardwareIDSize]byte
 	copy(hwID[:], []byte("hw-counter-identity"))
 	clientID := hex.EncodeToString(hwID[:])
@@ -591,10 +574,10 @@ func TestNonceStore_MonotonicCounter(t *testing.T) {
 
 		report := &types.AttestationReport{}
 		copy(report.TPM.Nonce[:], challenge.Nonce[:])
-		copy(report.TPM.HardwareID[:], hwID[:])
 		report.TPM.AttestSize = uint16(len(createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce))))
 		copy(report.TPM.AttestData[:], createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce)))
-		if err := store.VerifyNonce(report, bindingID, hex.EncodeToString(report.TPM.HardwareID[:])); err != nil {
+		if err := store.VerifyNonce(report, bindingID,
+			hex.EncodeToString(hwID[:])); err != nil {
 			t.Fatalf("VerifyNonce(%d) failed: %v", i, err)
 		}
 
@@ -604,7 +587,7 @@ func TestNonceStore_MonotonicCounter(t *testing.T) {
 		}
 	}
 
-	t.Log("✓ Monotonic counter increments per successful verification")
+	t.Log("Monotonic counter increments per successful verification")
 }
 
 type usedNonceBackendFirstCollision struct {
@@ -653,21 +636,26 @@ func TestNonceStore_RateLimitNotConsumedOnFailedIssue(t *testing.T) {
 	}
 }
 
-func TestNonceStore_ClientPendingTracking(t *testing.T) {
-	t.Log("TEST: Per-client pending count tracking")
+// bindingPending returns the binding's outstanding challenges
+func bindingPending(ns *NonceStore, bindingID string) int {
+	ns.mu.RLock()
+	defer ns.mu.RUnlock()
+	return ns.bindingChallenges[bindingID].pendingCount
+}
 
-	store := NewNonceStore(5 * time.Minute)
-	clientID := "binding-pending"
+func TestNonceStore_BindingPendingTracking(t *testing.T) {
+	store := newTestNonceStore(5 * time.Minute)
+	const bindingID = "binding-pending"
 
-	if store.ClientPendingCount(clientID) != 0 {
-		t.Errorf("Initial pending: got %d, want 0", store.ClientPendingCount(clientID))
+	if got := bindingPending(store, bindingID); got != 0 {
+		t.Errorf("Initial pending: got %d, want 0", got)
 	}
 
-	challenge, _ := store.GenerateChallenge(clientID, 0x00004003)
-	store.GenerateChallenge(clientID, 0x00004003)
+	challenge, _ := store.GenerateChallenge(bindingID, 0x00004003)
+	store.GenerateChallenge(bindingID, 0x00004003)
 
-	if store.ClientPendingCount(clientID) != 2 {
-		t.Errorf("After 2 challenges: got %d, want 2", store.ClientPendingCount(clientID))
+	if got := bindingPending(store, bindingID); got != 2 {
+		t.Errorf("After 2 challenges: got %d, want 2", got)
 	}
 
 	// verify one - should decrement
@@ -675,13 +663,12 @@ func TestNonceStore_ClientPendingTracking(t *testing.T) {
 	copy(report.TPM.Nonce[:], challenge.Nonce[:])
 	report.TPM.AttestSize = uint16(len(createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce))))
 	copy(report.TPM.AttestData[:], createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce)))
-	store.VerifyNonce(report, clientID, hex.EncodeToString(report.TPM.HardwareID[:]))
+	// the identity is not the binding
+	store.VerifyNonce(report, bindingID, "client-identity")
 
-	if store.ClientPendingCount(clientID) != 1 {
-		t.Errorf("After verify: got %d, want 1", store.ClientPendingCount(clientID))
+	if got := bindingPending(store, bindingID); got != 1 {
+		t.Errorf("After verify: got %d, want 1", got)
 	}
-
-	t.Log("✓ Per-client pending count accurately tracks state")
 }
 
 func TestNonceStore_ConcurrentSafety(t *testing.T) {
@@ -716,7 +703,8 @@ func TestNonceStore_ConcurrentSafety(t *testing.T) {
 				report.TPM.AttestSize = uint16(len(createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce))))
 				copy(report.TPM.AttestData[:], createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce)))
 
-				if err := store.VerifyNonce(report, clientID, hex.EncodeToString(report.TPM.HardwareID[:])); err != nil {
+				if err := store.VerifyNonce(report, clientID,
+					zeroIdentity); err != nil {
 					errCh <- fmt.Errorf("client %d, iter %d: verify failed: %w", clientNum, j, err)
 					return
 				}
@@ -731,7 +719,7 @@ func TestNonceStore_ConcurrentSafety(t *testing.T) {
 		t.Errorf("Concurrent error: %v", err)
 	}
 
-	t.Logf("✓ 100 concurrent challenge-verify cycles completed safely")
+	t.Logf("100 concurrent challenge-verify cycles completed safely")
 	t.Logf("  Pending: %d, Used: %d", store.PendingCount(), store.UsedCount())
 }
 
@@ -755,7 +743,7 @@ func TestNonceStoreFromConfig(t *testing.T) {
 		t.Errorf("Initial used: got %d, want 0", store.UsedCount())
 	}
 
-	t.Log("✓ NonceStore correctly initialized from config")
+	t.Log("NonceStore correctly initialized from config")
 }
 
 // Table-driven tests for edge cases
@@ -796,7 +784,7 @@ func TestNonceStore_TableDriven(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			store := NewNonceStore(tc.ttl)
+			store := newTestNonceStore(tc.ttl)
 			challenge, _ := store.GenerateChallenge(tc.clientGen, 0x00004003)
 
 			if tc.sleep > 0 {
@@ -808,7 +796,8 @@ func TestNonceStore_TableDriven(t *testing.T) {
 			report.TPM.AttestSize = uint16(len(createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce))))
 			copy(report.TPM.AttestData[:], createMockAttestWithNonce(testBindingNonce(report, challenge.Nonce)))
 
-			err := store.VerifyNonce(report, tc.clientVerify, hex.EncodeToString(report.TPM.HardwareID[:]))
+			err := store.VerifyNonce(report, tc.clientVerify,
+				zeroIdentity)
 
 			if tc.wantErr && err == nil {
 				t.Error("Expected error, got nil")

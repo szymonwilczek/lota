@@ -1,21 +1,17 @@
 # Layout of the public types, as the compiler reports it.
 # Regenerate with `make abi-baseline`; the diff is the review signal.
-# See Documentation/contributor/development/api-stability.rst
+# See Documentation/userspace-api/stability.rst
 macro LOTA_AC_MAGIC                            = 1279345480
-macro LOTA_AC_VERSION                          = 3
+macro LOTA_AC_VERSION                          = 1
 macro LOTA_AC_HEADER_SIZE                      = 110
-macro LOTA_AC_MAX_TOKEN                        = 1608
-macro LOTA_AC_MAX_HEARTBEAT                    = 1718
+macro LOTA_AC_MAX_TOKEN                        = 8196
+macro LOTA_AC_MAX_HEARTBEAT                    = 8306
 macro LOTA_AC_MAX_GAME_ID                      = 64
 macro LOTA_AC_SESSION_ID_SIZE                  = 16
 macro LOTA_AC_GAME_HASH_SIZE                   = 32
 macro LOTA_AC_RUNTIME_MEASURE_SIZE             = 32
 macro LOTA_AC_DOMAIN_VERSION_V1                = 1
-macro LOTA_AC_DOMAIN_VERSION_V2                = 2
-macro LOTA_AC_DOMAIN_VERSION_CURRENT           = 2
-macro LOTA_AC_DEFAULT_HEARTBEAT_SEC            = 30
-macro LOTA_AC_FILE_EAC                         = "lota-ac-eac.bin"
-macro LOTA_AC_FILE_BATTLEYE                    = "lota-ac-battleye.bin"
+macro LOTA_AC_DOMAIN_VERSION_CURRENT           = 1
 enum lota_ac_provider size=4
 	LOTA_AC_PROVIDER_EAC                     = 1
 	LOTA_AC_PROVIDER_BATTLEYE                = 2
@@ -26,17 +22,16 @@ enum lota_ac_state size=4
 	LOTA_AC_STATE_UNTRUSTED                  = 3
 	LOTA_AC_STATE_ERROR                      = 4
 macro LOTA_AC_ERR_BASE                         = -1000
-struct lota_ac_config size=64 align=8
+struct lota_ac_config size=56 align=8
 	struct_size                      off=0 size=8
 	provider                         off=8 size=4
 	game_id                          off=16 size=8
-	heartbeat_interval_sec           off=24 size=4
-	required_flags                   off=28 size=4
-	direct                           off=32 size=4
-	token_dir                        off=40 size=8
-	socket_path                      off=48 size=8
-	publisher_profile                off=56 size=8
-macro LOTA_AC_CONFIG_SIZE_MIN                  = 64
+	required_flags                   off=24 size=4
+	direct                           off=28 size=4
+	token_dir                        off=32 size=8
+	socket_path                      off=40 size=8
+	publisher_profile                off=48 size=8
+macro LOTA_AC_CONFIG_SIZE_MIN                  = 56
 struct lota_ac_heartbeat_wire size=110 align=1
 	magic                            off=0 size=4
 	version                          off=4 size=1
@@ -50,7 +45,7 @@ struct lota_ac_heartbeat_wire size=110 align=1
 	token_size                       off=72 size=2
 	domain_version                   off=74 size=4
 	runtime_measure                  off=78 size=32
-struct lota_ac_info size=88 align=8
+struct lota_ac_info size=120 align=8
 	provider                         off=0 size=4
 	state                            off=4 size=4
 	session_id                       off=8 size=16
@@ -60,6 +55,8 @@ struct lota_ac_info size=88 align=8
 	lota_flags                       off=44 size=4
 	game_id_hash                     off=48 size=32
 	trusted                          off=80 size=4
+	pcr_mask                         off=84 size=4
+	pcr_digest                       off=88 size=32
 macro LOTA_AC_RUNTIME_PATH_MAX                 = 4096
 enum lota_error size=4
 	LOTA_OK                                  = 0
@@ -81,6 +78,8 @@ enum lota_error size=4
 	LOTA_ERR_NO_ENFORCEMENT                  = -16
 	LOTA_ERR_NO_KEY_SLOT                     = -17
 	LOTA_ERR_TPM_LOCKED                      = -18
+	LOTA_ERR_NOT_PROTECTED                   = -19
+	LOTA_ERR_TOO_MANY_PROCESSES              = -20
 macro LOTA_FLAG_ATTESTED                       = 1
 macro LOTA_FLAG_TPM_OK                         = 2
 macro LOTA_FLAG_IOMMU_OK                       = 4
@@ -91,6 +90,17 @@ macro LOTA_FLAG_TOKEN_ONLY                     = 256
 macro LOTA_FLAG_IMAGE_FULLY_MEASURED           = 512
 macro LOTA_FLAG_PROTECTED_TERMINATED           = 1024
 macro LOTA_FLAG_KERNEL_APPRAISAL               = 2048
+macro LOTA_FLAG_IMAGE_CONTENT_HASHED           = 4096
+macro LOTA_FLAG_BENCH                          = 8192
+macro LOTA_FLAG_ENFORCE                        = 16384
+macro LOTA_FLAG_STRICT_MMAP                    = 32768
+macro LOTA_FLAG_STRICT_EXEC                    = 65536
+macro LOTA_FLAG_STRICT_MODULES                 = 131072
+macro LOTA_FLAG_BLOCK_ANON_EXEC                = 262144
+macro LOTA_FLAG_BLOCK_PTRACE                   = 524288
+macro LOTA_FLAG_AGENT_RESTARTED                = 1048576
+macro LOTA_FLAG_REENROLLING                    = 2097152
+macro LOTA_FLAG_EVENTS_LOST                    = 64
 macro LOTA_EVENT_STATUS                        = 1
 macro LOTA_EVENT_ATTEST                        = 2
 macro LOTA_EVENT_MODE                          = 4
@@ -110,15 +120,15 @@ struct lota_token size=184 align=8
 	pcr_mask                         off=48 size=4
 	policy_digest                    off=52 size=32
 	runtime_protect_digest           off=84 size=32
-	runtime_protect_epoch            off=120 size=8
-	runtime_protect_version          off=128 size=2
-	protect_pid_count                off=132 size=4
-	protected_pids                   off=136 size=8
-	protected_image_digests          off=144 size=8
-	attest_data                      off=152 size=8
-	attest_size                      off=160 size=8
-	signature                        off=168 size=8
-	signature_len                    off=176 size=8
+	runtime_protect_version          off=116 size=2
+	protect_pid_count                off=120 size=4
+	protected_pids                   off=128 size=8
+	protected_registry_digests       off=136 size=8
+	attest_data                      off=144 size=8
+	attest_size                      off=152 size=8
+	signature                        off=160 size=8
+	signature_len                    off=168 size=8
+	stopped_ms                       off=176 size=8
 struct lota_connect_opts size=32 align=8
 	struct_size                      off=0 size=8
 	socket_path                      off=8 size=8
@@ -126,6 +136,55 @@ struct lota_connect_opts size=32 align=8
 	publisher_profile                off=24 size=8
 macro LOTA_PUBLISHER_PROFILE_LEN               = 64
 macro LOTA_CONNECT_OPTS_SIZE_MIN               = 32
+macro LOTA_REGISTRY_SONAME_MAX                 = 256
+macro LOTA_REGISTRY_PATH_MAX                   = 320
+macro LOTA_REGISTRY_ROAD_NONE                  = 0
+macro LOTA_REGISTRY_ROAD_VERITY                = 1
+macro LOTA_REGISTRY_ROAD_CONTENT               = 2
+macro LOTA_REGISTRY_MEASURED                   = 1
+macro LOTA_REGISTRY_HISTORY_LOST               = 2
+macro LOTA_REGISTRY_ACTORS_LOST                = 4
+macro LOTA_REGISTRY_FROM_EXEC                  = 8
+macro LOTA_REGISTRY_TRUNCATED                  = 16
+macro LOTA_REGISTRY_OBJECT_UNMAPPED            = 1
+macro LOTA_REGISTRY_OBJECT_WRITABLE            = 2
+macro LOTA_REGISTRY_OBJECT_MEMORY              = 4
+struct lota_registry_object size=680 align=8
+	size                             off=0 size=8
+	dev                              off=8 size=8
+	ino                              off=16 size=8
+	road                             off=24 size=4
+	flags                            off=28 size=4
+	digest_len                       off=32 size=4
+	digest                           off=36 size=64
+	soname                           off=100 size=256
+	path                             off=356 size=320
+macro LOTA_REGISTRY_ACTOR_CONNECT              = 1
+macro LOTA_REGISTRY_ACTOR_SEND                 = 2
+macro LOTA_REGISTRY_ACTOR_PTRACE_READ          = 3
+macro LOTA_REGISTRY_ACTOR_PTRACE_ATTACH        = 4
+macro LOTA_REGISTRY_ACTOR_SIGNAL               = 5
+macro LOTA_REGISTRY_ACTOR_ANON_EXEC            = 6
+struct lota_registry_actor size=80 align=8
+	count                            off=0 size=8
+	start_ticks                      off=8 size=8
+	exe_dev                          off=16 size=8
+	exe_ino                          off=24 size=8
+	tgid                             off=32 size=4
+	uid                              off=36 size=4
+	owner_tgid                       off=40 size=4
+	kind                             off=44 size=4
+	comm                             off=48 size=16
+	owner_comm                       off=64 size=16
+struct lota_registry size=80 align=8
+	round                            off=0 size=8
+	pid                              off=8 size=4
+	flags                            off=12 size=4
+	registry_digest                  off=16 size=32
+	count                            off=48 size=4
+	objects                          off=56 size=8
+	actor_count                      off=64 size=4
+	actors                           off=72 size=8
 macro LOTA_SERVER_MAX_PCR_DIGEST_SIZE          = 64
 macro LOTA_SERVER_MAX_TOKEN_AGE_SEC            = 300
 macro LOTA_SERVER_MAX_CLOCK_SKEW_SEC           = 60
@@ -142,6 +201,7 @@ enum lota_server_error size=4
 	LOTA_SERVER_ERR_BUFFER                   = -9
 	LOTA_SERVER_ERR_FUTURE                   = -10
 	LOTA_SERVER_ERR_RUNTIME_IMAGE            = -11
+	LOTA_SERVER_ERR_BAD_EVIDENCE             = -12
 struct lota_server_claims size=208 align=8
 	valid_until                      off=0 size=8
 	flags                            off=8 size=4
@@ -149,11 +209,34 @@ struct lota_server_claims size=208 align=8
 	pcr_mask                         off=44 size=4
 	policy_digest                    off=48 size=32
 	runtime_protect_digest           off=80 size=32
-	runtime_protect_epoch            off=112 size=8
-	protect_pid_count                off=120 size=4
-	pcr_digest                       off=124 size=64
-	pcr_digest_len                   off=192 size=8
-	expired                          off=200 size=4
+	protect_pid_count                off=112 size=4
+	pcr_digest                       off=116 size=64
+	pcr_digest_len                   off=184 size=8
+	expired                          off=192 size=4
+	stopped_ms                       off=200 size=8
+struct lota_server_registry_module size=64 align=8
+	soname                           off=0 size=8
+	path                             off=8 size=8
+	size                             off=16 size=8
+	dev                              off=24 size=8
+	ino                              off=32 size=8
+	road                             off=40 size=4
+	flags                            off=44 size=4
+	digest_len                       off=48 size=4
+	digest                           off=56 size=8
+macro LOTA_SERVER_REGISTRY_MAX_OBJECTS         = 1024
+struct lota_server_registry_actor size=80 align=8
+	count                            off=0 size=8
+	start_ticks                      off=8 size=8
+	exe_dev                          off=16 size=8
+	exe_ino                          off=24 size=8
+	tgid                             off=32 size=4
+	uid                              off=36 size=4
+	owner_tgid                       off=40 size=4
+	kind                             off=44 size=4
+	comm                             off=48 size=16
+	owner_comm                       off=64 size=16
+macro LOTA_SERVER_REGISTRY_MAX_ACTORS          = 256
 macro LOTA_SNAPSHOT_FILE_NAME                  = "lota-attestation.bin"
 macro LOTA_SNAPSHOT_MAGIC                      = 1096044364
 macro LOTA_SNAPSHOT_VERSION                    = 1
@@ -165,14 +248,13 @@ struct lota_snapshot_wire_hdr size=16 align=1
 	flags                            off=8 size=4
 	token_size                       off=12 size=4
 macro LOTA_TOKEN_MAGIC                         = 1263816524
-macro LOTA_TOKEN_VERSION                       = 3
+macro LOTA_TOKEN_VERSION                       = 1
 macro LOTA_TOKEN_HEADER_SIZE                   = 144
 macro LOTA_TOKEN_MAX_PROTECT_PIDS              = 181
 macro LOTA_TOKEN_MAX_PID_LIST_SIZE             = 724
-macro LOTA_TOKEN_IMAGE_DIGEST_SIZE             = 32
+macro LOTA_TOKEN_REGISTRY_DIGEST_SIZE          = 32
 macro LOTA_RUNTIME_PROTECT_V1                  = 1
-macro LOTA_RUNTIME_PROTECT_V2                  = 2
-macro LOTA_TOKEN_MAX_IMAGE_LIST_SIZE           = 5792
+macro LOTA_TOKEN_MAX_REGISTRY_LIST_SIZE        = 5792
 macro LOTA_TOKEN_MAX_SIZE                      = 8196
 struct lota_token_wire size=144 align=1
 	magic                            off=0 size=4
@@ -187,21 +269,29 @@ struct lota_token_wire size=144 align=1
 	policy_digest                    off=60 size=32
 	runtime_protect_digest           off=92 size=32
 	protect_pid_count                off=124 size=4
-	runtime_protect_epoch            off=128 size=8
-	pid_list_size                    off=136 size=2
-	attest_size                      off=138 size=2
-	sig_size                         off=140 size=2
-	runtime_protect_version          off=142 size=2
+	pid_list_size                    off=128 size=2
+	attest_size                      off=130 size=2
+	sig_size                         off=132 size=2
+	runtime_protect_version          off=134 size=2
+	stopped_ms                       off=136 size=8
+macro LOTA_BOOT_EVIDENCE_VERSION               = 1
+macro LOTA_BOOT_EVIDENCE_HEADER_SIZE           = 8
+macro LOTA_BOOT_EVIDENCE_EVENT_SIZE            = 34
+macro LOTA_BOOT_EVIDENCE_MAX_SIZE              = 8192
 macro LOTA_HOOK_ENV_DISABLE                    = "LOTA_HOOK_DISABLE"
+macro LOTA_HOOK_ENV_ACTIVATE_PATH              = "LOTA_HOOK_ACTIVATE_PATH"
+macro LOTA_HOOK_ENV_ACTIVATE_PROGRAM           = "LOTA_HOOK_ACTIVATE_PROGRAM"
+macro LOTA_HOOK_ENV_SKIP_PATH                  = "LOTA_HOOK_SKIP_PATH"
 macro LOTA_HOOK_ENV_LOG_LEVEL                  = "LOTA_HOOK_LOG_LEVEL"
 macro LOTA_HOOK_ENV_SOCKET                     = "LOTA_HOOK_SOCKET"
 macro LOTA_HOOK_ENV_TOKEN_DIR                  = "LOTA_HOOK_TOKEN_DIR"
 macro LOTA_HOOK_TOKEN_DIR_NAME                 = "lota-hook"
+macro LOTA_HOOK_ENV_PUBLISHER                  = "LOTA_HOOK_PUBLISHER"
 macro LOTA_HOOK_ENV_REFRESH_SEC                = "LOTA_HOOK_REFRESH_SEC"
 macro LOTA_HOOK_STATUS_FILE                    = "lota-status"
 macro LOTA_HOOK_TOKEN_FILE                     = "lota-token.bin"
 macro LOTA_HOOK_SNAPSHOT_FILE                  = "lota-attestation.bin"
-macro LOTA_HOOK_ENV_PROTECT_DELAY              = "LOTA_HOOK_PROTECT_DELAY"
+macro LOTA_HOOK_BOOT_EVIDENCE_FILE             = "lota-boot-evidence.bin"
 macro LOTA_HOOK_DEFAULT_REFRESH_SEC            = 60
-macro LOTA_HOOK_DEFAULT_PROTECT_DELAY_SEC      = 20
 macro LOTA_HOOK_CONNECT_TIMEOUT_MS             = 2000
+macro LOTA_HOOK_REQUEST_TIMEOUT_MS             = 20000

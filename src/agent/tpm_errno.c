@@ -5,7 +5,6 @@
  *
  * Kept apart from tpm.c, which links the TSS2 stack, so the code that has to
  * print a TPM failure can be built into a test with no TPM behind it.
- * The codes themselves and the reason they exist are documented in tpm.h.
  */
 
 #include <errno.h>
@@ -22,11 +21,9 @@ const char *tpm_strerror(int err)
 	case LOTA_ERR_TPM_LOCKED:
 		return "TPM dictionary-attack lockout engaged";
 	case LOTA_ERR_TPM_AUTH_FAIL:
-		return "TPM authorization failed (increments DA lockout "
-		       "counter)";
+		return "TPM authorization failed";
 	case LOTA_ERR_TPM_POLICY_FAIL:
-		return "TPM policy not satisfied (host not in the sealed "
-		       "boot/PCR state)";
+		return "TPM policy not satisfied";
 	default:
 		return strerror(code);
 	}

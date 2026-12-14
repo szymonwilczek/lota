@@ -5,21 +5,21 @@
 Security
 ========
 
-Start with the threat model and the reporting policy. Do not file public
-issues for exploitable vulnerabilities.
+These pages cover what an attestation from LOTA proves and against whom,
+the signing key of the attestation CA, and how a release is checked against
+its source. A vulnerability is reported privately, as
+:doc:`../process/security-bugs` describes.
 
-* :doc:`Threat model <threat-model>` -- what LOTA protects, what it enforces,
-  and what is out of scope.
-* :doc:`Security reporting <reporting>` -- how to report a vulnerability.
-* :doc:`Reproducible builds <reproducible-builds>` -- rebuild a release and
-  verify its signature.
-* :doc:`Attestation CA signing key <ca-key>` -- key ceremony, rotation, and
-  topology.
+* :doc:`threat-model` -- what a party relying on an attestation can rely
+  on, against whom, and where it stops.
+* :doc:`ca-key` -- the ceremony, rotation and compromise of the key that
+  signs AIK certificates.
+* :doc:`reproducible-builds` -- building a release again from its tag and
+  checking the signed manifests.
 
 .. toctree::
    :hidden:
 
    threat-model
-   reporting
-   reproducible-builds
    ca-key
+   reproducible-builds

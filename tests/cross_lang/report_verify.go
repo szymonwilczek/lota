@@ -24,6 +24,7 @@ import (
 const reportPath = "/tmp/lota_cross_report.bin"
 
 const eventLog = "LOTA-CROSS-LANG-EVENT-LOG"
+const mokList = "LOTA-CROSS-LANG-MOK-LIST"
 
 // pattern rebuilds the C side's (base ^ index) fill for field of size n
 func pattern(base byte, n int) []byte {
@@ -105,24 +106,11 @@ func main() {
 		fail("aik_cert_size = %d, want 1000", report.TPM.AIKCertSize)
 	}
 	// report carries no EK certificate:
-	// wire version 2 dropped the always-empty field
 	// if 2 KiB hole came back, every field below would be off by 2050 bytes
 	// and the checks would fail
 	if !bytes.Equal(report.TPM.Nonce[:], pattern(0x55, types.NonceSize)) {
 		fail("nonce = %x, want %x (a stale ek_certificate field would shift this)",
 			report.TPM.Nonce[:8], pattern(0x55, 8))
-	}
-	if !bytes.Equal(report.TPM.HardwareID[:], pattern(0x66, types.HardwareIDSize)) {
-		fail("hardware_id = %x, want %x", report.TPM.HardwareID[:8], pattern(0x66, 8))
-	}
-	if report.TPM.AIKGeneration != 0x0102030405060708 {
-		fail("aik_generation = %#016x, want 0x0102030405060708", report.TPM.AIKGeneration)
-	}
-	if !bytes.Equal(report.TPM.PrevAIKPublic[:], pattern(0x77, types.MaxAIKPubSize)) {
-		fail("prev_aik_public mismatch (first bytes %x)", report.TPM.PrevAIKPublic[:8])
-	}
-	if report.TPM.PrevAIKSize != 300 {
-		fail("prev_aik_public_size = %d, want 300", report.TPM.PrevAIKSize)
 	}
 	if report.TPM.QuoteSigAlg != types.TPMAlgRSASSA {
 		fail("quote_sig_alg = %#04x, want %#04x", report.TPM.QuoteSigAlg, types.TPMAlgRSASSA)
@@ -151,20 +139,6 @@ func main() {
 		fail("iommu cmdline = %q, want %q", got, "intel_iommu=on")
 	}
 
-	// BPF summary
-	if report.BPF.TotalExecEvents != 0x11223344 {
-		fail("bpf.total_exec_events = %#08x, want 0x11223344", report.BPF.TotalExecEvents)
-	}
-	if report.BPF.UniqueBinaries != 0x55667788 {
-		fail("bpf.unique_binaries = %#08x, want 0x55667788", report.BPF.UniqueBinaries)
-	}
-	if report.BPF.FirstEventTS != 0x0011223344556677 {
-		fail("bpf.first_event_ts = %#016x, want 0x0011223344556677", report.BPF.FirstEventTS)
-	}
-	if report.BPF.LastEventTS != 0x7766554433221100 {
-		fail("bpf.last_event_ts = %#016x, want 0x7766554433221100", report.BPF.LastEventTS)
-	}
-
 	// variable sections
 	if got := string(report.EventLog); got != eventLog {
 		fail("event log = %q, want %q", got, eventLog)
@@ -189,16 +163,27 @@ func main() {
 	}
 
 	// file's length must be exactly what the Go constants predict
-	wantLen := types.FixedReportSize + 4 + 4 + len(eventLog) + types.ESRTWireSize
+	wantLen := types.FixedReportSize + 4 + len(eventLog) + types.ESRTWireSize +
+		types.MokListSizeLen + len(mokList)
 	if len(data) != wantLen {
 		fail("report is %d bytes, Go constants predict %d (FixedReportSize=%d)",
 			len(data), wantLen, types.FixedReportSize)
 	}
 
+	if got := string(report.MokList); got != mokList {
+		fail("MOK list = %q, want %q", got, mokList)
+	}
+
 	// report truncated before the ESRT section must be refused
-	truncated := data[:len(data)-types.ESRTWireSize]
+	truncated := data[:len(data)-types.MokListSizeLen-len(mokList)-types.ESRTWireSize]
 	if _, err := types.ParseReport(truncated); err == nil {
 		fail("parser accepted a report with no ESRT section")
+	}
+
+	// report truncated before the MOK list section must be refused
+	truncated = data[:len(data)-types.MokListSizeLen-len(mokList)]
+	if _, err := types.ParseReport(truncated); err == nil {
+		fail("parser accepted a report with no MOK list section")
 	}
 
 	if failures > 0 {

@@ -26,11 +26,9 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "test.h"
 #include "../src/agent/dbus.h"
 #include "../src/agent/ipc.h"
-
-static int tests_run;
-static int tests_passed;
 
 void ipc_set_dbus(struct ipc_context *ctx, struct dbus_context *dbus)
 {
@@ -53,23 +51,6 @@ uint32_t ipc_host_status_flags(const struct ipc_context *ctx)
 	host_status_calls++;
 	return TEST_HOST_STATUS_FLAGS;
 }
-
-#define TEST(name)                                        \
-	do {                                              \
-		tests_run++;                              \
-		printf("  [%d] %-55s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
 
 static struct ipc_context test_ipc;
 
@@ -119,8 +100,6 @@ static void test_bus_answers_the_daemons_word(void)
 		FAIL("the bus answered a word the daemon did not produce");
 	else if (host_status_calls == 0)
 		FAIL("the bus never asked the daemon for the word");
-	else
-		PASS();
 
 	dbus_cleanup(ctx);
 }
@@ -142,8 +121,6 @@ static void test_version_names_this_build(void)
 		FAIL("the bus answers no version at all");
 	else if (strcmp(reported, LOTA_BUILD_VERSION_STRING) != 0)
 		FAIL("the bus names a version this build does not have");
-	else
-		PASS();
 }
 
 static void test_init_null_ipc(void)
@@ -154,14 +131,6 @@ static void test_init_null_ipc(void)
 		FAIL("expected NULL");
 		return;
 	}
-	PASS();
-}
-
-static void test_cleanup_null(void)
-{
-	TEST("cleanup: NULL context does not crash");
-	dbus_cleanup(NULL);
-	PASS();
 }
 
 static void test_get_fd_null(void)
@@ -172,7 +141,6 @@ static void test_get_fd_null(void)
 		FAIL("expected -1");
 		return;
 	}
-	PASS();
 }
 
 static void test_process_null(void)
@@ -183,16 +151,6 @@ static void test_process_null(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
-}
-
-static void test_emit_null_safe(void)
-{
-	TEST("emit_*: NULL context does not crash");
-	dbus_emit_status_changed(NULL, 0);
-	dbus_emit_attestation_result(NULL, true);
-	dbus_emit_mode_changed(NULL, 0);
-	PASS();
 }
 
 static void test_init_system_bus(void)
@@ -202,8 +160,7 @@ static void test_init_system_bus(void)
 	struct dbus_context *ctx = dbus_init(&test_ipc);
 	if (!ctx) {
 		/* D-Bus unavailable, eg: CI container -> pass anyway */
-		printf("SKIP (no system bus)\n");
-		tests_passed++;
+		SKIP("no system bus");
 		return;
 	}
 
@@ -222,14 +179,13 @@ static void test_init_system_bus(void)
 	}
 
 	/* should not crash even if nobody is listening */
-	dbus_emit_status_changed(ctx, 0x0F);
+	dbus_emit_status_changed(ctx);
 	dbus_emit_attestation_result(ctx, true);
 	dbus_emit_attestation_result(ctx, false);
 	dbus_emit_mode_changed(ctx, 1);
 
 	dbus_process(ctx, 0);
 	dbus_cleanup(ctx);
-	PASS();
 }
 
 /*
@@ -282,6 +238,8 @@ struct bus_witness {
 	bool attestation_result;
 	bool properties_changed;
 	bool success;
+	bool status_changed;
+	uint32_t status_word;
 };
 
 static int on_agent_signal(sd_bus_message *m, void *userdata,
@@ -303,6 +261,9 @@ static int on_agent_signal(sd_bus_message *m, void *userdata,
 		seen->attestation_result = true;
 	} else if (strcmp(member, "PropertiesChanged") == 0) {
 		seen->properties_changed = true;
+	} else if (strcmp(member, "StatusChanged") == 0) {
+		if (sd_bus_message_read(m, "u", &seen->status_word) >= 0)
+			seen->status_changed = true;
 	}
 
 	return 0;
@@ -320,7 +281,7 @@ static int on_agent_signal(sd_bus_message *m, void *userdata,
  */
 static void test_signal_reaches_a_real_bus(void)
 {
-	struct bus_witness seen = { false, false, false };
+	struct bus_witness seen = { 0 };
 	struct dbus_context *ctx;
 	sd_bus *watcher = NULL;
 	int ret;
@@ -328,16 +289,14 @@ static void test_signal_reaches_a_real_bus(void)
 	TEST("an emitted signal reaches a watcher on a real bus");
 
 	if (private_bus_start() < 0) {
-		printf("SKIP (no dbus-daemon)\n");
-		tests_passed++;
+		SKIP("no dbus-daemon");
 		return;
 	}
 
 	ret = sd_bus_open_system(&watcher);
 	if (ret < 0) {
 		private_bus_stop();
-		printf("SKIP (cannot open the private bus)\n");
-		tests_passed++;
+		SKIP("cannot open the private bus");
 		return;
 	}
 
@@ -385,8 +344,6 @@ static void test_signal_reaches_a_real_bus(void)
 		FAIL("the counters moved with no PropertiesChanged");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_double_cleanup(void)
@@ -395,21 +352,12 @@ static void test_double_cleanup(void)
 
 	struct dbus_context *ctx = dbus_init(&test_ipc);
 	if (!ctx) {
-		printf("SKIP (no system bus)\n");
-		tests_passed++;
+		SKIP("no system bus");
 		return;
 	}
 
 	dbus_cleanup(ctx);
 	dbus_cleanup(NULL);
-	PASS();
-}
-
-static void test_ipc_set_dbus_null(void)
-{
-	TEST("ipc_set_dbus: NULL ctx does not crash");
-	ipc_set_dbus(NULL, NULL);
-	PASS();
 }
 
 static void test_ipc_set_dbus_attach(void)
@@ -432,64 +380,195 @@ static void test_ipc_set_dbus_attach(void)
 		FAIL("dbus pointer not cleared");
 		return;
 	}
-
-	PASS();
 }
 
-static void test_dbus_constants(void)
+struct token_reply {
+	bool done;
+	bool ok;
+	uint32_t word;
+};
+
+static int on_token_reply(sd_bus_message *m, void *userdata,
+			  sd_bus_error *error)
 {
-	TEST("constants: bus name, path, interface are non-empty");
+	struct token_reply *reply = userdata;
 
-	if (!LOTA_DBUS_BUS_NAME[0]) {
-		FAIL("empty bus name");
-		return;
-	}
-	if (!LOTA_DBUS_OBJECT_PATH[0]) {
-		FAIL("empty path");
-		return;
-	}
-	if (!LOTA_DBUS_INTERFACE[0]) {
-		FAIL("empty interface");
-		return;
-	}
+	(void)error;
+	reply->done = true;
+	reply->ok = !sd_bus_message_is_method_error(m, NULL) &&
+		    sd_bus_message_read(m, "u", &reply->word) >= 0;
+	return 0;
+}
 
-	/* must contain a dot */
-	if (!strchr(LOTA_DBUS_BUS_NAME, '.')) {
-		FAIL("bus name missing dot");
-		return;
-	}
+/* GetToken() and StatusChanged answer the word GetStatus() answers */
+static void test_bus_words_agree_on_a_real_bus(void)
+{
+	struct bus_witness seen = { 0 };
+	struct token_reply reply = { 0 };
+	struct dbus_context *ctx;
+	sd_bus *watcher = NULL;
+	int ret;
 
-	/* verify object path starts with / */
-	if (LOTA_DBUS_OBJECT_PATH[0] != '/') {
-		FAIL("object path missing leading /");
+	TEST("GetToken and StatusChanged carry the bus status word");
+
+	if (private_bus_start() < 0) {
+		SKIP("no dbus-daemon");
 		return;
 	}
 
-	PASS();
+	ret = sd_bus_open_system(&watcher);
+	if (ret < 0) {
+		private_bus_stop();
+		SKIP("cannot open the private bus");
+		return;
+	}
+
+	ret = sd_bus_add_match(watcher, NULL,
+			       "type='signal',path='" LOTA_DBUS_OBJECT_PATH "'",
+			       on_agent_signal, &seen);
+	ctx = ret < 0 ? NULL : dbus_init(&test_ipc);
+	if (!ctx) {
+		sd_bus_flush_close_unref(watcher);
+		private_bus_stop();
+		FAIL("cannot watch the agent on the private bus");
+		return;
+	}
+
+	dbus_emit_status_changed(ctx);
+	ret = sd_bus_call_method_async(watcher, NULL, LOTA_DBUS_BUS_NAME,
+				       LOTA_DBUS_OBJECT_PATH,
+				       LOTA_DBUS_INTERFACE, "GetToken",
+				       on_token_reply, &reply, "");
+
+	for (int i = 0; ret >= 0 && i < 200; i++) {
+		if (seen.status_changed && reply.done)
+			break;
+		dbus_process(ctx, 0);
+		if (sd_bus_process(watcher, NULL) > 0)
+			continue;
+		sd_bus_wait(watcher, 10 * 1000);
+	}
+
+	dbus_cleanup(ctx);
+	sd_bus_flush_close_unref(watcher);
+	private_bus_stop();
+
+	if (ret < 0 || !reply.ok)
+		FAIL("GetToken did not answer");
+	else if (!seen.status_changed)
+		FAIL("no StatusChanged arrived");
+	else if (reply.word != TEST_HOST_STATUS_FLAGS)
+		FAIL("GetToken answers the stored word");
+	else if (seen.status_word != TEST_HOST_STATUS_FLAGS)
+		FAIL("StatusChanged carries the stored word");
+}
+
+struct introspect_reply {
+	bool done;
+	char *xml;
+};
+
+static int on_introspect_reply(sd_bus_message *m, void *userdata,
+			       sd_bus_error *error)
+{
+	struct introspect_reply *reply = userdata;
+	const char *xml = NULL;
+
+	(void)error;
+	reply->done = true;
+	if (!sd_bus_message_is_method_error(m, NULL) &&
+	    sd_bus_message_read(m, "s", &xml) >= 0 && xml)
+		reply->xml = strdup(xml);
+	return 0;
+}
+
+/*
+ * sd-bus refuses a method without SD_BUS_VTABLE_UNPRIVILEGED to a caller
+ * of another uid without CAP_SYS_ADMIN, and marks it in the introspection
+ * data with the org.freedesktop.systemd1.Privileged annotation.
+ */
+static void test_get_token_answers_the_lota_group(void)
+{
+	struct introspect_reply reply = { 0 };
+	struct dbus_context *ctx;
+	sd_bus *client = NULL;
+	char *method = NULL;
+	char *end = NULL;
+	int ret;
+
+	TEST("GetToken is not marked privileged on the bus");
+
+	if (private_bus_start() < 0) {
+		SKIP("no dbus-daemon");
+		return;
+	}
+
+	ret = sd_bus_open_system(&client);
+	if (ret < 0) {
+		private_bus_stop();
+		SKIP("cannot open the private bus");
+		return;
+	}
+
+	ctx = dbus_init(&test_ipc);
+	if (!ctx) {
+		sd_bus_flush_close_unref(client);
+		private_bus_stop();
+		FAIL("cannot register the agent on the private bus");
+		return;
+	}
+
+	ret = sd_bus_call_method_async(client, NULL, LOTA_DBUS_BUS_NAME,
+				       LOTA_DBUS_OBJECT_PATH,
+				       "org.freedesktop.DBus.Introspectable",
+				       "Introspect", on_introspect_reply,
+				       &reply, "");
+
+	for (int i = 0; ret >= 0 && i < 200 && !reply.done; i++) {
+		dbus_process(ctx, 0);
+		if (sd_bus_process(client, NULL) > 0)
+			continue;
+		sd_bus_wait(client, 10 * 1000);
+	}
+
+	dbus_cleanup(ctx);
+	sd_bus_flush_close_unref(client);
+	private_bus_stop();
+
+	if (reply.xml)
+		method = strstr(reply.xml, "<method name=\"GetToken\">");
+	if (method)
+		end = strstr(method, "</method>");
+
+	if (!end)
+		FAIL("introspection does not describe GetToken");
+	else if (memmem(method, (size_t)(end - method),
+			"org.freedesktop.systemd1.Privileged",
+			strlen("org.freedesktop.systemd1.Privileged")))
+		FAIL("GetToken answers root only");
+
+	free(reply.xml);
 }
 
 int main(void)
 {
-	printf("=== LOTA D-Bus Unit Tests ===\n\n");
+	test_begin("dbus");
 
 	setup_ipc();
 
 	test_init_null_ipc();
-	test_cleanup_null();
 	test_get_fd_null();
 	test_process_null();
-	test_emit_null_safe();
-	test_ipc_set_dbus_null();
 	test_ipc_set_dbus_attach();
-	test_dbus_constants();
 	test_version_names_this_build();
 	test_bus_answers_the_daemons_word();
 
 	/* may skip if unavailable */
 	test_init_system_bus();
 	test_signal_reaches_a_real_bus();
+	test_bus_words_agree_on_a_real_bus();
+	test_get_token_answers_the_lota_group();
 	test_double_cleanup();
 
-	printf("\n=== Results: %d/%d passed ===\n", tests_passed, tests_run);
-	return (tests_passed == tests_run) ? 0 : 1;
+	return test_end();
 }

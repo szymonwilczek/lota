@@ -7,7 +7,10 @@ package server
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/binary"
+	"math/bits"
 	"testing"
 	"time"
 )
@@ -17,16 +20,18 @@ func FuzzParseToken(f *testing.F) {
 	// seed 1: valid serialized token (no crypto, just wire format)
 	nonce := [32]byte{0xAA, 0xBB, 0xCC}
 	policyDigest := [32]byte{}
-	runtimeDigest := computeRuntimeProtectDigest(nil)
+	runtimeDigest := computeRuntimeProtectDigest(nil, nil)
 	validUntil := uint64(time.Now().Add(2 * time.Minute).Unix())
 	attestData := []byte("fake-attest")
 	sig := []byte("fake-sig")
 	validTok, _ := SerializeToken(validUntil, 0x07, nonce,
-		TPMAlgRSASSA, 0x000B, 0x4001, policyDigest, runtimeDigest, nil, attestData, sig)
+		TPMAlgRSASSA, 0x000B, 0x4001, policyDigest, runtimeDigest, 0,
+		nil, nil, attestData, sig)
 	f.Add(validTok)
 
 	// seed 2: header-only (no attest/sig)
-	headerOnly, _ := SerializeToken(200, 0, [32]byte{}, 0, 0, 0, policyDigest, runtimeDigest, nil, nil, nil)
+	headerOnly, _ := SerializeToken(200, 0, [32]byte{}, 0, 0, 0,
+		policyDigest, runtimeDigest, 0, nil, nil, nil, nil)
 	f.Add(headerOnly)
 
 	// seed 3: too short
@@ -66,13 +71,15 @@ func FuzzParseToken(f *testing.F) {
 func FuzzParseWireHeader(f *testing.F) {
 	nonce := [32]byte{}
 	policyDigest := [32]byte{}
-	runtimeDigest := computeRuntimeProtectDigest(nil)
-	tok, _ := SerializeToken(0, 0, nonce, 0, 0, 0, policyDigest, runtimeDigest, nil, nil, nil)
+	runtimeDigest := computeRuntimeProtectDigest(nil, nil)
+	tok, _ := SerializeToken(0, 0, nonce, 0, 0, 0, policyDigest,
+		runtimeDigest, 0, nil, nil, nil, nil)
 	f.Add(tok)
 
 	// with payload
 	tok2, _ := SerializeToken(200, 0x07, nonce, TPMAlgRSASSA, 0x000B, 0x4001,
-		policyDigest, runtimeDigest, nil, make([]byte, 64), make([]byte, 32))
+		policyDigest, runtimeDigest, 0, nil, nil, make([]byte, 64),
+		make([]byte, 32))
 	f.Add(tok2)
 
 	f.Add([]byte{})
@@ -191,6 +198,33 @@ func FuzzParseRSAPublicKeySDK(f *testing.F) {
 		}
 		if again.N.Cmp(pub.N) != 0 || again.E != pub.E {
 			t.Fatal("RSA public key changed across marshal/parse roundtrip")
+		}
+	})
+}
+
+// Claims are taken from the evidence's own header and PCR values, so the
+// fuzzer reaches the event replay; a refusal must never read on.
+func FuzzVerifyBootEvidence(f *testing.F) {
+	evidence, _ := buildEvidence([]testEvent{
+		{evOn, evOn}, {evPK, nil}, {evSeparator, nil},
+	})
+	f.Add(evidence)
+	f.Add(evidence[:BootEvidenceHeaderSize])
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		claims := &Claims{}
+		if len(data) >= BootEvidenceHeaderSize {
+			claims.PCRMask = binary.LittleEndian.Uint32(data[4:])
+			n := bits.OnesCount32(claims.PCRMask) * sha256.Size
+			if len(data) >= BootEvidenceHeaderSize+n {
+				d := sha256.Sum256(data[BootEvidenceHeaderSize : BootEvidenceHeaderSize+n])
+				claims.PCRDigest = d[:]
+			}
+		}
+		sb, err := VerifyBootEvidence(claims, data)
+		if err != nil && sb {
+			t.Fatalf("refused evidence read on: %v", err)
 		}
 	})
 }

@@ -41,9 +41,6 @@ func TestLabeledCounter(t *testing.T) {
 	if vals["sig_fail"] != 1 {
 		t.Errorf("expected sig_fail=1, got %d", vals["sig_fail"])
 	}
-	if lc.Total() != 3 {
-		t.Errorf("expected total=3, got %d", lc.Total())
-	}
 }
 
 func TestLabeledCounter_Concurrent(t *testing.T) {
@@ -59,8 +56,8 @@ func TestLabeledCounter_Concurrent(t *testing.T) {
 	}
 	wg.Wait()
 
-	if lc.Total() != 100 {
-		t.Errorf("expected 100, got %d", lc.Total())
+	if got := lc.Values()["concurrent"]; got != 100 {
+		t.Errorf("expected 100, got %d", got)
 	}
 }
 
@@ -215,7 +212,14 @@ func TestExport_ReanchorOutcomes(t *testing.T) {
 	m := New()
 
 	output := m.Export()
-	for _, outcome := range []string{"strong", "lfa", "forced", "escalate"} {
+	outcomes := []string{"strong", "lfa", "mok", "boot_entries",
+		"forced", "escalate",
+		"agent_hash", "agent_hash_escalate"}
+	got := strings.Count(output, "lota_reanchors_total{")
+	if got != len(outcomes) {
+		t.Errorf("%d re-anchor series, want %d", got, len(outcomes))
+	}
+	for _, outcome := range outcomes {
 		want := `lota_reanchors_total{outcome="` + outcome + `"} 0`
 		if !strings.Contains(output, want) {
 			t.Errorf("expected zero-value %q in output", want)
@@ -251,6 +255,7 @@ func TestExport_AttestationLogLoss(t *testing.T) {
 	for _, want := range []string{
 		"lota_attestation_log_dropped_total 0",
 		"lota_attestation_log_failed_total 0",
+		"lota_attestation_log_events_lost_total 0",
 	} {
 		if !strings.Contains(output, want) {
 			t.Errorf("expected zero-value %q in output", want)
@@ -260,6 +265,8 @@ func TestExport_AttestationLogLoss(t *testing.T) {
 	m.AttestationRecordsDropped(3)
 	m.AttestationRecordsDropped(2)
 	m.AttestationRecordsFailed(4)
+	m.AttestationEventsLost(1)
+	m.AttestationEventsLost(2)
 
 	output = m.Export()
 	checks := []string{
@@ -267,6 +274,8 @@ func TestExport_AttestationLogLoss(t *testing.T) {
 		"lota_attestation_log_dropped_total 5",
 		"# TYPE lota_attestation_log_failed_total counter",
 		"lota_attestation_log_failed_total 4",
+		"# TYPE lota_attestation_log_events_lost_total counter",
+		"lota_attestation_log_events_lost_total 3",
 	}
 	for _, check := range checks {
 		if !strings.Contains(output, check) {

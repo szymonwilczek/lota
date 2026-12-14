@@ -4,14 +4,15 @@
  * A kernel floor refusal (lockdown, module signatures, appraisal scope)
  * is a state of the host, so it must leave as -ENOTSUP, the status
  * RestartPreventExitStatus stops on; a bare -EPERM restarts the unit every
- * five seconds. The floor is wrapped, so no result depends on the host.
+ * five seconds. A read a restart may clear keeps its errno. The floor is
+ * wrapped, so no result depends on the host.
  */
 
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
 
+#include "test.h"
 #include "../src/agent/agent.h"
 #include "../src/agent/main_utils.h"
 #include "../src/agent/startup_policy.h"
@@ -38,25 +39,10 @@ const char *mode_to_string(int mode)
 	return "monitor";
 }
 
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-58s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
+/* No socket owner here, so no verdict to drop */
+void ipc_runtime_coverage_forget(void)
+{
+}
 
 /* Secure Boot off: no lockdown, the floor answers -EPERM */
 static void test_validator_refuses_the_host_and_not_the_run(void)
@@ -78,8 +64,6 @@ static void test_validator_refuses_the_host_and_not_the_run(void)
 		FAIL("a host below the floor was accepted");
 	else if (ret != -ENOTSUP)
 		FAIL("the refusal is one systemd restarts into every five seconds");
-	else
-		PASS();
 }
 
 /* appraisal scope reaches no executable: -ENOENT, as a missing file */
@@ -98,8 +82,24 @@ static void test_a_scope_refusal_is_not_a_missing_file(void)
 
 	if (ret != -ENOTSUP)
 		FAIL("the refusal keeps an errno that says try again");
-	else
-		PASS();
+}
+
+/* lockdown unreadable: the read, not the host, failed */
+static void test_a_failed_read_is_not_a_refusal(void)
+{
+	struct agent_startup_policy policy = {
+		.mode = LOTA_MODE_MONITOR,
+	};
+	int ret;
+
+	TEST("a floor that could not be read is not refused for good");
+
+	floor_answer = -EIO;
+	floor_calls = 0;
+	ret = agent_validate_startup_policy(&policy);
+
+	if (ret != -EIO)
+		FAIL("a failed read reads as a host below the floor");
 }
 
 /* the apply path asks the floor again, after the commitment is spent */
@@ -120,8 +120,6 @@ static void test_the_apply_path_refuses_the_same_way(void)
 		FAIL("the apply path never asked the kernel floor");
 	else if (ret != -ENOTSUP)
 		FAIL("the same refusal means something else in the apply path");
-	else
-		PASS();
 }
 
 /* A host that meets the floor is not refused for it. */
@@ -142,19 +140,17 @@ static void test_a_host_that_meets_the_floor_passes(void)
 		FAIL("a policy with nothing else in it was refused");
 	else if (floor_calls != 1)
 		FAIL("the validator never asked the kernel floor");
-	else
-		PASS();
 }
 
 int main(void)
 {
-	printf("=== What a refused kernel floor tells the supervisor ===\n\n");
+	test_begin("startup refusal status");
 
 	test_validator_refuses_the_host_and_not_the_run();
 	test_a_scope_refusal_is_not_a_missing_file();
+	test_a_failed_read_is_not_a_refusal();
 	test_the_apply_path_refuses_the_same_way();
 	test_a_host_that_meets_the_floor_passes();
 
-	printf("\n=== %d/%d passed ===\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

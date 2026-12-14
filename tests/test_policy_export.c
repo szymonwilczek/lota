@@ -13,28 +13,9 @@
 #include <string.h>
 #include <stdbool.h>
 
+#include "test.h"
 #include "../src/agent/policy.h"
 #include "lota.h"
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-55s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
 
 static void build_full_snapshot(struct policy_snapshot *snap)
 {
@@ -94,16 +75,19 @@ static void build_full_snapshot(struct policy_snapshot *snap)
 static char *emit_to_string(const struct policy_snapshot *snap, size_t *out_len)
 {
 	static char buf[8192];
-	size_t written = 0;
+	FILE *mem;
 	int ret;
 
 	memset(buf, 0, sizeof(buf));
-	ret = policy_emit_to_buf(snap, buf, sizeof(buf), &written);
-	if (ret != 0)
+	mem = fmemopen(buf, sizeof(buf), "w");
+	if (!mem)
+		return NULL;
+	ret = policy_emit(snap, mem);
+	if (fclose(mem) != 0 || ret != 0)
 		return NULL;
 
 	if (out_len)
-		*out_len = written;
+		*out_len = strlen(buf);
 	return buf;
 }
 
@@ -150,7 +134,6 @@ static void test_emit_full_snapshot(void)
 		FAIL("missing description field");
 		return;
 	}
-	PASS();
 }
 
 static void test_emit_metadata_comments(void)
@@ -178,7 +161,6 @@ static void test_emit_metadata_comments(void)
 		FAIL("missing generator comment");
 		return;
 	}
-	PASS();
 }
 
 static void test_emit_pcr_values(void)
@@ -228,8 +210,6 @@ static void test_emit_pcr_values(void)
 		FAIL("missing pcrs: section");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_emit_kernel_hash(void)
@@ -286,8 +266,6 @@ static void test_emit_kernel_hash(void)
 		FAIL("a file the agent read is attributed the digest");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_emit_agent_hash(void)
@@ -318,8 +296,6 @@ static void test_emit_agent_hash(void)
 		FAIL("missing agent path comment");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_emit_security_flags(void)
@@ -359,8 +335,6 @@ static void test_emit_security_flags(void)
 		FAIL("require_ima_appraisal should follow the host");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_emit_no_pcrs(void)
@@ -387,8 +361,6 @@ static void test_emit_no_pcrs(void)
 		FAIL("expected 'pcrs: {}' for no valid PCRs");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_emit_no_kernel_hash(void)
@@ -422,8 +394,6 @@ static void test_emit_no_kernel_hash(void)
 		FAIL("the empty list does not say why it is empty");
 		return;
 	}
-
-	PASS();
 }
 
 /*
@@ -437,7 +407,7 @@ static void test_emit_never_offers_a_register_as_the_kernel_pin(void)
 	struct policy_snapshot snap;
 	char *yaml;
 
-	TEST("policy_emit - an unreadable log does not fall back to a register");
+	TEST("policy_emit - an unreadable log never falls back to a register");
 
 	memset(&snap, 0, sizeof(snap));
 	snprintf(snap.name, sizeof(snap.name), "bad-log");
@@ -468,8 +438,6 @@ static void test_emit_never_offers_a_register_as_the_kernel_pin(void)
 		FAIL("the empty list does not say the log could not be parsed");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_emit_no_agent_hash(void)
@@ -492,8 +460,6 @@ static void test_emit_no_agent_hash(void)
 		FAIL("expected 'agent_hashes: []'");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_emit_all_security_disabled(void)
@@ -532,8 +498,6 @@ static void test_emit_all_security_disabled(void)
 		FAIL("require_lockdown should be false");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_emit_all_security_enabled(void)
@@ -576,8 +540,6 @@ static void test_emit_all_security_enabled(void)
 		FAIL("require_lockdown should be true");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_emit_null_args(void)
@@ -598,38 +560,6 @@ static void test_emit_null_args(void)
 		FAIL("expected -EINVAL for NULL output");
 		return;
 	}
-
-	PASS();
-}
-
-static void test_emit_to_buf_null_args(void)
-{
-	TEST("policy_emit_to_buf - NULL arguments return EINVAL");
-
-	struct policy_snapshot snap;
-	memset(&snap, 0, sizeof(snap));
-	char buf[128];
-	size_t written;
-
-	int ret = policy_emit_to_buf(NULL, buf, sizeof(buf), &written);
-	if (ret != -EINVAL) {
-		FAIL("expected -EINVAL for NULL snap");
-		return;
-	}
-
-	ret = policy_emit_to_buf(&snap, NULL, sizeof(buf), &written);
-	if (ret != -EINVAL) {
-		FAIL("expected -EINVAL for NULL buf");
-		return;
-	}
-
-	ret = policy_emit_to_buf(&snap, buf, 0, &written);
-	if (ret != -EINVAL) {
-		FAIL("expected -EINVAL for zero buf_size");
-		return;
-	}
-
-	PASS();
 }
 
 static void test_emit_verifier_fields(void)
@@ -670,12 +600,10 @@ static void test_emit_verifier_fields(void)
 			char msg[128];
 			snprintf(msg, sizeof(msg), "missing required key: %s",
 				 required_keys[i]);
-			FAIL(msg);
+			FAIL("%s", msg);
 			return;
 		}
 	}
-
-	PASS();
 }
 
 static void test_emit_spdx_header(void)
@@ -697,8 +625,6 @@ static void test_emit_spdx_header(void)
 		FAIL("missing SPDX header");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_emit_partial_pcrs(void)
@@ -740,39 +666,6 @@ static void test_emit_partial_pcrs(void)
 		FAIL("PCR 14 should be absent (invalid)");
 		return;
 	}
-
-	PASS();
-}
-
-static void test_emit_written_count(void)
-{
-	TEST("policy_emit_to_buf - written count matches strlen");
-
-	struct policy_snapshot snap;
-	build_full_snapshot(&snap);
-
-	char buf[8192];
-	size_t written = 0;
-	int ret = policy_emit_to_buf(&snap, buf, sizeof(buf), &written);
-	if (ret != 0) {
-		FAIL("emit_to_buf returned error");
-		return;
-	}
-
-	if (written != strlen(buf)) {
-		char msg[128];
-		snprintf(msg, sizeof(msg), "written=%zu, strlen=%zu", written,
-			 strlen(buf));
-		FAIL(msg);
-		return;
-	}
-
-	if (written == 0) {
-		FAIL("written should be > 0");
-		return;
-	}
-
-	PASS();
 }
 
 static void test_export_pcrs_omit_grub_registers(void)
@@ -794,11 +687,11 @@ static void test_export_pcrs_omit_grub_registers(void)
 	 * static pin then fails healthy host, so they must not be in the export set
 	 */
 	for (size_t i = 0; i < count; i++) {
-		if (pcrs[i] == POLICY_PCR_8) {
+		if (pcrs[i] == 8) {
 			FAIL("PCR 8 must not be exported (grubenv drift)");
 			return;
 		}
-		if (pcrs[i] == POLICY_PCR_9) {
+		if (pcrs[i] == 9) {
 			FAIL("PCR 9 must not be exported (grubenv drift)");
 			return;
 		}
@@ -812,15 +705,12 @@ static void test_export_pcrs_omit_grub_registers(void)
 			return;
 		}
 	}
-
-	PASS();
 }
 
 int main(void)
 {
-	printf("\n=== LOTA Policy Export - Test Suite ===\n\n");
+	test_begin("policy export");
 
-	printf("YAML Serialization:\n");
 	test_emit_full_snapshot();
 	test_emit_metadata_comments();
 	test_emit_pcr_values();
@@ -828,7 +718,6 @@ int main(void)
 	test_emit_agent_hash();
 	test_emit_security_flags();
 
-	printf("\nEdge Cases:\n");
 	test_emit_no_pcrs();
 	test_emit_no_kernel_hash();
 	test_emit_never_offers_a_register_as_the_kernel_pin();
@@ -837,23 +726,12 @@ int main(void)
 	test_emit_all_security_disabled();
 	test_emit_all_security_enabled();
 
-	printf("\nError Handling:\n");
 	test_emit_null_args();
-	test_emit_to_buf_null_args();
 
-	printf("\nVerifier Compatibility:\n");
 	test_emit_verifier_fields();
 	test_emit_spdx_header();
-	test_emit_written_count();
 
-	printf("\nExport PCR selection:\n");
 	test_export_pcrs_omit_grub_registers();
 
-	printf("\n=== Results: %d/%d passed", tests_passed, tests_run);
-	if (tests_passed < tests_run) {
-		printf(" (%d FAILED)", tests_run - tests_passed);
-	}
-	printf(" ===\n\n");
-
-	return tests_passed < tests_run ? 1 : 0;
+	return test_end();
 }

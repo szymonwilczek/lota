@@ -33,7 +33,7 @@ func TestOpenDB_InMemory(t *testing.T) {
 		t.Errorf("Schema version: got %d, want %d", version, expectedVersion)
 	}
 
-	t.Logf("✓ In-memory database opened with schema v%d", expectedVersion)
+	t.Logf("In-memory database opened with schema v%d", expectedVersion)
 }
 
 func TestOpenDB_FileSystem(t *testing.T) {
@@ -71,7 +71,7 @@ func TestOpenDB_FileSystem(t *testing.T) {
 		t.Errorf("Schema version after reopen: got %d, want %d", version, expectedVersion)
 	}
 
-	t.Log("✓ File-based database created and reopened successfully")
+	t.Log("File-based database created and reopened successfully")
 }
 
 func TestOpenDB_CreatesParentDirectory(t *testing.T) {
@@ -95,7 +95,7 @@ func TestOpenDB_CreatesParentDirectory(t *testing.T) {
 		t.Fatalf("Database file was not created: %v", err)
 	}
 
-	t.Log("✓ Missing database parent directory created")
+	t.Log("Missing database parent directory created")
 }
 
 func TestMigrations_Idempotent(t *testing.T) {
@@ -119,7 +119,7 @@ func TestMigrations_Idempotent(t *testing.T) {
 		t.Errorf("Schema version after double migration: got %d, want %d", version, expectedVersion)
 	}
 
-	t.Log("✓ Migrations are idempotent")
+	t.Log("Migrations are idempotent")
 }
 
 func TestMigrations_TablesExist(t *testing.T) {
@@ -131,7 +131,7 @@ func TestMigrations_TablesExist(t *testing.T) {
 	}
 	defer db.Close()
 
-	expectedTables := []string{"schema_version", "clients", "baselines", "used_nonces", "revocations", "hardware_bans", "audit_log", "attestation_log"}
+	expectedTables := []string{"schema_version", "baselines", "used_nonces", "revocations", "hardware_bans", "audit_log", "attestation_log"}
 
 	for _, table := range expectedTables {
 		t.Run(table, func(t *testing.T) {
@@ -147,7 +147,7 @@ func TestMigrations_TablesExist(t *testing.T) {
 		})
 	}
 
-	t.Log("✓ All expected tables exist")
+	t.Log("All expected tables exist")
 }
 
 func TestMigrations_IndexExists(t *testing.T) {
@@ -159,7 +159,7 @@ func TestMigrations_IndexExists(t *testing.T) {
 	}
 	defer db.Close()
 
-	for _, indexName := range []string{"idx_used_nonces_used_at", "idx_clients_aik_der_unique"} {
+	for _, indexName := range []string{"idx_used_nonces_used_at"} {
 		t.Run(indexName, func(t *testing.T) {
 			var name string
 			err = db.QueryRow(
@@ -172,7 +172,7 @@ func TestMigrations_IndexExists(t *testing.T) {
 		})
 	}
 
-	t.Log("✓ Required indexes exist")
+	t.Log("Required indexes exist")
 }
 
 func TestMigrations_PCR14Constraint(t *testing.T) {
@@ -204,7 +204,7 @@ func TestMigrations_PCR14Constraint(t *testing.T) {
 		t.Errorf("Failed to insert valid PCR14: %v", err)
 	}
 
-	t.Log("✓ PCR14 length constraint enforced at database level")
+	t.Log("PCR14 length constraint enforced at database level")
 }
 
 func TestOpenDB_WALMode(t *testing.T) {
@@ -231,7 +231,7 @@ func TestOpenDB_WALMode(t *testing.T) {
 		t.Errorf("Journal mode: got %s, want wal", journalMode)
 	}
 
-	t.Logf("✓ WAL mode active: %s", journalMode)
+	t.Logf("WAL mode active: %s", journalMode)
 }
 
 func TestOpenDB_PragmasAppliedPerConnection(t *testing.T) {
@@ -300,42 +300,4 @@ func TestOpenDB_PragmasAppliedPerConnection(t *testing.T) {
 
 	check(t, conn1, "conn1")
 	check(t, conn2, "conn2")
-}
-
-// SQLITE_CONSTRAINT_* extended result codes.
-// verifier maps a UNIQUE / PRIMARY KEY violation back to ErrAIKAlreadyRegistered;
-// it must not do the same for a NOT NULL, CHECK or FOREIGN KEY violation, which
-// all share the SQLITE_CONSTRAINT low byte (19) but mean a genuine storage error.
-func TestIsSQLiteUniqueViolationCode(t *testing.T) {
-	const (
-		sqliteConstraintBase       = 19   // SQLITE_CONSTRAINT
-		sqliteConstraintCheck      = 275  // SQLITE_CONSTRAINT_CHECK
-		sqliteConstraintForeignKey = 787  // SQLITE_CONSTRAINT_FOREIGNKEY
-		sqliteConstraintNotNull    = 1299 // SQLITE_CONSTRAINT_NOTNULL
-		sqliteConstraintPrimaryKey = 1555 // SQLITE_CONSTRAINT_PRIMARYKEY
-		sqliteConstraintUnique     = 2067 // SQLITE_CONSTRAINT_UNIQUE
-	)
-
-	cases := []struct {
-		name string
-		code int
-		want bool
-	}{
-		{"unique", sqliteConstraintUnique, true},
-		{"primary_key", sqliteConstraintPrimaryKey, true},
-		{"bare_constraint", sqliteConstraintBase, false},
-		{"not_null", sqliteConstraintNotNull, false},
-		{"check", sqliteConstraintCheck, false},
-		{"foreign_key", sqliteConstraintForeignKey, false},
-		{"unrelated_ok", 0, false},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := isSQLiteUniqueViolationCode(tc.code); got != tc.want {
-				t.Fatalf("isSQLiteUniqueViolationCode(%d) = %v, want %v",
-					tc.code, got, tc.want)
-			}
-		})
-	}
 }

@@ -15,28 +15,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "test.h"
 #include "lota_envelope.h"
 #include "lota_seal.h"
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                        \
-	do {                                              \
-		tests_run++;                              \
-		printf("  [%2d] %-58s", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(reason)                           \
-	do {                                   \
-		printf("FAIL (%s)\n", reason); \
-	} while (0)
 
 static void fill_meta(struct lota_envelope_meta *m)
 {
@@ -92,7 +73,6 @@ static void test_serialize_roundtrip(void)
 		FAIL("field mismatch");
 		return;
 	}
-	PASS();
 }
 
 static void test_serialize_rejects_bad_fields(void)
@@ -128,7 +108,6 @@ static void test_serialize_rejects_bad_fields(void)
 		FAIL("NULL meta");
 		return;
 	}
-	PASS();
 }
 
 static void test_parse_rejects_malformed(void)
@@ -177,7 +156,6 @@ static void test_parse_rejects_malformed(void)
 		FAIL("short body");
 		return;
 	}
-	PASS();
 }
 
 /* same refusal vocabulary as the direct blob */
@@ -257,8 +235,6 @@ static void test_parse_names_the_field_it_refused(void)
 		FAIL("trailing slack");
 		return;
 	}
-
-	PASS();
 }
 
 /* read off written bytes; LSEL twin in test_seal_blob.c */
@@ -272,7 +248,6 @@ static void test_magic_is_the_four_bytes_the_header_names(void)
 		FAIL("the blob does not start with LENV");
 		return;
 	}
-	PASS();
 }
 
 static void test_is_envelope(void)
@@ -304,7 +279,6 @@ static void test_is_envelope(void)
 		FAIL("short buffer misdetected");
 		return;
 	}
-	PASS();
 }
 
 static void test_aead_roundtrip(void)
@@ -345,7 +319,6 @@ static void test_aead_roundtrip(void)
 		FAIL("plaintext mismatch");
 		return;
 	}
-	PASS();
 }
 
 static void test_aead_rejects_tamper(void)
@@ -389,6 +362,12 @@ static void test_aead_rejects_tamper(void)
 		FAIL("tag tamper accepted");
 		return;
 	}
+	for (unsigned i = 0; i < sizeof(got); i++) {
+		if (got[i] != 0) {
+			FAIL("unverified plaintext left behind");
+			return;
+		}
+	}
 
 	/* wrong KEK */
 	uint8_t bad_kek[LOTA_ENVELOPE_KEK_SIZE];
@@ -409,7 +388,6 @@ static void test_aead_rejects_tamper(void)
 		FAIL("AAD tamper accepted");
 		return;
 	}
-	PASS();
 }
 
 static void test_aead_rejects_bad_args(void)
@@ -435,12 +413,11 @@ static void test_aead_rejects_bad_args(void)
 		FAIL("open zero len");
 		return;
 	}
-	PASS();
 }
 
 int main(void)
 {
-	printf("Running LOTA sealed-envelope tests...\n\n");
+	test_begin("seal envelope");
 
 	test_serialize_roundtrip();
 	test_serialize_rejects_bad_fields();
@@ -452,6 +429,5 @@ int main(void)
 	test_aead_rejects_tamper();
 	test_aead_rejects_bad_args();
 
-	printf("\n%d/%d tests passed\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

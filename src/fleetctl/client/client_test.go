@@ -11,10 +11,12 @@ package client
 
 import (
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -73,6 +75,32 @@ func TestNewRejectsBadConfig(t *testing.T) {
 				t.Fatalf("New(%+v) accepted invalid config", tc.cfg)
 			}
 		})
+	}
+}
+
+func TestCAKeepsDefaultTransport(t *testing.T) {
+	h := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(h))
+	t.Cleanup(srv.Close)
+	caPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: srv.Certificate().Raw,
+	})
+
+	c, err := New(Config{ServerURL: srv.URL, CACertPEM: caPEM})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, ok := c.httpc.Transport.(*http.Transport)
+	if !ok || tr.Proxy == nil || reflect.ValueOf(tr.Proxy).Pointer() !=
+		reflect.ValueOf(http.ProxyFromEnvironment).Pointer() {
+		t.Fatal("a CA transport drops the proxy from the environment")
+	}
+	if h, err := c.Health(); err != nil || h.Status != "ok" {
+		t.Fatalf("Health() = %+v, %v", h, err)
 	}
 }
 
@@ -146,25 +174,25 @@ func TestStats(t *testing.T) {
 
 func TestListClientsPagination(t *testing.T) {
 	c, rec := fakeVerifier(t, http.StatusOK,
-		`{"clients":["a","b"],"count":2,"total":10,"limit":2,"offset":4}`)
+		`{"clients":["a","b"],"count":2,"next":"b"}`)
 
-	page, err := c.ListClients(2, 4)
+	page, err := c.ListClients(2, "0")
 	if err != nil {
 		t.Fatalf("ListClients: %v", err)
 	}
-	if rec.path != "/api/v1/clients" || rec.query != "limit=2&offset=4" {
+	if rec.path != "/api/v1/clients" || rec.query != "after=0&limit=2" {
 		t.Fatalf("request = %s?%s", rec.path, rec.query)
 	}
-	if page.Total != 10 || len(page.Clients) != 2 {
+	if page.Next != "b" || len(page.Clients) != 2 {
 		t.Fatalf("page = %+v", page)
 	}
 }
 
 func TestListClientsDefaultsOmitQuery(t *testing.T) {
 	c, rec := fakeVerifier(t, http.StatusOK,
-		`{"clients":[],"count":0,"total":0,"limit":100,"offset":0}`)
+		`{"clients":[],"count":0}`)
 
-	if _, err := c.ListClients(0, 0); err != nil {
+	if _, err := c.ListClients(0, ""); err != nil {
 		t.Fatalf("ListClients: %v", err)
 	}
 	if rec.query != "" {

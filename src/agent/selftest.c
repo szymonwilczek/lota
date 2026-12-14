@@ -2,7 +2,6 @@
 /* Copyright (C) 2026 Szymon Wilczek */
 /*
  * LOTA Agent - Self-test commands
- * TPM and IOMMU diagnostic test subcommands
  */
 
 #include <errno.h>
@@ -19,6 +18,7 @@
 #include "../../include/lota_envelope.h"
 #include "../../include/lota_seal.h"
 #include "agent.h"
+#include "aik_cert.h"
 #include "iommu.h"
 #include "profile.h"
 #include "publishers.h"
@@ -36,6 +36,138 @@ void print_hex(const char *label, const uint8_t *data, size_t len)
 	if (len > 32)
 		printf("...");
 	printf("\n");
+}
+
+/* @whose: the publisher, or NULL for the TPM_AIK_META_PATH key */
+static void selftest_quote_one_key(struct selftest_tally *tally,
+				   const char *whose)
+{
+	uint32_t handle = g_agent.tpm_ctx.aik_handle;
+	int ret;
+
+	if (selftest_aik_plan(tpm_handle_holds_object(
+		    &g_agent.tpm_ctx, handle)) == SELFTEST_AIK_SKIP) {
+		/* the key and the quote */
+		selftest_skip(tally);
+		if (whose)
+			printf("%s: no key at handle 0x%08X, and this command "
+			       "does not create one.\n",
+			       whose, handle);
+		else
+			printf("No attestation key at handle 0x%08X, and this "
+			       "command does not create one: a key "
+			       "provisioned here would outlive it and hold "
+			       "one of the TPM's persistent objects.\n"
+			       "Start lota-agent.service, or enroll with a "
+			       "publisher, to provision one.\n",
+			       handle);
+		selftest_skip(tally);
+		return;
+	}
+
+	if (whose)
+		printf("%s: attestation key at handle 0x%08X\n", whose, handle);
+	else
+		printf("Using the attestation key at handle 0x%08X...\n",
+		       handle);
+
+	ret = tpm_load_aik(&g_agent.tpm_ctx);
+	switch (selftest_aik_load_plan(ret)) {
+	case SELFTEST_AIK_LOAD_QUOTE:
+		selftest_record(tally, ret);
+		break;
+	case SELFTEST_AIK_LOAD_SKIP:
+		/* bind_target() and the daemon's startup provision the key */
+		printf("The key at 0x%08X has no authorization record; this "
+		       "command does not replace it. lota-agent.service gives "
+		       "it a fresh one when %s.\n",
+		       handle,
+		       whose ? "it binds a lota.conf profile of this "
+			       "publisher" :
+			       "it runs with no publisher bound");
+		/* the key and the quote */
+		selftest_skip(tally);
+		selftest_skip(tally);
+		return;
+	case SELFTEST_AIK_LOAD_FAIL:
+		selftest_record(tally, ret);
+		fprintf(stderr, "AIK could not be loaded: %s\n",
+			tpm_strerror(ret));
+		printf("Skipped: there is no attestation key to quote with.\n");
+		selftest_skip(tally);
+		return;
+	}
+	printf("AIK ready\n");
+
+	{
+		struct tpm_quote_response quote_resp;
+		uint8_t test_nonce[LOTA_NONCE_SIZE];
+		uint32_t quote_pcr_mask;
+
+		/* production uses the server's challenge */
+		printf("Generating test nonce...\n");
+		if (getrandom(test_nonce, LOTA_NONCE_SIZE, 0) !=
+		    LOTA_NONCE_SIZE) {
+			fprintf(stderr, "getrandom failed: %s\n",
+				strerror(errno));
+			selftest_record(tally, -EIO);
+			return;
+		}
+		print_hex("Nonce", test_nonce, LOTA_NONCE_SIZE);
+
+		quote_pcr_mask = (1U << 0) | (1U << 1) | (1U << LOTA_PCR_SELF);
+		printf("\nRequesting quote for PCRs 0, 1, %d...\n",
+		       LOTA_PCR_SELF);
+		printf("An authorization the TPM refuses here for a "
+		       "DA-protected key spends one dictionary-attack "
+		       "attempt, which the chip forgives on its own "
+		       "schedule.\n");
+
+		ret = tpm_quote(&g_agent.tpm_ctx, test_nonce, quote_pcr_mask,
+				&quote_resp);
+		selftest_record(tally, ret);
+		if (ret < 0) {
+			fprintf(stderr, "TPM Quote failed: %s\n",
+				tpm_strerror(ret));
+			return;
+		}
+
+		printf("Quote generated successfully!\n\n");
+		printf("Attestation data size: %u bytes\n",
+		       quote_resp.attest_size);
+		printf("Signature algorithm: 0x%04X\n", quote_resp.sig_alg);
+		printf("Signature size: %u bytes\n", quote_resp.signature_size);
+		print_hex("Signature", quote_resp.signature,
+			  quote_resp.signature_size);
+		printf("\nPCR values in quote:\n");
+		print_hex("  PCR 0", quote_resp.pcr_values[0], LOTA_HASH_SIZE);
+		print_hex("  PCR 1", quote_resp.pcr_values[1], LOTA_HASH_SIZE);
+		print_hex("  PCR 14", quote_resp.pcr_values[LOTA_PCR_SELF],
+			  LOTA_HASH_SIZE);
+	}
+}
+
+static void selftest_quote_publisher_keys(struct selftest_tally *tally,
+					  const struct publisher_entry *entries,
+					  size_t count)
+{
+	for (size_t i = 0; i < count; i++) {
+		struct profile_paths paths;
+
+		if (!entries[i].has_aik_handle)
+			continue;
+
+		printf("\n");
+		if (profile_paths_from_id(LOTA_PROFILE_BASE_DIR, entries[i].id,
+					  &paths) < 0 ||
+		    tpm_bind_profile(&g_agent.tpm_ctx, &paths) < 0) {
+			fprintf(stderr, "  %s: could not open the profile\n",
+				entries[i].id);
+			selftest_record(tally, -EIO);
+			continue;
+		}
+		selftest_quote_one_key(tally, entries[i].id);
+	}
 }
 
 int test_tpm(void)
@@ -101,7 +233,6 @@ int test_tpm(void)
 		print_hex("PCR 10", pcr_value, LOTA_HASH_SIZE);
 	}
 
-	/* hash kernel image */
 	printf("\nFinding current kernel...\n");
 	{
 		int k_err = tpm_get_current_kernel_path(
@@ -125,7 +256,6 @@ int test_tpm(void)
 		}
 	}
 
-	/* self-measurement test */
 	printf("\n=== Self-Measurement Test ===\n\n");
 
 	len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
@@ -146,7 +276,7 @@ int test_tpm(void)
 		}
 	}
 
-	printf("\nReading PCR %d before extend...\n", LOTA_PCR_SELF);
+	printf("\nReading PCR %d...\n", LOTA_PCR_SELF);
 	ret = tpm_read_pcr(&g_agent.tpm_ctx, LOTA_PCR_SELF, TPM2_ALG_SHA256,
 			   pcr_value);
 	selftest_record(&tally, ret);
@@ -154,124 +284,57 @@ int test_tpm(void)
 		fprintf(stderr, "Failed to read PCR %d: %s\n", LOTA_PCR_SELF,
 			tpm_strerror(ret));
 	} else {
-		print_hex("PCR 14 (before)", pcr_value, LOTA_HASH_SIZE);
+		print_hex("PCR 14", pcr_value, LOTA_HASH_SIZE);
 	}
 
-	printf("\nExtending self-hash into PCR %d...\n", LOTA_PCR_SELF);
-	ret = self_measure(&g_agent.tpm_ctx);
+	printf("\nChecking PCR %d against this binary's commitment...\n",
+	       LOTA_PCR_SELF);
+	ret = self_check_commitment(&g_agent.tpm_ctx);
 	selftest_record(&tally, ret);
-	if (ret < 0) {
-		fprintf(stderr, "Self-measurement failed: %s\n",
-			strerror(-ret));
-	} else {
-		printf("Self-measurement successful\n");
-	}
+	if (ret < 0)
+		fprintf(stderr, "PCR 14 check FAILED: %s\n", strerror(-ret));
+	else if (g_agent.tpm_ctx.boot_commitment_state ==
+		 TPM_PCR14_AWAITING_EXTEND)
+		printf("PCR 14 waits for this boot's commitment; the daemon "
+		       "extends it at startup\n");
+	else
+		printf("PCR 14 holds this binary's commitment\n");
 
-	printf("\nReading PCR %d after extend...\n", LOTA_PCR_SELF);
-	ret = tpm_read_pcr(&g_agent.tpm_ctx, LOTA_PCR_SELF, TPM2_ALG_SHA256,
-			   pcr_value);
-	selftest_record(&tally, ret);
-	if (ret < 0) {
-		fprintf(stderr, "Failed to read PCR %d: %s\n", LOTA_PCR_SELF,
-			tpm_strerror(ret));
-	} else {
-		print_hex("PCR 14 (after)", pcr_value, LOTA_HASH_SIZE);
-	}
+	printf("\n=== AIK and Quote Test ===\n\n");
 
-	/* AIK test.
-	 *
-	 * A probe reports state, it does not create it: provisioning here
-	 * would persist a key that outlives the command and take one of
-	 * the TPM's persistent objects, which is the ceiling on how many
-	 * publishers this host can answer to.
-	 */
-	printf("\n=== AIK Test ===\n\n");
+	{
+		struct publisher_entry *entries = NULL;
+		size_t count = 0;
+		size_t held = 0;
+		int list_rc;
 
-	if (selftest_aik_plan(tpm_handle_holds_object(
-		    &g_agent.tpm_ctx, g_agent.tpm_ctx.aik_handle)) ==
-	    SELFTEST_AIK_SKIP) {
-		selftest_skip(&tally);
-		printf("No attestation key at handle 0x%08X, and this "
-		       "command does not create one: a key provisioned here "
-		       "would outlive it and hold one of the TPM's "
-		       "persistent objects.\n"
-		       "Start lota-agent.service, or enroll with a publisher, "
-		       "to provision one.\n",
-		       g_agent.tpm_ctx.aik_handle);
-		ret = -ENOENT;
-	} else {
-		printf("Using the attestation key at handle 0x%08X...\n",
-		       g_agent.tpm_ctx.aik_handle);
-		ret = tpm_provision_aik(&g_agent.tpm_ctx);
-		selftest_record(&tally, ret);
-		if (ret < 0) {
-			fprintf(stderr, "AIK could not be loaded: %s\n",
-				tpm_strerror(ret));
+		list_rc = publishers_list_alloc(LOTA_PROFILE_BASE_DIR, &entries,
+						&count);
+		if (list_rc < 0)
 			fprintf(stderr,
-				"Note: May require owner hierarchy authorization\n");
+				"Could not read %s: %s. Reporting on the "
+				"records that predate publishers.\n",
+				LOTA_PROFILE_BASE_DIR, strerror(-list_rc));
+		else
+			held = publishers_keys_held(entries, count);
+
+		if (selftest_quote_key(held) == SELFTEST_QUOTE_PER_PUBLISHER) {
+			printf("This host answers to %zu publisher(s) "
+			       "holding a key of their own, and those keys "
+			       "are what it attests with. The record at %s "
+			       "predates them and names handle 0x%08X, which "
+			       "is not a key this host attests with, so "
+			       "nothing here reads it.\n",
+			       held, TPM_AIK_META_PATH,
+			       g_agent.tpm_ctx.aik_handle);
+			selftest_quote_publisher_keys(&tally, entries, count);
 		} else {
-			printf("AIK ready\n");
+			printf("No publisher holds a key on this host, so the "
+			       "records that predate publishers name the key "
+			       "it attests with.\n\n");
+			selftest_quote_one_key(&tally, NULL);
 		}
-	}
-
-	/* Needs the key above, so it follows its verdict. */
-	printf("\n=== TPM Quote Test ===\n\n");
-
-	if (ret != 0) {
-		printf("Skipped: there is no attestation key to quote with.\n");
-		selftest_skip(&tally);
-	}
-
-	if (ret == 0) {
-		struct tpm_quote_response quote_resp;
-		uint8_t test_nonce[LOTA_NONCE_SIZE];
-		uint32_t quote_pcr_mask;
-
-		/* Generate random test nonce (production path uses server
-		 * challenge) */
-		printf("Generating test nonce...\n");
-		if (getrandom(test_nonce, LOTA_NONCE_SIZE, 0) !=
-		    LOTA_NONCE_SIZE) {
-			fprintf(stderr, "getrandom failed: %s\n",
-				strerror(errno));
-			tpm_cleanup(&g_agent.tpm_ctx);
-			return -1;
-		}
-		print_hex("Nonce", test_nonce, LOTA_NONCE_SIZE);
-
-		/* quote pcrs: 0,1,14 */
-		quote_pcr_mask = (1U << 0) | (1U << 1) | (1U << LOTA_PCR_SELF);
-		printf("\nRequesting quote for PCRs 0, 1, %d...\n",
-		       LOTA_PCR_SELF);
-		printf("An authorization the TPM refuses here spends one "
-		       "dictionary-attack attempt, which the chip forgives on "
-		       "its own schedule.\n");
-
-		ret = tpm_quote(&g_agent.tpm_ctx, test_nonce, quote_pcr_mask,
-				&quote_resp);
-		selftest_record(&tally, ret);
-		if (ret < 0) {
-			fprintf(stderr, "TPM Quote failed: %s\n",
-				tpm_strerror(ret));
-		} else {
-			printf("Quote generated successfully!\n\n");
-			printf("Attestation data size: %u bytes\n",
-			       quote_resp.attest_size);
-			printf("Signature algorithm: 0x%04X\n",
-			       quote_resp.sig_alg);
-			printf("Signature size: %u bytes\n",
-			       quote_resp.signature_size);
-			print_hex("Signature", quote_resp.signature,
-				  quote_resp.signature_size);
-			printf("\nPCR values in quote:\n");
-			print_hex("  PCR 0", quote_resp.pcr_values[0],
-				  LOTA_HASH_SIZE);
-			print_hex("  PCR 1", quote_resp.pcr_values[1],
-				  LOTA_HASH_SIZE);
-			print_hex("  PCR 14",
-				  quote_resp.pcr_values[LOTA_PCR_SELF],
-				  LOTA_HASH_SIZE);
-		}
+		free(entries);
 	}
 
 	tpm_cleanup(&g_agent.tpm_ctx);
@@ -303,8 +366,8 @@ int test_iommu(void)
 			printf("  - Enable VT-d/AMD-Vi in BIOS\n");
 		}
 		if (!(status.flags & IOMMU_FLAG_CMDLINE_SET)) {
-			printf("  - Add 'intel_iommu=on' or 'amd_iommu=force' "
-			       "to kernel cmdline\n");
+			printf("  - Add 'intel_iommu=on' or "
+			       "'amd_iommu=force_enable' to kernel cmdline\n");
 		}
 		if (!(status.flags & IOMMU_FLAG_DMA_REMAP)) {
 			printf("  - Check dmesg for IOMMU initialization "
@@ -314,18 +377,13 @@ int test_iommu(void)
 	}
 }
 
-/*
- * Read all of stdin into buf (capacity cap). Returns the byte count via
- * *out_len, -E2BIG if the input exceeds cap, or a negative errno. Reading
- * the secret / blob from stdin keeps it out of argv and the environment.
- */
+/* stdin keeps the secret out of argv and the environment; -E2BIG past @cap */
 static int read_all_stdin(uint8_t *buf, size_t cap, size_t *out_len)
 {
 	size_t total = 0;
 
 	for (;;) {
 		if (total == cap) {
-			/* probe for a trailing byte to detect overflow */
 			uint8_t extra;
 			ssize_t n = read(STDIN_FILENO, &extra, 1);
 			if (n > 0)
@@ -372,7 +430,7 @@ static int parse_seal_mask(const char *str, uint32_t *out_mask)
 	unsigned long v;
 
 	if (!str) {
-		*out_mask = 0; /* 0 -> tpm_seal_secret picks the default */
+		*out_mask = 0;
 		return 0;
 	}
 	errno = 0;
@@ -385,10 +443,6 @@ static int parse_seal_mask(const char *str, uint32_t *out_mask)
 	return 0;
 }
 
-/*
- * do_seal - read a secret from stdin, seal it to the PCR state, write the
- * sealed blob to stdout. Operator/root tool; never exposed over IPC.
- */
 int do_seal(const char *pcr_str)
 {
 	uint8_t *secret = NULL;
@@ -403,10 +457,7 @@ int do_seal(const char *pcr_str)
 		return 1;
 	}
 
-	/*
-	 * Heap buffers: an envelope payload reaches LOTA_ENVELOPE_MAX_PAYLOAD
-	 * (64 KiB), too large for the stack.
-	 */
+	/* 64 KiB: too large for the stack */
 	secret = malloc(LOTA_ENVELOPE_MAX_PAYLOAD);
 	blob = malloc(LOTA_ENVELOPE_MAX_BLOB);
 	if (!secret || !blob) {
@@ -426,11 +477,7 @@ int do_seal(const char *pcr_str)
 		goto out;
 	}
 
-	/*
-	 * Silence the TSS library's own WARNING/ERROR spam: seal/unseal print
-	 * their own clear diagnostics via tpm_strerror().
-	 * overwrite=0 leaves an operator-set TSS2_LOG untouched for debugging.
-	 */
+	/* the failure is worded through tpm_strerror() */
 	setenv("TSS2_LOG", "all+none", 0);
 
 	ret = tpm_init(&g_agent.tpm_ctx);
@@ -440,10 +487,6 @@ int do_seal(const char *pcr_str)
 		goto out;
 	}
 
-	/*
-	 * Direct TPM2_Seal up to its sensitive-data cap; beyond that an
-	 * envelope (TPM-sealed KEK + AES-256-GCM payload) carries the bulk.
-	 */
 	if (secret_len <= LOTA_SEAL_MAX_SECRET)
 		ret = tpm_seal_secret(&g_agent.tpm_ctx, secret, secret_len,
 				      pcr_mask, blob, LOTA_ENVELOPE_MAX_BLOB,
@@ -491,10 +534,6 @@ static void report_framing_refusal(const struct lota_blob_refusal *why)
 			lota_blob_reason_str(why->reason));
 }
 
-/*
- * do_unseal - read a sealed blob from stdin, unseal it, write the secret
- * to stdout. Fails closed when the host is not in the sealed PCR state.
- */
 int do_unseal(void)
 {
 	uint8_t *blob = NULL;
@@ -523,7 +562,6 @@ int do_unseal(void)
 		goto out;
 	}
 
-	/* leading magic selects the decoder: envelope vs direct seal */
 	envelope = lota_envelope_is_envelope(blob, blob_len) != 0;
 
 	/* framing is checked before the TPM opens: a refusal is the file's */
@@ -552,9 +590,7 @@ int do_unseal(void)
 		goto out;
 	}
 
-	/* PCR-policy mismatch is the expected unseal failure.
-	 * Keep its report clean by silencing the TSS library's own error
-	 * logging (overwrite=0 respects an operator-set TSS2_LOG). */
+	/* a PCR mismatch is the expected failure; tpm_strerror() names it */
 	setenv("TSS2_LOG", "all+none", 0);
 
 	ret = tpm_init(&g_agent.tpm_ctx);
@@ -580,6 +616,10 @@ int do_unseal(void)
 			fprintf(stderr,
 				"(the host may not be in the sealed boot "
 				"state)\n");
+		else
+			fprintf(stderr,
+				"(the blob is damaged, or was sealed on "
+				"another TPM)\n");
 		goto out;
 	}
 
@@ -600,10 +640,82 @@ out:
 	return rc;
 }
 
+struct aik_cert_result {
+	int err;
+	bool key_err;
+};
+
 /*
- * How many of these publishers still keep the authorization in the clear.
- * Read from disk after the verb has run, so the report shows what is stored.
+ * A certificate is stale when it names another key than the one now at the
+ * profile's handle: -EKEYREJECTED. Any other error leaves it unchecked.
  */
+static struct aik_cert_result aik_cert_check(struct tpm_context *ctx,
+					     const struct profile_paths *paths)
+{
+	struct aik_cert_result res = { 0 };
+	uint8_t spki[LOTA_MAX_AIK_PUB_SIZE];
+	size_t spki_len = 0;
+
+	res.err = tpm_get_aik_public(ctx, spki, sizeof(spki), &spki_len);
+	if (res.err < 0) {
+		res.key_err = true;
+		return res;
+	}
+	res.err = aik_cert_matches_key(paths->aik_cert, spki, spki_len);
+	return res;
+}
+
+static void report_unchecked_cert(const char *id,
+				  const struct aik_cert_result *res)
+{
+	if (res->key_err)
+		fprintf(stderr, "  %s: the key could not be read (%s)\n", id,
+			tpm_strerror(res->err));
+	else if (res->err == -ENOENT)
+		fprintf(stderr, "  %s: no certificate is stored\n", id);
+	else if (res->err == -EINVAL)
+		fprintf(stderr,
+			"  %s: the certificate does not parse as DER X.509\n",
+			id);
+	else
+		fprintf(stderr,
+			"  %s: the certificate could not be read (%s)\n", id,
+			tpm_strerror(res->err));
+}
+
+/* the host key keeps its records beside its metadata file */
+static enum profile_aik_auth_state
+host_aik_auth_state(const struct tpm_context *ctx)
+{
+	const char *meta = ctx->aik_meta_path[0] ? ctx->aik_meta_path :
+						   TPM_AIK_META_PATH;
+	struct profile_paths paths;
+	size_t dir_len = (size_t)(strrchr(meta, '/') - meta);
+
+	memset(&paths, 0, sizeof(paths));
+	memcpy(paths.dir, meta, dir_len);
+	return profile_aik_auth_state(&paths);
+}
+
+/*
+ * A refused sealed copy with no plaintext beside it leaves the key with
+ * no readable authorization; a busy TPM or a failed write does not.
+ */
+static void report_reseal_failure(const char *label, int err,
+				  enum profile_aik_auth_state before)
+{
+	fprintf(stderr, "  %s: %s (its authorization is %s)\n", label,
+		tpm_strerror(err), profile_aik_auth_state_str(before));
+	if (before == PROFILE_AIK_AUTH_SEALED &&
+	    (err == -LOTA_ERR_TPM_POLICY_FAIL || err == -EBADMSG))
+		fprintf(stderr,
+			"  %s: the sealed copy did not open; run "
+			"--reprovision-aik to give the key a new "
+			"authorization\n",
+			label);
+}
+
+/* read back after the verb, so the count is what is stored */
 static unsigned aik_auth_exposed_count(const struct publisher_entry *entries,
 				       size_t count)
 {
@@ -618,28 +730,23 @@ static unsigned aik_auth_exposed_count(const struct publisher_entry *entries,
 		if (profile_aik_auth_exposed(profile_aik_auth_state(&paths)))
 			exposed++;
 	}
+	if (publishers_default_key_in_use(count) &&
+	    profile_aik_auth_exposed(host_aik_auth_state(&g_agent.tpm_ctx)))
+		exposed++;
 	return exposed;
 }
 
-/*
- * do_seal_aik_auth - adopt at-rest sealing of the AIK userAuth on an
- * already-enrolled host, without re-enrolling. Seals the current auth to
- * the current PCR state (and, with seal_aik_auth_strict in lota.conf, drops
- * the plaintext sidecar).
- */
 int do_seal_aik_auth(void)
 {
 	struct publisher_entry *entries = NULL;
 	size_t count = 0;
 	unsigned sealed = 0;
-	unsigned strict = 0;
 	unsigned failed = 0;
 	int rc = 1;
 	int ret;
 
 	setenv("TSS2_LOG", "all+none", 0);
 
-	/* Every profile: a key left out is neither sealed nor reported */
 	ret = publishers_list_alloc(LOTA_PROFILE_BASE_DIR, &entries, &count);
 	if (ret < 0) {
 		fprintf(stderr, "Failed to read %s: %s\n",
@@ -654,13 +761,7 @@ int do_seal_aik_auth(void)
 		goto out;
 	}
 
-	/*
-	 * Every key this host attests with, not the one the context happens to
-	 * start on.
-	 * Each publisher holds its own AIK with its own auth, and sealing only
-	 * the pre-profile default left every key in use with its authorization
-	 * in plaintext while reporting success.
-	 */
+	/* each publisher holds its own AIK with its own auth */
 	for (size_t i = 0; i < count; i++) {
 		enum profile_aik_auth_state before;
 		struct profile_paths paths;
@@ -682,60 +783,37 @@ int do_seal_aik_auth(void)
 
 		ret = tpm_aik_reseal_auth(&g_agent.tpm_ctx);
 		if (ret < 0) {
-			/* already strict: nothing to seal, so not a failure */
-			if (!profile_aik_auth_needs_sealing(before) &&
-			    before != PROFILE_AIK_AUTH_NONE) {
-				fprintf(stderr,
-					"  %s: already %s, so there was "
-					"nothing to seal\n",
-					entries[i].id,
-					profile_aik_auth_state_str(before));
-				strict++;
-				continue;
-			}
-			fprintf(stderr, "  %s: %s (its authorization is %s)\n",
-				entries[i].id, tpm_strerror(ret),
-				profile_aik_auth_state_str(before));
+			report_reseal_failure(entries[i].id, ret, before);
 			failed++;
 			continue;
 		}
 		sealed++;
 	}
 
-	/*
-	 * Only a host with no publishers attests with the default key.
-	 * With publishers present, sealing it would protect an unused key
-	 * and add it to the sealed count.
-	 */
 	if (publishers_default_key_in_use(count)) {
+		enum profile_aik_auth_state before =
+			host_aik_auth_state(&g_agent.tpm_ctx);
+
 		ret = tpm_aik_reseal_auth(&g_agent.tpm_ctx);
 		if (ret < 0) {
-			fprintf(stderr, "Could not seal AIK auth: %s\n",
-				tpm_strerror(ret));
-			tpm_cleanup(&g_agent.tpm_ctx);
-			goto out;
+			report_reseal_failure("host key", ret, before);
+			failed++;
+		} else {
+			sealed++;
 		}
-		sealed++;
 	}
 
 	tpm_cleanup(&g_agent.tpm_ctx);
 
-	if (sealed == 0 && strict > 0) {
-		fprintf(stderr,
-			"Nothing to seal: %u attestation key%s already hold "
-			"the authorization sealed with no plaintext copy.\n",
-			strict, strict == 1 ? "" : "s");
-		rc = failed ? 1 : 0;
-		goto out;
-	}
-
-	if (sealed == 0) {
+	if (sealed == 0 && failed == 0) {
 		fprintf(stderr,
 			"No attestation key to seal: this host holds none "
 			"yet. Enroll with a publisher first.\n");
-		rc = failed ? 1 : 0;
+		rc = 0;
 		goto out;
 	}
+	if (sealed == 0)
+		goto report;
 
 	fprintf(stderr,
 		"Sealed the authorization of %u attestation key%s to the "
@@ -748,20 +826,16 @@ int do_seal_aik_auth(void)
 
 		if (exposed)
 			fprintf(stderr,
-				"%u still keep a plaintext copy beside the "
+				"%u still keep%s a plaintext copy beside the "
 				"sealed one; set seal_aik_auth_strict to drop "
-				"it.\n",
-				exposed);
+				"%s.\n",
+				exposed, exposed == 1 ? "s" : "",
+				exposed == 1 ? "it" : "them");
 		else
 			fprintf(stderr, "No plaintext copy remains on disk.\n");
 	}
 
-	if (strict)
-		fprintf(stderr,
-			"%u already held the authorization sealed with no "
-			"plaintext copy, so there was nothing to seal.\n",
-			strict);
-
+report:
 	if (failed) {
 		fprintf(stderr,
 			"%u could not be sealed; the line for each names the "
@@ -775,11 +849,6 @@ out:
 	return rc;
 }
 
-/*
- * do_reprovision_aik - explicit recovery for strict at-rest sealing. When a
- * firmware/kernel/agent change made the sealed AIK auth unrecoverable,
- * rotate the AIK + auth and re-seal to the current state.
- */
 int do_reprovision_aik(void)
 {
 	struct publisher_entry *entries = NULL;
@@ -788,17 +857,27 @@ int do_reprovision_aik(void)
 	unsigned keys_moved = 0;
 	unsigned failed = 0;
 	bool key_changed = false;
+	struct aik_cert_result *cert_err = NULL;
+	bool host_moved = false;
+	bool any_stale = false;
+	unsigned unchecked = 0;
+	int host_had;
 	int rc = 1;
 	int ret;
 
 	setenv("TSS2_LOG", "all+none", 0);
 
-	/* every profile: a key this walk never saw is a key that is not rotated */
 	ret = publishers_list_alloc(LOTA_PROFILE_BASE_DIR, &entries, &count);
 	if (ret < 0) {
 		fprintf(stderr, "Failed to read %s: %s\n",
 			LOTA_PROFILE_BASE_DIR, strerror(-ret));
 		return 1;
+	}
+
+	cert_err = calloc(count ? count : 1, sizeof(*cert_err));
+	if (!cert_err) {
+		fprintf(stderr, "Out of memory\n");
+		goto out;
 	}
 
 	ret = tpm_init(&g_agent.tpm_ctx);
@@ -808,14 +887,9 @@ int do_reprovision_aik(void)
 		goto out;
 	}
 
-	/*
-	 * Every key this host attests with, for the same reason the adopt verb
-	 * walks them: an operator rotating "the machine's attestation identity"
-	 * on a host with publishers means theirs, and rotating the pre-profile
-	 * default rotates the one key no publisher uses.
-	 */
 	for (size_t i = 0; i < count; i++) {
 		struct profile_paths paths;
+		int had;
 
 		if (!entries[i].has_aik_handle)
 			continue;
@@ -829,19 +903,24 @@ int do_reprovision_aik(void)
 			continue;
 		}
 
+		had = tpm_aik_key_present(&g_agent.tpm_ctx);
 		ret = tpm_reprovision_aik(&g_agent.tpm_ctx, &key_changed);
 		if (ret < 0) {
 			fprintf(stderr, "  %s: %s\n", entries[i].id,
-				tpm_strerror(ret));
+				ret == -ENOTSUP ? TPM_AIK_SHARED_KEY_ADVICE :
+						  tpm_strerror(ret));
 			failed++;
 			continue;
 		}
 		rotated++;
-		if (key_changed)
+		if (key_changed && had == 1)
 			keys_moved++;
+		if (entries[i].enrolled)
+			cert_err[i] = aik_cert_check(&g_agent.tpm_ctx, &paths);
 	}
 
 	if (publishers_default_key_in_use(count)) {
+		host_had = tpm_aik_key_present(&g_agent.tpm_ctx);
 		ret = tpm_reprovision_aik(&g_agent.tpm_ctx, &key_changed);
 		if (ret < 0) {
 			fprintf(stderr, "AIK re-provisioning failed: %s\n",
@@ -850,21 +929,28 @@ int do_reprovision_aik(void)
 			goto out;
 		}
 		rotated++;
-		if (key_changed)
+		if (key_changed && host_had == 1) {
 			keys_moved++;
+			host_moved = true;
+		}
 	}
 
 	tpm_cleanup(&g_agent.tpm_ctx);
 
-	if (rotated == 0) {
+	if (rotated == 0 && failed == 0) {
 		fprintf(stderr,
 			"No attestation key to rotate: this host holds none "
 			"yet.\n");
-		rc = failed ? 1 : 0;
+		rc = 0;
 		goto out;
 	}
+	if (rotated == 0)
+		goto report;
 
-	/* usually only the auth moved: userAuth does not derive the key */
+	/*
+	 * Usually only the auth moved: userAuth does not derive the key. A key
+	 * made where none was has no Name to compare and is not counted moved.
+	 */
 	if (keys_moved == rotated)
 		fprintf(stderr, "Rotated %u attestation key%s.\n", rotated,
 			rotated == 1 ? "" : "s");
@@ -885,71 +971,82 @@ int do_reprovision_aik(void)
 			keys_moved, keys_moved == 1 ? "" : "s",
 			rotated - keys_moved);
 
-	/*
-	 * Say how the new authorizations are kept:
-	 * tpm_aik_save_auth() seals only when seal_aik_auth is set
-	 */
+	/* tpm_aik_save_auth() seals only with seal_aik_auth or _strict */
 	{
 		unsigned exposed = aik_auth_exposed_count(entries, count);
 
-		if (count == 0)
-			fprintf(stderr,
-				"Set seal_aik_auth in lota.conf and run "
-				"--seal-aik-auth to seal the new "
-				"authorization at rest.\n");
-		else if (exposed == 0)
+		if (exposed == 0)
 			fprintf(stderr,
 				"Every new authorization is sealed to the "
 				"platform state, with no plaintext copy.\n");
 		else
 			fprintf(stderr,
-				"%u of the new authorization%s on disk in the "
-				"clear; run --seal-aik-auth to seal %s.\n",
+				"%u new authorization%s on disk in the clear; "
+				"run --seal-aik-auth to seal %s.\n",
 				exposed, exposed == 1 ? " is" : "s are",
 				exposed == 1 ? "it" : "them");
 	}
 
-	/* a certificate names a key: it is stale only where the key moved */
-	if (keys_moved == 0) {
+	for (size_t i = 0; i < count; i++) {
+		if (cert_err[i].err == -EKEYREJECTED)
+			any_stale = true;
+		else if (cert_err[i].err < 0)
+			unchecked++;
+	}
+	any_stale |= host_moved;
+
+	if (unchecked) {
+		fprintf(stderr, "%u certificate%s could not be checked:\n",
+			unchecked, unchecked == 1 ? "" : "s");
+		for (size_t i = 0; i < count; i++)
+			if (cert_err[i].err < 0 &&
+			    cert_err[i].err != -EKEYREJECTED)
+				report_unchecked_cert(entries[i].id,
+						      &cert_err[i]);
+	}
+
+	if (!any_stale && !unchecked) {
 		fprintf(stderr,
 			"No certificate is stale: each still names the key it "
 			"was issued over.\n");
-	} else if (count > 0) {
+	} else if (any_stale) {
 		fprintf(stderr,
 			"Their certificates are now stale -- re-enroll each:\n");
 		for (size_t i = 0; i < count; i++)
-			if (entries[i].has_aik_handle && entries[i].enrolled)
+			if (cert_err[i].err == -EKEYREJECTED)
 				fprintf(stderr,
-					"  lota-agent --reenroll --ca-cert "
-					"<anchor for %s:%d>\n",
-					entries[i].ca_server,
-					entries[i].ca_port);
-	} else {
-		fprintf(stderr,
-			"The previous AIK certificate is now stale -- "
-			"re-enroll:\n"
-			"  lota-agent --enroll --ca-server <host> ...\n");
+					"  lota-agent --reenroll --publisher "
+					"%s\n",
+					entries[i].id);
+		if (host_moved)
+			fprintf(stderr, "  lota-agent --enroll --ca-server "
+					"<host> ...\n");
 	}
 
+report:
 	if (failed) {
 		fprintf(stderr, "%u could not be rotated.\n", failed);
 		goto out;
 	}
 	rc = 0;
 out:
+	free(cert_err);
 	free(entries);
 	return rc;
 }
 
-/*
- * do_seal_persist_primary - persist the seal storage primary at its
- * persistent handle so subsequent seal/unseal skip the per-op CreatePrimary.
- * Idempotent. Requires seal_persistent_primary=true in lota.conf for the
- * seal/unseal path to actually reuse it.
- */
+static void seal_primary_foreign(void)
+{
+	fprintf(stderr,
+		"0x%08X holds an object that is not the seal primary; it is "
+		"left alone\n",
+		TPM_SEAL_PRIMARY_HANDLE);
+}
+
 int do_seal_persist_primary(void)
 {
 	bool already = false;
+	int record_err = 0;
 	int ret;
 
 	setenv("TSS2_LOG", "all+none", 0);
@@ -961,8 +1058,12 @@ int do_seal_persist_primary(void)
 		return 1;
 	}
 
-	ret = tpm_seal_persist_primary(&g_agent.tpm_ctx, &already);
+	ret = tpm_seal_persist_primary(&g_agent.tpm_ctx, &already, &record_err);
 	tpm_cleanup(&g_agent.tpm_ctx);
+	if (ret == -EEXIST) {
+		seal_primary_foreign();
+		return 1;
+	}
 	if (ret < 0) {
 		fprintf(stderr, "Could not persist the seal primary: %s\n",
 			tpm_strerror(ret));
@@ -973,6 +1074,14 @@ int do_seal_persist_primary(void)
 		fprintf(stderr, "Seal storage primary already persisted.\n");
 	else
 		fprintf(stderr, "Seal storage primary persisted.\n");
+	if (record_err < 0) {
+		fprintf(stderr,
+			"Its Name could not be recorded in %s: %s. Seal and "
+			"unseal use 0x%08X only while that record names it.\n",
+			TPM_SEAL_PRIMARY_NAME_PATH, strerror(-record_err),
+			TPM_SEAL_PRIMARY_HANDLE);
+		return 1;
+	}
 	if (!g_agent.tpm_ctx.seal_persistent_primary)
 		fprintf(stderr,
 			"Set seal_persistent_primary=true in lota.conf for "
@@ -980,12 +1089,9 @@ int do_seal_persist_primary(void)
 	return 0;
 }
 
-/*
- * do_seal_evict_primary - remove the persistent seal storage primary. Sealed
- * blobs remain valid: the per-op derived primary is byte-identical.
- */
 int do_seal_evict_primary(void)
 {
+	int record_err = 0;
 	int ret;
 
 	setenv("TSS2_LOG", "all+none", 0);
@@ -997,11 +1103,15 @@ int do_seal_evict_primary(void)
 		return 1;
 	}
 
-	ret = tpm_seal_evict_primary(&g_agent.tpm_ctx);
+	ret = tpm_seal_evict_primary(&g_agent.tpm_ctx, &record_err);
 	tpm_cleanup(&g_agent.tpm_ctx);
 	if (ret == -ENOENT) {
 		fprintf(stderr,
 			"No persistent seal storage primary to evict.\n");
+		return 1;
+	}
+	if (ret == -EEXIST) {
+		seal_primary_foreign();
 		return 1;
 	}
 	if (ret < 0) {
@@ -1012,5 +1122,11 @@ int do_seal_evict_primary(void)
 
 	fprintf(stderr, "Seal storage primary evicted (sealed blobs stay "
 			"valid).\n");
+	if (record_err < 0) {
+		fprintf(stderr,
+			"Its Name record %s could not be removed: %s.\n",
+			TPM_SEAL_PRIMARY_NAME_PATH, strerror(-record_err));
+		return 1;
+	}
 	return 0;
 }

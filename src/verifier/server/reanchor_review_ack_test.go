@@ -22,7 +22,7 @@ import (
 type ackFixture struct {
 	mux   *http.ServeMux
 	store *verify.BaselineStore
-	audit *store.MemoryAuditLog
+	audit *store.SQLiteAuditLog
 }
 
 // newAckFixture seeds "queued" (LFA re-anchored, pending review) and "quiet"
@@ -30,7 +30,7 @@ type ackFixture struct {
 func newAckFixture(t *testing.T) *ackFixture {
 	t.Helper()
 
-	aikStore := newCertStore(t)
+	aikVerifier := newCertVerifier(t)
 
 	bs := verify.NewBaselineStore()
 	var b verify.BootBaseline
@@ -51,13 +51,15 @@ func newAckFixture(t *testing.T) *ackFixture {
 	cfg.RequireBootEnrollment = false
 	cfg.BaselineStore = bs
 	cfg.Metrics = m
-	v := verify.NewVerifier(cfg, aikStore)
+	v := verify.NewVerifier(cfg, aikVerifier)
 	srv := &Server{verifier: v, addr: ":8443"}
 
-	auditLog := store.NewMemoryAuditLog()
+	db := testDB(t)
+
+	auditLog := store.NewSQLiteAuditLog(db)
 	mux := http.NewServeMux()
 	NewAPIHandler(mux, v, srv, auditLog, nil, m,
-		store.NewMemoryAttestationLog(), "admin-key", "reader-key")
+		store.NewSQLiteAttestationLog(db, store.DefaultCollapseWindow), "admin-key", "reader-key")
 
 	return &ackFixture{mux: mux, store: bs, audit: auditLog}
 }
@@ -138,7 +140,7 @@ func TestReanchorReviewAckRefusesWhatItCannotRecord(t *testing.T) {
 			if got := len(f.audit.Query(0)); got != 0 {
 				t.Fatalf("a refused acknowledgement wrote %d audit row(s)", got)
 			}
-			if len(f.store.ListLFAReviewPending()) != 1 {
+			if len(lfaPending(t, f.store)) != 1 {
 				t.Fatal("a refused acknowledgement took the client off the review queue")
 			}
 		})
@@ -159,7 +161,7 @@ func TestReanchorReviewAckRecordsWhoLooked(t *testing.T) {
 	if resp["status"] != "reviewed" || resp["client_id"] != "queued" {
 		t.Fatalf("answer %v, want the reviewed client", resp)
 	}
-	if len(f.store.ListLFAReviewPending()) != 0 {
+	if len(lfaPending(t, f.store)) != 0 {
 		t.Fatal("the client is still queued after an accepted acknowledgement")
 	}
 

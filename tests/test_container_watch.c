@@ -28,27 +28,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "test.h"
 #include "../src/agent/container_watch.h"
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                        \
-	do {                                              \
-		tests_run++;                              \
-		printf("  [%d] %-55s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
 
 #define PLAYER_UID 1000u
 #define OTHER_UID 1001u
@@ -91,7 +72,7 @@ static void setup_root(void)
 {
 	snprintf(root, sizeof(root), "/tmp/lota_test_cwatch_XXXXXX");
 	if (!mkdtemp(root)) {
-		fprintf(stderr, "mkdtemp failed: %s\n", strerror(errno));
+		FAIL("mkdtemp failed: %s", strerror(errno));
 		exit(1);
 	}
 }
@@ -102,8 +83,7 @@ static void login(uint32_t uid)
 
 	snprintf(path, sizeof(path), "%s/%u", root, uid);
 	if (mkdir(path, 0700) < 0 && errno != EEXIST) {
-		fprintf(stderr, "mkdir(%s) failed: %s\n", path,
-			strerror(errno));
+		FAIL("mkdir(%s) failed: %s", path, strerror(errno));
 		exit(1);
 	}
 }
@@ -114,8 +94,7 @@ static void logout(uint32_t uid)
 
 	snprintf(path, sizeof(path), "%s/%u", root, uid);
 	if (rmdir(path) < 0 && errno != ENOENT) {
-		fprintf(stderr, "rmdir(%s) failed: %s\n", path,
-			strerror(errno));
+		FAIL("rmdir(%s) failed: %s", path, strerror(errno));
 		exit(1);
 	}
 }
@@ -171,8 +150,6 @@ static void test_binds_existing_login(void)
 
 	if (log.bound_count != 1 || log.bound[0] != PLAYER_UID)
 		FAIL("the logged-in UID was not bound");
-	else
-		PASS();
 
 	container_watch_cleanup(&w);
 	logout(PLAYER_UID);
@@ -213,8 +190,6 @@ static void test_binds_login_after_start(void)
 		FAIL("processing the login failed");
 	else if (log.bound_count != 1 || log.bound[0] != PLAYER_UID)
 		FAIL("the login did not produce a listener");
-	else
-		PASS();
 
 	container_watch_cleanup(&w);
 	logout(PLAYER_UID);
@@ -253,11 +228,52 @@ static void test_rebinds_second_login(void)
 
 	if (log.bound_count != 2)
 		FAIL("the second login did not produce a listener");
-	else
-		PASS();
 
 	container_watch_cleanup(&w);
 	logout(PLAYER_UID);
+}
+
+/* a new directory at the same path stands in for a mount over the old one */
+static void test_rebinds_replaced_runtime_dir(void)
+{
+	const uint32_t uids[] = { PLAYER_UID };
+	char link[PATH_MAX], next[PATH_MAX], a[PATH_MAX], b[PATH_MAX];
+	struct container_watch w;
+	struct call_log log;
+
+	TEST("a runtime directory replaced under a bound UID is bound again");
+
+	snprintf(link, sizeof(link), "%s/%u", root, PLAYER_UID);
+	snprintf(next, sizeof(next), "%s/next", root);
+	snprintf(a, sizeof(a), "%s/a", root);
+	snprintf(b, sizeof(b), "%s/b", root);
+	if (mkdir(a, 0700) < 0 || mkdir(b, 0700) < 0 || symlink(a, link) < 0 ||
+	    symlink(b, next) < 0) {
+		FAIL("cannot stage the runtime directory");
+		goto out;
+	}
+
+	if (init_watch(&w, &log, uids, 1) != 0 || log.bound_count != 1) {
+		FAIL("the login was not bound at init");
+		goto out;
+	}
+
+	if (rename(next, link) < 0) {
+		FAIL("cannot replace the runtime directory");
+		container_watch_cleanup(&w);
+		goto out;
+	}
+	(void)container_watch_process(&w);
+
+	if (log.unbound_count != 1 || log.bound_count != 2)
+		FAIL("the listener stayed in the replaced directory");
+
+	container_watch_cleanup(&w);
+out:
+	unlink(link);
+	unlink(next);
+	rmdir(a);
+	rmdir(b);
 }
 
 static void test_ignores_unconfigured_uid(void)
@@ -279,8 +295,6 @@ static void test_ignores_unconfigured_uid(void)
 
 	if (log.bound_count != 0)
 		FAIL("bound a UID that was never configured");
-	else
-		PASS();
 
 	container_watch_cleanup(&w);
 	logout(OTHER_UID);
@@ -316,8 +330,6 @@ static void test_retries_failed_bind(void)
 		FAIL("the retry failed");
 	else if (log.bound_count != 1)
 		FAIL("the failed bind was never retried");
-	else
-		PASS();
 
 	container_watch_cleanup(&w);
 	logout(PLAYER_UID);
@@ -345,8 +357,6 @@ static void test_a_runtime_dir_names_the_login_to_watch(void)
 		FAIL("the runtime directory named no single login");
 	else if (uids[0] != 1000)
 		FAIL("the wrong login was planned for");
-	else
-		PASS();
 }
 
 /* A configuration that names UIDs answers for itself, runtime dir or not. */
@@ -364,8 +374,6 @@ static void test_configured_uids_win_over_the_runtime_dir(void)
 		FAIL("the configured UIDs were not the plan");
 	else if (uids[0] != 1001 || uids[1] != 1002)
 		FAIL("the plan is not the configured UIDs");
-	else
-		PASS();
 }
 
 /*
@@ -392,8 +400,6 @@ static void test_a_foreign_runtime_dir_names_no_login(void)
 			 0 ||
 		 uid != 1000)
 		FAIL("a trailing slash lost the login");
-	else
-		PASS();
 }
 
 /* Nothing to go on at all is a plan of nothing, not a guess. */
@@ -405,8 +411,6 @@ static void test_no_configuration_and_no_runtime_dir_plans_nothing(void)
 	if (container_watch_plan(NULL, 0, NULL, uids,
 				 LOTA_CONFIG_MAX_CONTAINER_LISTENERS) != 0)
 		FAIL("something was planned out of nothing");
-	else
-		PASS();
 }
 
 /*
@@ -433,18 +437,18 @@ static void test_a_login_not_made_yet_is_not_a_failure(void)
 		FAIL("a bind that worked was called pending");
 		return;
 	}
-	PASS();
 }
 
 int main(void)
 {
-	printf("=== LOTA container listener tracking tests ===\n\n");
+	test_begin("container watch");
 
 	setup_root();
 
 	test_binds_existing_login();
 	test_binds_login_after_start();
 	test_rebinds_second_login();
+	test_rebinds_replaced_runtime_dir();
 	test_ignores_unconfigured_uid();
 	test_retries_failed_bind();
 	test_a_runtime_dir_names_the_login_to_watch();
@@ -455,6 +459,5 @@ int main(void)
 
 	cleanup_root();
 
-	printf("\n%d/%d tests passed\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

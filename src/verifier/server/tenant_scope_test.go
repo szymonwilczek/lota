@@ -5,8 +5,7 @@
 package server
 
 import (
-	"crypto/rand"
-	"crypto/rsa"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/szymonwilczek/lota/verifier/metrics"
 	"github.com/szymonwilczek/lota/verifier/store"
 	"github.com/szymonwilczek/lota/verifier/verify"
 )
@@ -23,42 +23,34 @@ import (
 type scopedAPIFixture struct {
 	mux      *http.ServeMux
 	baseline *verify.BaselineStore
-	revStore *store.MemoryRevocationStore
-	banStore *store.MemoryBanStore
-	auditLog *store.MemoryAuditLog
+	revStore *store.SQLiteRevocationStore
+	banStore *store.SQLiteBanStore
+	auditLog *store.SQLiteAuditLog
+	banDB    *sql.DB
 }
 
 func newScopedAPIFixture(t *testing.T, scopedKeyHash string) *scopedAPIFixture {
 	t.Helper()
 
 	baseline := verify.NewBaselineStore()
-	auditLog := store.NewMemoryAuditLog()
-	revStore := store.NewMemoryRevocationStore(auditLog)
-	banStore := store.NewMemoryBanStore(auditLog)
-
-	// memory AIK store so ListClients surfaces the seeded clients
-	// the same way an attested fleet would
-	aikStore := store.NewMemoryStore()
+	db := testDB(t)
+	auditLog := store.NewSQLiteAuditLog(db)
+	revStore := store.NewSQLiteRevocationStore(db, auditLog)
+	banDB := testDB(t)
+	banStore := store.NewSQLiteBanStore(banDB, auditLog)
 
 	cfg := verify.DefaultConfig()
 	cfg.RequireBootEnrollment = false
 	cfg.BaselineStore = baseline
 	cfg.RevocationStore = revStore
 	cfg.BanStore = banStore
-	v := verify.NewVerifier(cfg, aikStore)
+	v := verify.NewVerifier(cfg, nil)
 	if err := v.AddPolicy(verify.DefaultPolicy()); err != nil {
 		t.Fatalf("AddPolicy(DefaultPolicy): %v", err)
 	}
 
 	// two clients, one per tenant
 	seed := func(clientID, tenant string) {
-		key, err := rsa.GenerateKey(rand.Reader, 2048)
-		if err != nil {
-			t.Fatalf("seed key: %v", err)
-		}
-		if err := aikStore.RegisterAIK(clientID, &key.PublicKey); err != nil {
-			t.Fatalf("RegisterAIK(%s): %v", clientID, err)
-		}
 		var pcr14 [32]byte
 		pcr14[0] = byte(len(clientID))
 		if res, _ := baseline.CheckAndUpdate(clientID, pcr14); res != verify.TOFUFirstUse {
@@ -83,7 +75,9 @@ func newScopedAPIFixture(t *testing.T, scopedKeyHash string) *scopedAPIFixture {
 	mux := http.NewServeMux()
 	NewAPIHandler(mux, v, srv, auditLog, nil, nil, nil, "", "")
 
-	return &scopedAPIFixture{mux: mux, baseline: baseline, revStore: revStore, banStore: banStore, auditLog: auditLog}
+	return &scopedAPIFixture{mux: mux, baseline: baseline,
+		revStore: revStore, banStore: banStore, auditLog: auditLog,
+		banDB: banDB}
 }
 
 func (f *scopedAPIFixture) do(t *testing.T, method, target, key string) (int, map[string]any) {
@@ -113,8 +107,10 @@ func TestAPITenantScoping_ClientListingFiltered(t *testing.T) {
 	if len(clients) != 1 || clients[0] != "acme-client" {
 		t.Fatalf("scoped client list = %v, want only acme-client", clients)
 	}
-	if total, _ := body["total"].(float64); total != 1 {
-		t.Fatalf("scoped total = %v, want 1", body["total"])
+	count, _ := body["count"].(float64)
+	if count != 1 || body["next"] != nil {
+		t.Fatalf("scoped page = %v, want one client, no cursor",
+			body)
 	}
 }
 
@@ -170,6 +166,78 @@ func TestAPITenantScoping_RevocationsAndStats(t *testing.T) {
 	}
 	if rc, _ := stats["registered_clients"].(float64); rc != 1 {
 		t.Fatalf("scoped registered_clients = %v, want 1", stats["registered_clients"])
+	}
+}
+
+func TestAPITenantScoping_StatsCountsBansOfItsTenants(t *testing.T) {
+	f := newScopedAPIFixture(t, keyHashHex("acme-key"))
+
+	for i, tenant := range []string{"acme", "beta", "beta"} {
+		hw := [32]byte{byte(i + 1)}
+		err := f.banStore.BanHardware(tenant, hw,
+			store.RevocationAdmin, "op", "")
+		if err != nil {
+			t.Fatalf("BanHardware(%s): %v", tenant, err)
+		}
+	}
+
+	code, stats := f.do(t, "GET", "/api/v1/stats", "acme-key")
+	if code != http.StatusOK {
+		t.Fatalf("stats: %d", code)
+	}
+	if ab, _ := stats["active_bans"].(float64); ab != 1 {
+		t.Fatalf("scoped active_bans = %v, want 1",
+			stats["active_bans"])
+	}
+}
+
+// A count the store cannot give is an error, not a zero.
+func TestAPITenantScoping_StatsStoreFailureIsAnError(t *testing.T) {
+	f := newScopedAPIFixture(t, keyHashHex("acme-key"))
+	f.banDB.Close()
+
+	code, _ := f.do(t, "GET", "/api/v1/stats", "acme-key")
+	if code != http.StatusInternalServerError {
+		t.Fatalf("scoped stats over a closed store: %d, want 500", code)
+	}
+}
+
+// apiWithoutTable serves the API over a SQLite verifier whose table is gone.
+func apiWithoutTable(t *testing.T, table string) *http.ServeMux {
+	t.Helper()
+	db := testDB(t)
+	audit := store.NewSQLiteAuditLog(db)
+	cfg := verify.DefaultConfig()
+	cfg.BaselineStore = verify.NewSQLiteBaselineStore(db)
+	cfg.RevocationStore = store.NewSQLiteRevocationStore(db, audit)
+	cfg.BanStore = store.NewSQLiteBanStore(db, audit)
+	v := verify.NewVerifier(cfg, nil)
+	mux := http.NewServeMux()
+	srv := &Server{verifier: v, addr: ":8443"}
+	NewAPIHandler(mux, v, srv, audit, nil, metrics.New(), nil, "", "")
+
+	if _, err := db.Exec("DROP TABLE " + table); err != nil {
+		t.Fatalf("drop %s: %v", table, err)
+	}
+	return mux
+}
+
+// The fleet-wide counts are errors too, on /metrics as on /api/v1/stats.
+func TestAPIStats_StoreFailureIsAnError(t *testing.T) {
+	tables := []string{"baselines", "revocations", "hardware_bans"}
+	targets := []string{"/api/v1/stats", "/metrics"}
+
+	for _, table := range tables {
+		mux := apiWithoutTable(t, table)
+		for _, target := range targets {
+			req := httptest.NewRequest("GET", target, nil)
+			rr := httptest.NewRecorder()
+			mux.ServeHTTP(rr, req)
+			if rr.Code != http.StatusInternalServerError {
+				t.Errorf("%s without %s: %d, want 500",
+					target, table, rr.Code)
+			}
+		}
 	}
 }
 

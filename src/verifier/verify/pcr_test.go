@@ -7,6 +7,7 @@ package verify
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -39,41 +40,23 @@ func TestDefaultPolicy(t *testing.T) {
 	t.Log("DefaultPolicy creates valid baseline policy")
 }
 
-func TestStrictPolicy(t *testing.T) {
-	t.Log("TEST: StrictPolicy() creates high-security policy")
-
-	policy := StrictPolicy()
-
-	if policy.Name != "strict" {
-		t.Errorf("Expected name 'strict', got '%s'", policy.Name)
+func strictTestPolicy() *PCRPolicy {
+	return &PCRPolicy{
+		Name:                 "strict",
+		Description:          "High-security policy - requires all security features enabled",
+		PCRs:                 map[int]string{}, // defined via TOFU or custom policy
+		KernelHashes:         []string{},
+		AgentHashes:          []string{},
+		RequireIOMMU:         true,
+		RequireEnforce:       true,
+		RequireModuleSig:     true,
+		RequireSecureBoot:    true,
+		RequireLockdown:      true,
+		RequireCmdlinePolicy: true,
+		RequireIMAAppraisal:  true,
 	}
-
-	// all security requirements should be enabled
-	checks := []struct {
-		name  string
-		value bool
-	}{
-		{"RequireIOMMU", policy.RequireIOMMU},
-		{"RequireEnforce", policy.RequireEnforce},
-		{"RequireModuleSig", policy.RequireModuleSig},
-		{"RequireSecureBoot", policy.RequireSecureBoot},
-		{"RequireLockdown", policy.RequireLockdown},
-		{"RequireIMAAppraisal", policy.RequireIMAAppraisal},
-	}
-
-	for _, check := range checks {
-		if !check.value {
-			t.Errorf("Strict policy should have %s enabled", check.name)
-		}
-	}
-
-	t.Log("StrictPolicy enables all security requirements")
 }
 
-// The appraisal knob is off in the baseline on purpose: a stock distribution
-// host carries no IMA signatures, so requiring it there refuses every machine
-// the consumer road is written for. The agent reports the state instead,
-// and a fleet that signs its executables is the one that turns this into a gate.
 func TestDefaultPolicyLeavesAppraisalToTheFleet(t *testing.T) {
 	if DefaultPolicy().RequireIMAAppraisal {
 		t.Error("the baseline policy demands appraisal content a stock host cannot have")
@@ -96,7 +79,7 @@ func TestRequireIMAAppraisalRefusesAnUnappraisedHost(t *testing.T) {
 	if err == nil {
 		t.Fatal("a host that appraises nothing satisfied the requirement")
 	}
-	if !strings.Contains(err.Error(), "appraises no executable") {
+	if !strings.Contains(err.Error(), "exec appraisal not established") {
 		t.Errorf("the refusal does not name what is missing: %v", err)
 	}
 }
@@ -226,8 +209,8 @@ func TestPCRVerifier_MultiplePolicies(t *testing.T) {
 	if err := verifier.AddPolicy(DefaultPolicy()); err != nil {
 		t.Fatalf("AddPolicy(DefaultPolicy) failed: %v", err)
 	}
-	if err := verifier.AddPolicy(StrictPolicy()); err != nil {
-		t.Fatalf("AddPolicy(StrictPolicy) failed: %v", err)
+	if err := verifier.AddPolicy(strictTestPolicy()); err != nil {
+		t.Fatalf("AddPolicy(strict) failed: %v", err)
 	}
 
 	policies := verifier.ListPolicies()
@@ -240,32 +223,7 @@ func TestPCRVerifier_MultiplePolicies(t *testing.T) {
 		t.Errorf("Expected 'default' as active, got '%s'", verifier.GetActivePolicy())
 	}
 
-	// switch to strict
-	if err := verifier.SetActivePolicy("strict"); err != nil {
-		t.Errorf("Failed to set active policy: %v", err)
-	}
-
-	if verifier.GetActivePolicy() != "strict" {
-		t.Errorf("Expected 'strict' as active after switch, got '%s'", verifier.GetActivePolicy())
-	}
-
 	t.Log("Multiple policies managed correctly")
-}
-
-func TestPCRVerifier_SetActivePolicy_NotFound(t *testing.T) {
-	t.Log("TEST: Setting non-existent policy fails")
-
-	verifier := NewPCRVerifier()
-	if err := verifier.AddPolicy(DefaultPolicy()); err != nil {
-		t.Fatalf("AddPolicy(DefaultPolicy) failed: %v", err)
-	}
-
-	err := verifier.SetActivePolicy("nonexistent")
-	if err == nil {
-		t.Error("Expected error when setting non-existent policy")
-	}
-
-	t.Log("Non-existent policy correctly rejected")
 }
 
 func TestPCRVerifier_VerifyReport_NoPolicy(t *testing.T) {
@@ -274,7 +232,7 @@ func TestPCRVerifier_VerifyReport_NoPolicy(t *testing.T) {
 	verifier := NewPCRVerifier()
 	report := &types.AttestationReport{}
 
-	err := verifier.VerifyReport(report)
+	err := verifier.VerifyReportForTenant(report, "", nil)
 	if err == nil {
 		t.Error("Expected error when no policy configured")
 	}
@@ -306,7 +264,7 @@ func TestPCRVerifier_VerifyReport_PCRMismatch(t *testing.T) {
 		report.TPM.PCRValues[0][i] = 0xFF
 	}
 
-	err := verifier.VerifyReport(report)
+	err := verifier.VerifyReportForTenant(report, "", nil)
 	if err == nil {
 		t.Error("Expected error for PCR mismatch")
 	}
@@ -333,7 +291,7 @@ func TestPCRVerifier_VerifyReport_PCRNotInQuote(t *testing.T) {
 	report := &types.AttestationReport{}
 	report.TPM.PCRMask = 0x4000 // only PCR 14
 
-	err := verifier.VerifyReport(report)
+	err := verifier.VerifyReportForTenant(report, "", nil)
 	if err == nil {
 		t.Error("Expected error when required PCR not in quote")
 	}
@@ -370,7 +328,7 @@ func TestPCRVerifier_VerifyReport_NamesEveryMismatchingPCR(t *testing.T) {
 		report.TPM.PCRValues[9][i] = 0x22
 	}
 
-	err := verifier.VerifyReport(report)
+	err := verifier.VerifyReportForTenant(report, "", nil)
 	if err == nil {
 		t.Fatal("Expected error when two pinned PCRs are stale")
 	}
@@ -392,7 +350,7 @@ func TestPCRVerifier_VerifyReport_NamesEveryMismatchingPCR(t *testing.T) {
 	// map iteration is randomised per call, so the same fault must not read
 	// as a different fault on the next round
 	for round := 0; round < 64; round++ {
-		again := verifier.VerifyReport(report)
+		again := verifier.VerifyReportForTenant(report, "", nil)
 		if again == nil {
 			t.Fatalf("Round %d unexpectedly passed", round)
 		}
@@ -475,7 +433,7 @@ func TestPCRVerifier_VerifyReport_RequireIOMMU(t *testing.T) {
 	// IOMMU flag not set (0x04)
 	report.System.IOMMU.Flags = 0x00
 
-	err := verifier.VerifyReport(report)
+	err := verifier.VerifyReportForTenant(report, "", nil)
 	if err == nil {
 		t.Error("Expected error when IOMMU not enabled")
 	}
@@ -499,7 +457,7 @@ func TestPCRVerifier_VerifyReport_RequireSecureBoot(t *testing.T) {
 	report := &types.AttestationReport{}
 	report.Header.Flags = 0 // no SecureBoot flag
 
-	err := verifier.VerifyReport(report)
+	err := verifier.VerifyReportForTenant(report, "", nil)
 	if err == nil {
 		t.Error("Expected error when SecureBoot not enabled")
 	}
@@ -528,7 +486,7 @@ func TestPCRVerifier_VerifyReport_KernelHashAllowed(t *testing.T) {
 		report.System.KernelHash[i] = byte(i)
 	}
 
-	err := verifier.VerifyReport(report)
+	err := verifier.VerifyReportForTenant(report, "", nil)
 	if err == nil {
 		t.Error("Expected error for non-allowlisted kernel")
 	}
@@ -557,7 +515,7 @@ func TestPCRVerifier_VerifyReport_AgentHashAllowed(t *testing.T) {
 		report.System.AgentHash[i] = byte(i)
 	}
 
-	err := verifier.VerifyReport(report)
+	err := verifier.VerifyReportForTenant(report, "", nil)
 	if err == nil {
 		t.Error("Expected error for non-allowlisted agent")
 	}
@@ -579,7 +537,7 @@ func TestPCRVerifier_VerifyReport_PassingPolicy(t *testing.T) {
 	report.Header.Flags = types.FlagEnforce | types.FlagModuleSig
 	report.System.IOMMU.Flags = 0x04
 
-	err := verifier.VerifyReport(report)
+	err := verifier.VerifyReportForTenant(report, "", nil)
 	if err != nil {
 		t.Errorf("Report should pass default policy: %v", err)
 	}
@@ -624,6 +582,116 @@ pcrs:
 	}
 
 	t.Logf("Invalid YAML correctly rejected: %v", err)
+}
+
+func TestLoadPolicy_RejectsMalformedDocument(t *testing.T) {
+	pin := "pcrs:\n  0: \"" + strings.Repeat("ab", 32) + "\"\n"
+	short := strings.Repeat("ab", 31)
+	nonhex := strings.Repeat("zz", 32)
+	cases := map[string]string{
+		"unknown key": "name: typo\n" + pin +
+			"require_secure_boot: true\n",
+		"second document": "name: first\n" + pin +
+			"---\nname: second\n",
+		"second document after an empty one": "name: first\n" + pin +
+			"---\n---\nname: second\n",
+		"placeholder PCR value": "name: placeholder\n" +
+			"pcrs:\n  0: \"REPLACE_WITH_REAL_PCR0\"\n",
+		"short kernel hash": "name: short\n" +
+			"kernel_hashes:\n  - \"" + short + "\"\n",
+		"non-hex agent hash": "name: nonhex\n" +
+			"agent_hashes:\n  - \"" + nonhex + "\"\n",
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "policy.yaml")
+			err := os.WriteFile(path, []byte(content), 0o644)
+			if err != nil {
+				t.Fatalf("write policy: %v", err)
+			}
+			verifier := NewPCRVerifier()
+			verifier.SetAllowPermissivePolicy(true)
+			verifier.SetAllowUnpinnedAgent(true)
+			if verifier.LoadPolicy(path) == nil {
+				t.Fatal("malformed policy was accepted")
+			}
+		})
+	}
+}
+
+// The shipped templates load once their placeholders hold digests, and pin
+// no PCR 8: GRUB measures there commands whose arguments carry grubenv
+// values, so it moves between healthy boots.
+func TestPolicyTemplatesLoadWithoutPCR8(t *testing.T) {
+	placeholder := regexp.MustCompile(`"REPLACE_WITH_[^"]*"`)
+	digest := `"` + strings.Repeat("ab", 32) + `"`
+	dir := "../../../policies"
+	templates := []string{"testing.yaml", "production.yaml", "strict.yaml"}
+	for _, name := range templates {
+		t.Run(name, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatalf("read template: %v", err)
+			}
+			path := filepath.Join(t.TempDir(), name)
+			filled := placeholder.ReplaceAll(data, []byte(digest))
+			err = os.WriteFile(path, filled, 0o644)
+			if err != nil {
+				t.Fatalf("write policy: %v", err)
+			}
+			verifier := NewPCRVerifier()
+			verifier.SetAllowPermissivePolicy(true)
+			verifier.SetAllowUnpinnedAgent(true)
+			if err := verifier.LoadPolicy(path); err != nil {
+				t.Fatalf("LoadPolicy: %v", err)
+			}
+			policy, _ := verifier.GetActivePolicyConfig()
+			if _, ok := policy.PCRs[8]; ok {
+				t.Fatal("template pins PCR 8")
+			}
+		})
+	}
+}
+
+func TestLoadPolicy_NamesLowestBadPCR(t *testing.T) {
+	content := "name: placeholders\npcrs:\n" +
+		"  7: \"REPLACE_WITH_PCR7\"\n" +
+		"  1: \"REPLACE_WITH_PCR1\"\n" +
+		"  0: \"REPLACE_WITH_PCR0\"\n"
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write policy: %v", err)
+	}
+	for range 20 {
+		err := NewPCRVerifier().LoadPolicy(path)
+		if err == nil || !strings.Contains(err.Error(), "PCR 0 value") {
+			t.Fatalf("LoadPolicy = %v, want PCR 0 named", err)
+		}
+	}
+}
+
+func TestLoadPolicy_UpperCaseDigestsMatchReports(t *testing.T) {
+	agent := strings.Repeat("ab", 32)
+	pcr0 := strings.Repeat("cd", 32)
+	content := "name: upper\npcrs:\n  0: \"" + strings.ToUpper(pcr0) +
+		"\"\nagent_hashes:\n  - \"" + strings.ToUpper(agent) + "\"\n" +
+		"---\n"
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write policy: %v", err)
+	}
+	verifier := NewPCRVerifier()
+	if err := verifier.LoadPolicy(path); err != nil {
+		t.Fatalf("LoadPolicy: %v", err)
+	}
+	policy, ok := verifier.GetActivePolicyConfig()
+	if !ok {
+		t.Fatal("no active policy")
+	}
+	if policy.PCRs[0] != pcr0 || policy.AgentHashes[0] != agent {
+		t.Fatalf("digests not lower-cased: pcr0=%q agent=%q",
+			policy.PCRs[0], policy.AgentHashes[0])
+	}
 }
 
 func TestPCRVerifier_LoadPolicy_MeasurementEmptyRejectedUnlessAllowed(t *testing.T) {
@@ -675,15 +743,8 @@ require_enforce: true
 	verifier := NewPCRVerifier()
 	verifier.SetAllowPermissivePolicy(true)
 
-	if err := verifier.AddPolicy(DefaultPolicy()); err != nil {
-		t.Fatalf("AddPolicy(DefaultPolicy): %v", err)
-	}
 	if err := verifier.LoadPolicy(policyPath); err != nil {
 		t.Fatalf("LoadPolicy(custom): %v", err)
-	}
-
-	if err := verifier.SetActivePolicy("custom-strict"); err != nil {
-		t.Fatalf("SetActivePolicy(custom-strict): %v", err)
 	}
 
 	if verifier.GetActivePolicy() != "custom-strict" {
@@ -708,7 +769,7 @@ func TestPCRVerifier_VerifyReport_RequireEnforce(t *testing.T) {
 	report := &types.AttestationReport{}
 	report.Header.Flags = 0
 
-	err := verifier.VerifyReport(report)
+	err := verifier.VerifyReportForTenant(report, "", nil)
 	if err == nil {
 		t.Error("Expected error when LSM enforce mode not active")
 	}
@@ -732,7 +793,7 @@ func TestPCRVerifier_VerifyReport_RequireEnforce_Pass(t *testing.T) {
 	report := &types.AttestationReport{}
 	report.Header.Flags = types.FlagEnforce
 
-	err := verifier.VerifyReport(report)
+	err := verifier.VerifyReportForTenant(report, "", nil)
 	if err != nil {
 		t.Errorf("Report with enforce flag should pass: %v", err)
 	}
@@ -752,7 +813,7 @@ func TestPCRVerifier_VerifyReport_DefaultPolicy_RejectsMonitor(t *testing.T) {
 	report := &types.AttestationReport{}
 	report.Header.Flags = types.FlagBPFActive // BPF loaded but not enforcing
 
-	err := verifier.VerifyReport(report)
+	err := verifier.VerifyReportForTenant(report, "", nil)
 	if err == nil {
 		t.Error("DefaultPolicy should reject agents not in enforce mode")
 	}
@@ -800,7 +861,7 @@ func TestValidatePolicy_EmptyPolicy(t *testing.T) {
 func TestValidatePolicy_StrictPolicy(t *testing.T) {
 	t.Log("TEST: ValidatePolicy on strict policy")
 
-	policy := StrictPolicy()
+	policy := strictTestPolicy()
 	warnings := ValidatePolicy(policy)
 
 	// strict has requirements enabled but no PCRs -> should warn about PCRs only

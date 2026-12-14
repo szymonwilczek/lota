@@ -1,11 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (C) 2026 Szymon Wilczek */
-/*
- * LOTA Agent - Remote attestation and policy export
- *
- * Handles remote attestation flow (challenge-response), continuous
- * attestation loop, and policy YAML export from live system state.
- */
+/* LOTA Agent - Remote attestation and policy export */
 
 #include <errno.h>
 #include <fcntl.h>
@@ -38,6 +33,7 @@
 #include "daemon.h"
 #include "enroll.h"
 #include "esrt.h"
+#include "moklist.h"
 #include "exit_status.h"
 #include "hardening.h"
 #include "iommu.h"
@@ -48,15 +44,20 @@
 #include "net.h"
 #include "policy.h"
 #include "quote.h"
+#include "report_flags.h"
 #include "sdnotify.h"
 #include "selftest.h"
 #include "tpm.h"
+#include "watchdog_pace.h"
 #include "iommu_types.h"
 
-/*
- * Read one PCR for kernel_measurement_select(), which decides which register
- * actually carries the booted kernel.
- */
+_Static_assert(TPM_MAX_EVENT_LOG_SIZE == 512 * 1024,
+	       "event log cap changed; update MaxEventLogSize in "
+	       "types/report.go");
+_Static_assert(MOK_LIST_MAX == 32 * 1024,
+	       "MOK list cap changed; update MaxMokListSize in "
+	       "types/report.go");
+
 static int read_pcr_for_kernel_measurement(void *ctx, int pcr,
 					   uint8_t out[LOTA_HASH_SIZE])
 {
@@ -85,11 +86,6 @@ void attest_warn_cert_orphaned(const struct profile_paths *paths,
 	if (!paths || !profile_aik_cert_stored(paths))
 		return;
 
-	/*
-	 * Read after provisioning: the key the certificate has to be compared
-	 * against is the one that is at the handle now, and before provisioning
-	 * there may be none.
-	 */
 	if (tpm_get_aik_public(&g_agent.tpm_ctx, spki, sizeof(spki),
 			       &spki_len) < 0)
 		return;
@@ -99,14 +95,15 @@ void attest_warn_cert_orphaned(const struct profile_paths *paths,
 	if (!tpm_aik_provisioning_orphans_cert(key_present, true, cert_match))
 		return;
 
-	/* label goes last: on some targets it is a sentence of its own */
 	lota_err("This TPM no longer holds the attestation key that was "
 		 "enrolled, and a new one takes its place. The certificate "
 		 "stored for this publisher names the key that is gone, so "
 		 "every round will be refused until they issue one for the key "
-		 "that is here now: lota-agent --reenroll --ca-cert <their "
-		 "anchor>. A TPM clear does this. Publisher: %s",
-		 label ? label : "unnamed");
+		 "that is here now. A running attestation loop enrolls again "
+		 "by itself where consent to this publisher is recorded; "
+		 "otherwise: lota-agent --reenroll --publisher %s. A TPM clear "
+		 "does this. Publisher: %s",
+		 paths->id, label ? label : "unnamed");
 }
 
 static uint32_t rand_u32_best_effort(void)
@@ -116,8 +113,7 @@ static uint32_t rand_u32_best_effort(void)
 	if (n == (ssize_t)sizeof(v))
 		return v;
 
-	/* fallback: not cryptographic, but sufficient to decorrelate retry
-	 * timing */
+	/* not cryptographic: only decorrelates retry timing */
 	v = (uint32_t)time(NULL);
 	v ^= (uint32_t)getpid();
 	v ^= (uint32_t)(uintptr_t)&v;
@@ -139,22 +135,6 @@ static void collect_kernel_security_features(bool *module_sig, bool *secureboot,
 				    LOTA_KERNEL_LOCKDOWN_PATH) == 0;
 }
 
-/*
- * Export a complete YAML policy from the current system state.
- *
- * Collects PCR values, binary hashes, and security feature flags,
- * then emits a verifier-ready YAML document via policy_emit().
- *
- * The output can be piped directly to a file:
- *   sudo lota-agent --export-policy > my-policy.yaml
- *   lota-verifier --policy my-policy.yaml
- *
- * Exported PCRs:
- *   PCR 0:  Firmware/SRTM measurement
- *   PCR 1:  BIOS configuration
- *   PCR 7:  Secure Boot state
- *   PCR 14: LOTA self-measurement
- */
 int export_policy(int mode)
 {
 	struct policy_snapshot snap;
@@ -196,15 +176,6 @@ int export_policy(int mode)
 		return ret;
 	}
 
-	fprintf(stderr, "Performing self-measurement...\n");
-	ret = self_measure(&g_agent.tpm_ctx);
-	if (ret < 0) {
-		fprintf(stderr, "Warning: Self-measurement failed: %s\n",
-			attest_failure_reason(ret));
-		fprintf(stderr, "PCR 14 may not contain agent measurement.\n");
-	}
-
-	/* PCR values */
 	snap.pcr_count = (int)pcr_export_count;
 	for (int i = 0; i < snap.pcr_count; i++) {
 		snap.pcrs[i].index = pcrs_to_export[i];
@@ -218,13 +189,6 @@ int export_policy(int mode)
 		}
 	}
 
-	/*
-	 * Kernel digest: the bootloader's measurement of the image.
-	 *
-	 * No file is read for it, so the document also carries the running
-	 * kernel's release. kernel_path only locates the image on a distribution
-	 * without /boot/vmlinuz-<release>; it selects nothing about this digest.
-	 */
 	{
 		struct utsname uts;
 
@@ -240,10 +204,9 @@ int export_policy(int mode)
 
 	if (tpm_kernel_path_is_overridden(&g_agent.tpm_ctx)) {
 		fprintf(stderr,
-			"Note: kernel_path does not affect this policy. The "
-			"kernel digest below is the bootloader's measurement "
-			"of the image it loaded, not a hash of any file this "
-			"agent read.\n");
+			"Note: kernel_path does not affect this policy. Its "
+			"kernel digest is the bootloader's measurement of "
+			"the image it loaded, read from the TPM event log.\n");
 	}
 
 	{
@@ -252,9 +215,8 @@ int export_policy(int mode)
 		struct kernel_image image;
 
 		/*
-		 * The kernel_hashes gate compares the image digest, not PCR 9:
-		 * that register folds in every file the bootloader read,
-		 * so a pin on it refuses the host it was exported from.
+		 * The kernel_hashes gate compares the image digest. PCR 9
+		 * answers for a whole boot, so a pin on it refuses this host.
 		 */
 		if (!event_log) {
 			snap.kernel_hash_error = -ENOMEM;
@@ -295,7 +257,6 @@ int export_policy(int mode)
 		free(event_log);
 	}
 
-	/* Agent binary hash */
 	len = readlink("/proc/self/exe", snap.agent_path,
 		       sizeof(snap.agent_path) - 1);
 	if (len > 0)
@@ -322,7 +283,6 @@ int export_policy(int mode)
 		}
 	}
 
-	/* Security feature detection */
 	{
 		struct iommu_status iommu_status;
 
@@ -346,11 +306,22 @@ int export_policy(int mode)
 	return 0;
 }
 
-/*
- * @aik_cert_path: the enrolling profile's certificate, or NULL when no CA
- *                 trust anchor is configured and the host therefore has no
- *                 profile to read one from.
- */
+/* Say when the daemon stops or starts answering, not at every report */
+static void note_daemon_view(int ret)
+{
+	static int last = 1;
+
+	if (ret < 0 && last >= 0)
+		lota_warn(
+			"The enforcement daemon on %s does not answer (%s): "
+			"reports carry no ENFORCE or BPF_ACTIVE until it does",
+			LOTA_IPC_SOCKET_PATH, strerror(-ret));
+	else if (ret == 0 && last < 0)
+		lota_info("The enforcement daemon answers again; reports "
+			  "carry its mode");
+	last = ret < 0 ? ret : 0;
+}
+
 static int build_attestation_report(const struct verifier_challenge *challenge,
 				    struct lota_attestation_report *report,
 				    const char *aik_cert_path)
@@ -365,31 +336,20 @@ static int build_attestation_report(const struct verifier_challenge *challenge,
 	memset(report, 0, sizeof(*report));
 
 	report->header.magic = LOTA_MAGIC;
-	report->header.version = LOTA_VERSION;
+	report->header.version = LOTA_REPORT_VERSION;
 	report->header.report_size = sizeof(*report);
 
-	/* nonce from challenge */
 	memcpy(report->tpm.nonce, challenge->nonce, LOTA_NONCE_SIZE);
 	report->tpm.pcr_mask = challenge->pcr_mask;
 
-	/*
-	 * report LSM enforcement mode
-	 * this flag is part of nonce binding (signed by TPM quote extraData)
-	 */
-	if (g_agent.mode == LOTA_MODE_ENFORCE)
-		report->header.flags |= LOTA_REPORT_FLAG_ENFORCE;
+	/* Flags go in before the binding nonce: the quote signs them */
+	{
+		struct enforcement_view view;
 
-	/*
-	 * report BPF LSM status
-	 * this flag is part of nonce binding (signed by TPM quote extraData)
-	 */
-	if (g_agent.bpf_ctx.loaded)
-		report->header.flags |= LOTA_REPORT_FLAG_BPF_ACTIVE;
+		note_daemon_view(attest_daemon_view(&view));
+		report->header.flags |= report_enforcement_flags(&view);
+	}
 
-	/*
-	 * Report kernel security features before nonce binding so the TPM quote
-	 * signs the exact flags the verifier evaluates.
-	 */
 	{
 		bool module_sig = false;
 		bool secureboot = false;
@@ -408,32 +368,6 @@ static int build_attestation_report(const struct verifier_challenge *challenge,
 			report->header.flags |= LOTA_REPORT_FLAG_IMA_APPRAISAL;
 	}
 
-	/*
-	 * Get hardware identity (SHA-256 of EK public key).
-	 * This provides a unique, immutable identifier for this TPM.
-	 * Used by verifier to detect unauthorized hardware changes.
-	 */
-	ret = tpm_get_hardware_id(&g_agent.tpm_ctx, report->tpm.hardware_id);
-	if (ret < 0) {
-		fprintf(stderr, "Warning: Failed to get hardware ID: %s\n",
-			tpm_strerror(ret));
-		/* continue with zero hardware ID - verifier may reject */
-		memset(report->tpm.hardware_id, 0,
-		       sizeof(report->tpm.hardware_id));
-	} else if (ret == 1) {
-		/*
-		 * The identity is derived from a different key than usual,
-		 * and a verifier comparing it against what this host reported
-		 * before sees it move.
-		 * That is not a debug detail.
-		 */
-		lota_notice(
-			"Hardware ID derived from the AIK: this TPM yielded no endorsement key");
-	} else {
-		lota_dbg("Hardware ID derived from the EK");
-	}
-
-	/* system info: kernel path metadata + measured-boot digest */
 	ret = tpm_get_current_kernel_path(&g_agent.tpm_ctx, kernel_path,
 					  sizeof(kernel_path));
 	if (ret == 0) {
@@ -450,7 +384,6 @@ static int build_attestation_report(const struct verifier_challenge *challenge,
 						     report->system.kernel_hash,
 						     &selected_pcr);
 		if (ret == 0) {
-			report->header.flags |= LOTA_REPORT_FLAG_KERNEL_HASH_OK;
 			lota_dbg(
 				"Kernel measurement digest captured from PCR %d",
 				selected_pcr);
@@ -462,12 +395,8 @@ static int build_attestation_report(const struct verifier_challenge *challenge,
 	}
 
 	/*
-	 * Agent self-hash is captured once by self_measure() at startup and
-	 * cached on tpm_context. Re-reading /proc/self/exe here would race
-	 * package upgrades that swap the on-disk inode while the process
-	 * keeps running, splitting the bytes folded into PCR14 from the
-	 * bytes carried by the report. The verifier rederives expected
-	 * PCR14 from report.system.agent_hash, so the two MUST be identical.
+	 * The hash self_measure() cached at startup: the verifier rederives
+	 * PCR14 from this field.
 	 */
 	{
 		char agent_path[PATH_MAX];
@@ -496,18 +425,9 @@ static int build_attestation_report(const struct verifier_challenge *challenge,
 	       sizeof(report->system.iommu));
 
 	/*
-	 * Name the PCR14 derivation before computing the quote binding nonce.
-	 * Verifier recomputes extraData from report.Header.Flags with only
-	 * TPM_QUOTE_OK masked out, so every derivation flag that affects PCR14
-	 * semantics must be part of signed_flags.
-	 * Setting these after tpm_quote() would make honest reports
-	 * self-inconsistent and would also leave downgrade room for a peer that
-	 * tampers with the flag field.
-	 *
-	 * initramfs lock is not optional: without it PCR14 would be OS-writable
-	 * between the kernel handoff and the agent's first extend, so the verifier
-	 * has no derivation for the value and refuses the report.
-	 * Fail here instead, where the host can name the missing dracut module.
+	 * The verifier rederives PCR14 only with both flags set and refuses a
+	 * report without them. Fail here, where the host can name the missing
+	 * dracut module.
 	 */
 	if (!g_agent.tpm_ctx.boot_commitment_locked) {
 		fprintf(stderr, "PCR14 was not locked by the initramfs helper; "
@@ -520,25 +440,19 @@ static int build_attestation_report(const struct verifier_challenge *challenge,
 				LOTA_REPORT_FLAG_INITRAMFS_LOCK_V1;
 
 	/*
-	 * Compute remote-attestation binding nonce = SHA-256(
-	 *   challenge_nonce || hardware_id || signed_flags ||
-	 *   kernel_hash || agent_hash || iommu_status
-	 * ).
-	 *
-	 * NOTE: This is intentionally different from the token quote nonce used
-	 * by the local IPC token path and server-side token verification.
+	 * ComputeAttestationBindingNonce() in the verifier recomputes this.
+	 * The token path has a quote nonce of its own.
 	 */
 	{
 		EVP_MD_CTX *md = EVP_MD_CTX_new();
 		unsigned int md_len;
-		uint32_t signed_flags = report->header.flags &
-					~LOTA_REPORT_FLAG_TPM_QUOTE_OK;
-		uint8_t flags_le[sizeof(signed_flags)];
+		uint32_t flags = report->header.flags;
+		uint8_t flags_le[sizeof(flags)];
 
-		flags_le[0] = (uint8_t)(signed_flags);
-		flags_le[1] = (uint8_t)(signed_flags >> 8);
-		flags_le[2] = (uint8_t)(signed_flags >> 16);
-		flags_le[3] = (uint8_t)(signed_flags >> 24);
+		flags_le[0] = (uint8_t)(flags);
+		flags_le[1] = (uint8_t)(flags >> 8);
+		flags_le[2] = (uint8_t)(flags >> 16);
+		flags_le[3] = (uint8_t)(flags >> 24);
 
 		if (!md) {
 			fprintf(stderr, "Failed to allocate EVP_MD_CTX\n");
@@ -548,8 +462,6 @@ static int build_attestation_report(const struct verifier_challenge *challenge,
 		if (EVP_DigestInit_ex(md, EVP_sha256(), NULL) != 1 ||
 		    EVP_DigestUpdate(md, challenge->nonce, LOTA_NONCE_SIZE) !=
 			    1 ||
-		    EVP_DigestUpdate(md, report->tpm.hardware_id,
-				     LOTA_HARDWARE_ID_SIZE) != 1 ||
 		    EVP_DigestUpdate(md, flags_le, sizeof(flags_le)) != 1 ||
 		    EVP_DigestUpdate(md, report->system.kernel_hash,
 				     sizeof(report->system.kernel_hash)) != 1 ||
@@ -575,7 +487,6 @@ static int build_attestation_report(const struct verifier_challenge *challenge,
 	lota_dbg("TPM quote generated (sig: %u bytes, attest: %u bytes)",
 		 quote_resp.signature_size, quote_resp.attest_size);
 
-	/* copy TPM evidence */
 	memcpy(report->tpm.pcr_values, quote_resp.pcr_values,
 	       sizeof(report->tpm.pcr_values));
 	report->tpm.quote_sig_size = quote_resp.signature_size;
@@ -591,12 +502,6 @@ static int build_attestation_report(const struct verifier_challenge *challenge,
 	report->tpm.quote_sig_alg = quote_resp.sig_alg;
 	report->tpm.quote_sig_hash_alg = quote_resp.hash_alg;
 
-	/*
-	 * Copy raw TPMS_ATTEST blob for signature verification.
-	 * Verifier will: 1) verify signature over this data
-	 *                2) parse extraData to extract nonce
-	 *                3) compare with challenge nonce
-	 */
 	report->tpm.attest_size = quote_resp.attest_size;
 	if (quote_resp.attest_size > LOTA_MAX_ATTEST_SIZE) {
 		fprintf(stderr, "TPMS_ATTEST too large: %u > %u\n",
@@ -607,12 +512,6 @@ static int build_attestation_report(const struct verifier_challenge *challenge,
 	memcpy(report->tpm.attest_data, quote_resp.attest_data,
 	       quote_resp.attest_size);
 
-	/*
-	 * Export AIK public key for cert-backed registration.
-	 * The verifier binds this key to the host hardware id derived
-	 * from SHA-256(EK modulus) at first registration and reuses it
-	 * to verify quote signatures on subsequent attestations.
-	 */
 	{
 		size_t aik_size = 0;
 		ret = tpm_get_aik_public(&g_agent.tpm_ctx,
@@ -631,13 +530,6 @@ static int build_attestation_report(const struct verifier_challenge *challenge,
 		}
 	}
 
-	/*
-	 * Include the CA-issued AIK certificate from the last --enroll against
-	 * this profile.
-	 * Verifier chains it to the attestation CA root to authenticate the AIK;
-	 * unenrolled host carries no certificate and is rejected under
-	 * the production require-cert default
-	 */
 	if (!aik_cert_path) {
 		report->tpm.aik_cert_size = 0;
 		lota_dbg("No CA trust anchor configured, so no profile to read "
@@ -665,28 +557,6 @@ static int build_attestation_report(const struct verifier_challenge *challenge,
 		}
 	}
 
-	/* AIK rotation metadata */
-	if (g_agent.tpm_ctx.aik_meta_loaded) {
-		report->tpm.aik_generation =
-			g_agent.tpm_ctx.aik_meta.generation;
-
-		if (tpm_aik_in_grace_period(&g_agent.tpm_ctx)) {
-			size_t prev_size = 0;
-			ret = tpm_aik_get_prev_public(
-				&g_agent.tpm_ctx, report->tpm.prev_aik_public,
-				LOTA_MAX_AIK_PUB_SIZE, &prev_size);
-			if (ret == 0) {
-				report->tpm.prev_aik_public_size =
-					(uint16_t)prev_size;
-				lota_dbg("Previous AIK included (grace period, "
-					 "%zu bytes)",
-					 prev_size);
-			}
-		}
-	}
-
-	report->header.flags |= LOTA_REPORT_FLAG_TPM_QUOTE_OK;
-
 	ret = 0;
 
 cleanup:
@@ -696,13 +566,14 @@ cleanup:
 }
 
 /*
- * Perform single attestation round.
- * TPM and network must be initialized before calling.
- * Returns: 0 on success, negative errno on failure
+ * One round; TPM and network must be initialized. Returns 0 on success,
+ * 1 on a refused verdict, negative on any other failure. On a refusal,
+ * a non-NULL @refusal gets the sentence for the verdict.
  */
 static int attest_once(const char *server, int port, const char *ca_cert,
 		       int skip_verify, const uint8_t *pin_sha256,
-		       const struct profile_paths *paths, int verbose)
+		       const struct profile_paths *paths, int verbose,
+		       const char **refusal)
 {
 	struct net_context net_ctx;
 	int net_ctx_inited = 0;
@@ -712,6 +583,7 @@ static int attest_once(const char *server, int port, const char *ca_cert,
 	uint8_t *event_log = NULL;
 	size_t event_log_size = 0;
 	uint8_t *wire_buf = NULL;
+	uint8_t *mok_list = NULL;
 	size_t wire_buf_size = 0;
 	ssize_t wire_size = 0;
 	enum attest_stage stage = ATTEST_STAGE_COUNT;
@@ -761,12 +633,16 @@ static int attest_once(const char *server, int port, const char *ca_cert,
 		goto cleanup;
 	}
 
-	/* read TPM event log for verifier PCR reconstruction */
 	event_log = malloc(TPM_MAX_EVENT_LOG_SIZE);
 	if (event_log) {
 		ret = tpm_read_event_log(event_log, TPM_MAX_EVENT_LOG_SIZE,
 					 &event_log_size);
-		if (ret < 0) {
+		if (ret == -ENOSPC) {
+			lota_err("TPM event log is over %d bytes; the report "
+				 "is sent without it",
+				 TPM_MAX_EVENT_LOG_SIZE);
+			event_log_size = 0;
+		} else if (ret < 0) {
 			if (verbose)
 				fprintf(stderr,
 					"Warning: Failed to read TPM event "
@@ -779,17 +655,26 @@ static int attest_once(const char *server, int port, const char *ca_cert,
 		}
 	}
 
-	/* serialize report with variable-length sections */
 	{
 		struct lota_esrt esrt;
+		uint32_t mok_list_size = 0;
 		size_t total;
 
-		/* ESRT System Firmware version (anti-rollback signal for the
-		 * verifier's re-anchor)
-		 * Always sent, present=0 when absent */
 		esrt_read_system_firmware(&esrt);
 
-		total = calculate_report_size(0, (uint32_t)event_log_size);
+		/* Verifier checks this against the log's MokList event */
+		mok_list = malloc(MOK_LIST_MAX);
+		if (!mok_list) {
+			ret = -ENOMEM;
+			stage = ATTEST_STAGE_SERIALIZE;
+			goto cleanup;
+		}
+		if (mok_list_read(mok_list, MOK_LIST_MAX, &mok_list_size) < 0 &&
+		    verbose)
+			printf("MOK list not sent\n");
+
+		total = calculate_report_size((uint32_t)event_log_size,
+					      mok_list_size);
 		wire_buf_size = total;
 		wire_buf = malloc(total);
 		if (!wire_buf) {
@@ -799,9 +684,10 @@ static int attest_once(const char *server, int port, const char *ca_cert,
 		}
 
 		report.header.report_size = (uint32_t)total;
-		wire_size = serialize_report(&report, NULL, 0, event_log,
+		wire_size = serialize_report(&report, event_log,
 					     (uint32_t)event_log_size, &esrt,
-					     wire_buf, total);
+					     mok_list, mok_list_size, wire_buf,
+					     total);
 		if (wire_size < 0) {
 			ret = (int)wire_size;
 			stage = ATTEST_STAGE_SERIALIZE;
@@ -826,7 +712,8 @@ static int attest_once(const char *server, int port, const char *ca_cert,
 	}
 
 	if (verbose) {
-		printf("Result: %s\n", net_result_str(result.result));
+		printf("Result: %s\n",
+		       net_verdict_str(result.result, report.header.flags));
 		if (result.result == VERIFY_OK) {
 			printf("Valid until: %lu\n",
 			       (unsigned long)result.valid_until);
@@ -834,20 +721,20 @@ static int attest_once(const char *server, int port, const char *ca_cert,
 	}
 
 	if (result.result != VERIFY_OK) {
+		const char *why =
+			net_verdict_str(result.result, report.header.flags);
+
 		lota_err("Attestation round failed at %s: %s",
-			 attest_stage_str(ATTEST_STAGE_VERDICT),
-			 net_result_str(result.result));
+			 attest_stage_str(ATTEST_STAGE_VERDICT), why);
+		if (refusal)
+			*refusal = why;
 		ret = 1;
 		goto cleanup;
 	}
 	ret = 0;
 
 cleanup:
-	/*
-	 * Report where the round failed whatever the caller's narration setting:
-	 * the continuous loop runs with nobody reading its progress output,
-	 * so this is the only account of the failure it will ever get.
-	 */
+	/* Whatever verbose says: the loop passes 0 */
 	if (ret < 0 && stage != ATTEST_STAGE_COUNT)
 		lota_err("Attestation round failed at %s: %s",
 			 attest_stage_str(stage), attest_failure_reason(ret));
@@ -860,6 +747,7 @@ cleanup:
 		OPENSSL_cleanse(event_log, event_log_size);
 	free(wire_buf);
 	free(event_log);
+	free(mok_list);
 	if (net_ctx_inited)
 		net_context_cleanup(&net_ctx);
 	OPENSSL_cleanse(&net_ctx, sizeof(net_ctx));
@@ -867,15 +755,8 @@ cleanup:
 }
 
 /*
- * Resolve the publisher profile the CA trust anchor names, into storage
- * the caller owns for the lifetime of the attestation.
- *
- * Host attesting without an anchor has no profile, so it has no enrolled
- * certificate to present and verifier refuses it under the production
- * require-cert default.
- *
- * Say that here, where the anchor is missing, rather than leaving operator
- * to read it off a rejection.
+ * Resolve the publisher profile the CA trust anchor names, into @storage.
+ * NULL with no readable anchor: no certificate is presented.
  */
 static const struct profile_paths *
 resolve_attest_profile(const char *ca_cert, struct profile_paths *storage)
@@ -899,6 +780,25 @@ resolve_attest_profile(const char *ca_cert, struct profile_paths *storage)
 
 	lota_dbg("Publisher profile %s", storage->id);
 	return storage;
+}
+
+static void report_no_record(const char *label)
+{
+	char advice[1024];
+
+	tpm_aik_no_record_advice(&g_agent.tpm_ctx, advice, sizeof(advice));
+	lota_err("%s Publisher: %s", advice, label);
+}
+
+/* A bind can drop the AIK record, which provisioning reads for a shared key */
+static int provision_bound_aik(void)
+{
+	int ret = tpm_aik_load_metadata(&g_agent.tpm_ctx);
+
+	if (ret < 0)
+		return ret;
+
+	return tpm_provision_aik(&g_agent.tpm_ctx);
 }
 
 /*
@@ -935,11 +835,6 @@ int do_attest(const char *server, int port, const char *ca_cert,
 
 	paths = resolve_attest_profile(ca_cert, &storage);
 
-	/*
-	 * Long-running attestation path: install tracer refusal and the
-	 * seccomp blocklist before any TPM/IPC work. Diagnostic CLI paths
-	 * already skipped this in main() so admins keep strace access.
-	 */
 	ret = hardening_apply_daemon();
 	if (ret < 0) {
 		fprintf(stderr, "Failed to apply daemon hardening: %s\n",
@@ -977,7 +872,16 @@ int do_attest(const char *server, int port, const char *ca_cert,
 
 	printf("Checking AIK...\n");
 	key_present = tpm_aik_key_present(&g_agent.tpm_ctx);
-	ret = tpm_provision_aik(&g_agent.tpm_ctx);
+	ret = provision_bound_aik();
+	if (ret == -EKEYREVOKED && !g_agent.tpm_ctx.aik_meta_loaded) {
+		char label[300];
+
+		snprintf(label, sizeof(label), "%s:%d", server, port);
+		report_no_record(label);
+		tpm_cleanup(&g_agent.tpm_ctx);
+		net_cleanup();
+		return LOTA_EXIT_OPERATOR_ACTION;
+	}
 	if (ret < 0) {
 		fprintf(stderr, "Failed to provision AIK: %s\n",
 			tpm_strerror(ret));
@@ -987,11 +891,6 @@ int do_attest(const char *server, int port, const char *ca_cert,
 	}
 	attest_warn_cert_orphaned(paths, paths ? paths->id : NULL, key_present);
 
-	/*
-	 * Self-measurement extends PCR14 with a commitment over the agent
-	 * binary alone: no key takes part, so the order below is about
-	 * the quote that follows rather than about the register.
-	 */
 	printf("Performing self-measurement...\n");
 	ret = self_measure(&g_agent.tpm_ctx);
 	if (ret < 0) {
@@ -1015,7 +914,7 @@ int do_attest(const char *server, int port, const char *ca_cert,
 	}
 
 	ret = attest_once(server, port, ca_cert, skip_verify, pin_sha256, paths,
-			  1);
+			  1, NULL);
 
 	printf("\n=== Attestation %s ===\n",
 	       ret == 0 ? "Successful" : "Failed");
@@ -1025,24 +924,6 @@ int do_attest(const char *server, int port, const char *ca_cert,
 	return ret == 0 ? 0 : 1;
 }
 
-/*
- * Reconcile LOTA_STATUS_TPM_LOCKOUT against the TPM context.
- *
- * The TPM module owns the sticky lockout flag; the IPC status bitmap is
- * recomputed before every ipc_update_status() call so the bit reflects
- * the most recent observation. Transitions are logged at notice/error
- * severity so operators can correlate against TPM resource exhaustion.
- *
- * Edge-trigger state lives on struct agent_globals (not as a
- * function-static) so unit tests can drive deterministic
- * cleared->locked->cleared sequences and a future second writer
- * (e.g. an out-of-loop reconciliation path) would observe the same
- * value rather than its own private copy. That hypothetical writer
- * still needs a real lock: today reconcile_tpm_lockout() and
- * handle_get_token() both reach the same tpm_context (directly as
- * g_agent.tpm_ctx here, and through ipc_context.tpm in IPC) only
- * because the production daemon runs them on the same epoll thread.
- */
 static uint32_t reconcile_tpm_lockout(uint32_t flags)
 {
 	bool now = tpm_is_locked_out(&g_agent.tpm_ctx);
@@ -1065,53 +946,7 @@ static uint32_t reconcile_tpm_lockout(uint32_t flags)
 	return flags & ~LOTA_STATUS_TPM_LOCKOUT;
 }
 
-/*
- * Publish the current AIK rotation state over IPC / D-Bus: generation,
- * creation time, the next-rotation deadline, any open grace window, and
- * whether the issued certificate has been outdated by a local rotation
- * (the enrolled generation no longer matching the live one), which an
- * operator clears with a guided lota-agent --reenroll.
- *
- * paths names the profile whose enrollment is compared against the live AIK;
- * NULL when no CA trust anchor is configured, in which case there is no enrollment
- * to compare and the flag stays clear.
- */
-void publish_rotation_state(uint32_t aik_ttl, const struct profile_paths *paths)
-{
-	struct tpm_context *tpm = &g_agent.tpm_ctx;
-	struct enroll_state st;
-	uint64_t deadline = 0;
-	bool reenroll_required = false;
-	uint32_t ttl;
-
-	if (!tpm->aik_meta_loaded)
-		return;
-
-	ttl = aik_ttl ? aik_ttl : TPM_AIK_DEFAULT_TTL_SEC;
-	if (tpm->aik_meta.provisioned_at > 0)
-		deadline = (uint64_t)tpm->aik_meta.provisioned_at + ttl;
-
-	/*
-	 * Recorded enrollment whose generation trails the live AIK means a
-	 * rotation has outdated the stored certificate.
-	 * With no record there is no way to tell, so do not raise the flag
-	 */
-	if (paths && enroll_state_load_path(paths->enroll_state, &st) == 0)
-		reenroll_required = st.aik_generation !=
-				    tpm->aik_meta.generation;
-
-	ipc_update_rotation(&g_agent.ipc_ctx, tpm->aik_meta.generation,
-			    (uint64_t)tpm->aik_meta.provisioned_at,
-			    (uint64_t)tpm->aik_meta.last_rotated_at, deadline,
-			    (uint64_t)tpm->grace_deadline, reenroll_required);
-}
-
-/*
- * The loop's attestation tallies, sent to the socket owner with each sync.
- *
- * File scope for the same reason g_agent is: one loop per process,
- * and every writer below runs on its single thread.
- */
+/* The loop's attestation tallies, sent to the socket owner with each sync */
 static struct attest_peer_counters g_attest_counters;
 
 static uint64_t monotonic_ms(void)
@@ -1124,16 +959,7 @@ static uint64_t monotonic_ms(void)
 
 /*
  * Is the key now at this profile's handle the key its certificate names?
- *
- * The handle, the auth beside it and the certificate are stored separately.
- * If the key at the handle is replaced -- a TPM clear, or a default-path verb
- * pointed at a handle a profile already owns -- the auth no longer opens it
- * and the TPM refuses to sign.
- * Each refusal spends a dictionary-attack attempt, every retry spends another,
- * and the agent holds no lockoutAuth to clear the lockout they lead to.
- *
- * Reading the public area needs no authorization and spends no attempt,
- * so the check runs before every quote.
+ * Reading the public area needs no authorization.
  */
 static int target_key_matches_cert(struct attest_target *t)
 {
@@ -1147,49 +973,41 @@ static int target_key_matches_cert(struct attest_target *t)
 	ret = tpm_get_aik_public(&g_agent.tpm_ctx, spki, sizeof(spki),
 				 &spki_len);
 	if (ret < 0) {
-		/*
-		 * The key could not be read at all.
-		 * Later steps report that themselves; refusing here would blame
-		 * the certificate.
-		 */
+		/* unreadable: the later steps report it */
 		return 0;
 	}
 
 	ret = aik_cert_matches_key(t->paths.aik_cert, spki, spki_len);
-	if (ret == -EKEYREJECTED) {
-		if (!t->key_mismatch_announced) {
-			lota_err("The attestation key at this publisher's "
-				 "handle is not the key their certificate was "
-				 "issued over, so every quote would be refused "
-				 "by the TPM and each refusal spends a "
-				 "dictionary-attack attempt. No round is "
-				 "attempted until they issue a certificate for "
-				 "the key that is here now: lota-agent "
-				 "--reenroll --ca-cert <their anchor>. "
-				 "Publisher: %s",
-				 t->label);
-			t->key_mismatch_announced = true;
-		}
-		return ret;
-	}
-
-	/* any other error is an unreadable certificate; renewal reports it */
-	if (t->key_mismatch_announced) {
+	switch (attest_target_note_cert_match(t, ret)) {
+	case ATTEST_CERT_MISMATCH:
+		lota_err("The attestation key at this publisher's handle is "
+			 "not the key their certificate was issued over, so "
+			 "their verifier would not accept its quotes. No round "
+			 "is attempted until they issue a certificate for the "
+			 "key that is here now. A TPM clear does this. "
+			 "Publisher: %s",
+			 t->label);
+		break;
+	case ATTEST_CERT_MATCHES_AGAIN:
 		lota_info("The attestation key at this publisher's handle "
 			  "matches their certificate again; rounds resume. "
 			  "Publisher: %s",
 			  t->label);
-		t->key_mismatch_announced = false;
+		break;
+	case ATTEST_CERT_UNREADABLE:
+		lota_warn("The AIK certificate stored for %s cannot be read "
+			  "(%s): the key at its handle is not checked against "
+			  "it and it is not renewed. Re-enroll to replace it: "
+			  "lota-agent --reenroll --publisher %s",
+			  t->label, strerror(-ret), t->paths.id);
+		break;
+	case ATTEST_CERT_SILENT:
+		break;
 	}
 
-	return 0;
+	return ret == -EKEYREJECTED ? ret : 0;
 }
 
-/*
- * Point the TPM at a target's publisher and reload nothing else:
- * the metadata and the userAuth are dropped by the bind and read back on demand
- * for the key that is now selected.
- */
 static int bind_target(struct attest_target *t)
 {
 	int ret;
@@ -1204,11 +1022,36 @@ static int bind_target(struct attest_target *t)
 		return ret;
 	}
 
-	ret = tpm_provision_aik(&g_agent.tpm_ctx);
+	ret = provision_bound_aik();
 	if (ret < 0) {
-		lota_err("AIK unavailable for %s: %s", t->label,
-			 tpm_strerror(ret));
+		/*
+		 * Replacing a shared key would orphan its certificate,
+		 * so it stays refused; say so once.
+		 */
+		if (ret == -ENOTSUP &&
+		    tpm_aik_key_is_shared(&g_agent.tpm_ctx)) {
+			if (!t->shared_key_announced) {
+				lota_err("%s No round is attempted for this "
+					 "publisher until their record names a "
+					 "key of its own. Publisher: %s",
+					 TPM_AIK_SHARED_KEY_ADVICE, t->label);
+				t->shared_key_announced = true;
+			}
+			return ret;
+		}
+		if (ret == -EKEYREVOKED && !g_agent.tpm_ctx.aik_meta_loaded)
+			report_no_record(t->label);
+		else
+			lota_err("AIK unavailable for %s: %s", t->label,
+				 tpm_strerror(ret));
 		return ret;
+	}
+
+	if (t->shared_key_announced) {
+		lota_info("This publisher's record now names an attestation "
+			  "key of its own; rounds resume. Publisher: %s",
+			  t->label);
+		t->shared_key_announced = false;
 	}
 
 	ret = tpm_aik_load_metadata(&g_agent.tpm_ctx);
@@ -1222,10 +1065,7 @@ static int bind_target(struct attest_target *t)
 	if (ret < 0)
 		return ret;
 
-	/*
-	 * Only known after the key read above. Stale cache is already dropped;
-	 * the warning is for an operator who re-provisioned the handle
-	 */
+	/* Only known after the key read above */
 	if (tpm_aik_object_replaced(&g_agent.tpm_ctx))
 		lota_warn("The attestation key for %s is not the one bound "
 			  "earlier: another object stands at its persistent "
@@ -1251,17 +1091,9 @@ static int target_enrollment_rc(const struct attest_target *t)
 }
 
 /*
- * Enroll a publisher this host has never enrolled with.
- *
- * This is the install step player cannot perform:
- * at install time there is no publisher yet, and the CA belongs to whoever they
- * buy a title from.
- * Profile carries the CA endpoint and its anchor, so the first time the loop
- * reaches an unenrolled publisher -- or a title asks for one -- the ceremony runs
- * here instead.
- *
- * Failure backs off: CA that is down must not be hammered once per round,
- * and the host keeps working for every other publisher meanwhile.
+ * Enroll a publisher this host has never enrolled with: at install time there
+ * is no publisher yet, and the profile carries the CA endpoint and its anchor.
+ * Failure backs off.
  */
 static bool enroll_target_if_needed(struct attest_target *t)
 {
@@ -1280,13 +1112,11 @@ static bool enroll_target_if_needed(struct attest_target *t)
 	if (enroll_state_record_present(enroll_rc)) {
 		lota_warn("Enrollment record for publisher %s is unreadable "
 			  "(%s); refusing to enroll over it. Restore %s, or "
-			  "re-enroll deliberately with --reenroll",
+			  "enroll it again with --enroll",
 			  t->paths.id, strerror(-enroll_rc),
 			  t->paths.enroll_state);
 		return false;
 	}
-
-	t->enroll_pending = false;
 
 	{
 		time_t agreed = 0;
@@ -1330,49 +1160,74 @@ static bool enroll_target_if_needed(struct attest_target *t)
 		return true;
 	}
 
-	{
-		int shift = t->enroll_backoff;
-		int delay;
-
-		if (shift > 5)
-			shift = 5;
-		t->enroll_backoff++;
-		delay = ATTEST_BACKOFF_BASE_SEC * (1 << shift);
-		if (delay > MAX_BACKOFF_SECONDS)
-			delay = MAX_BACKOFF_SECONDS;
-		t->next_enroll_ms = now_ms + (uint64_t)delay * 1000;
-		lota_warn("Enrollment with %s:%d failed (%s); retry in %ds",
-			  t->ca, t->ca_port, strerror(-ret), delay);
-	}
+	lota_warn("Enrollment with %s:%d failed (%s); retry in %ds", t->ca,
+		  t->ca_port, strerror(-ret),
+		  attest_target_enroll_failed(t, monotonic_ms()));
 	return false;
 }
 
-/* Rotate the bound AIK when its TTL has elapsed */
-static void rotate_bound_aik_if_due(uint32_t aik_ttl)
+/*
+ * Enroll @t again when its certificate names a key its handle no longer holds.
+ * The recorded endpoint and token are reused: the publisher and the EK are the
+ * ones agreed to before.
+ * Return: 0 once the certificate names the key, else -EKEYREJECTED.
+ */
+static int reenroll_target(struct attest_target *t)
 {
+	uint64_t now_ms = monotonic_ms();
+	time_t agreed = 0;
+	int consent_rc;
+	int delay;
 	int ret;
 
-	if (!g_agent.tpm_ctx.aik_meta_loaded)
-		return;
-	if (tpm_aik_needs_rotation(&g_agent.tpm_ctx, aik_ttl) != 1)
-		return;
+	consent_rc = profile_consent_time(&t->paths, &agreed);
+	switch (attest_target_reenroll_decide(t, consent_rc, now_ms)) {
+	case ATTEST_REENROLL_REFUSED:
+		if (consent_rc == -ENOENT)
+			lota_warn("Nobody has agreed to answer to publisher "
+				  "%s, so it is not enrolled again unattended: "
+				  "lota-agent --reenroll --publisher %s",
+				  t->label, t->paths.id);
+		else
+			lota_warn("Consent record for publisher %s is "
+				  "unreadable (%s), so it is not enrolled "
+				  "again unattended: lota-agent --reenroll "
+				  "--publisher %s",
+				  t->label, strerror(-consent_rc), t->paths.id);
+		return -EKEYREJECTED;
+	case ATTEST_REENROLL_REFUSED_SILENT:
+	case ATTEST_REENROLL_WAIT:
+		return -EKEYREJECTED;
+	case ATTEST_REENROLL_NOW:
+		break;
+	}
 
-	lota_info("AIK rotation due (gen %lu, age %ld s)",
-		  (unsigned long)g_agent.tpm_ctx.aik_meta.generation,
-		  (long)tpm_aik_age(&g_agent.tpm_ctx));
+	lota_notice("Re-enrolling the attestation key at this publisher's "
+		    "handle. Publisher: %s",
+		    t->label);
+	ret = enroll_renew_cert(&g_agent.tpm_ctx, &t->paths,
+				t->ca_cert[0] ? t->ca_cert : NULL);
+	if (ret == 0) {
+		ret = bind_target(t);
+		if (ret == 0) {
+			attest_target_reenroll_clear(t);
+			lota_notice("Re-enrolled. Publisher: %s", t->label);
+			return 0;
+		}
+		if (ret != -EKEYREJECTED)
+			return ret;
+		ret = -EKEYREJECTED;
+	}
 
-	ret = tpm_rotate_aik(&g_agent.tpm_ctx);
-	if (ret < 0)
-		lota_err("AIK rotation failed: %s", tpm_strerror(ret));
-	else
-		lota_info("AIK rotated -> generation %lu",
-			  (unsigned long)g_agent.tpm_ctx.aik_meta.generation);
+	delay = attest_target_reenroll_failed(t, monotonic_ms());
+	lota_warn("Re-enrollment failed (%s); retry in %ds. Publisher: %s",
+		  strerror(-ret), delay, t->label);
+	return -EKEYREJECTED;
 }
 
 /*
  * Enable unattended AIK certificate renewal for @t when its enrollment record
- * holds a CA endpoint; otherwise --reenroll is the fallback.
- * Re-reads the record on every call.
+ * holds a CA endpoint. Re-reads the record on every call.
  */
 static void resolve_target_renew(struct attest_target *t)
 {
@@ -1414,17 +1269,15 @@ static void resolve_target_renew(struct attest_target *t)
 		break;
 	}
 
-	/* renewal dials the recorded endpoint, not the configured CA */
 	if (attest_target_should_announce_renew_move(t))
-		lota_warn("%s: the enrollment records %s:%d, which is where "
-			  "renewal dials, not the CA this profile is "
-			  "configured with; run --enroll --ca-server %s "
-			  "--ca-port %d --ca-cert %s to move it",
+		lota_warn("%s: renewal dials %s:%d from the enrollment "
+			  "record, while this profile is configured with "
+			  "%s:%d; run --enroll --ca-server %s --ca-port %d "
+			  "--ca-cert %s to move it",
 			  t->label, t->renew_ca, t->renew_ca_port, t->ca,
-			  t->ca_port, t->ca_cert);
+			  t->ca_port, t->ca, t->ca_port, t->ca_cert);
 }
 
-/* Renew this target's CA-issued AIK certificate before it lapses */
 static void renew_target_cert_if_due(struct attest_target *t)
 {
 	char at[LOTA_RENEW_AT_LEN];
@@ -1457,16 +1310,8 @@ static void renew_target_cert_if_due(struct attest_target *t)
 	}
 
 	{
-		int shift = t->renew_backoff;
-		int delay;
+		int delay = attest_target_renew_failed(t, mono_ms);
 
-		if (shift > 5)
-			shift = 5;
-		t->renew_backoff++;
-		delay = ATTEST_BACKOFF_BASE_SEC * (1 << shift);
-		if (delay > MAX_BACKOFF_SECONDS)
-			delay = MAX_BACKOFF_SECONDS;
-		t->next_renew_ms = mono_ms + (uint64_t)delay * 1000;
 		lota_warn("AIK certificate renewal failed for %s%s (%s); "
 			  "retry in %ds, cert expires in %lld s",
 			  t->label, attest_target_renew_at(t, at, sizeof(at)),
@@ -1478,12 +1323,8 @@ static void renew_target_cert_if_due(struct attest_target *t)
 }
 
 /*
- * Is this publisher owed a report right now?
- *
- * Session-gated target reports only while a title of that publisher's is running.
- * When the last one exits, reporting stops and the verdict is dropped:
- * claiming machine is attested for publisher nobody is reporting to would be
- * asserting something no longer being checked.
+ * Is this publisher owed a report right now? A session-gated target stops
+ * reporting and drops its verdict when its last session ends.
  */
 static bool target_reporting_now(struct attest_target *t)
 {
@@ -1494,16 +1335,10 @@ static bool target_reporting_now(struct attest_target *t)
 	if (t->token_only)
 		return false;
 
-	/*
-	 * The end of a session is announced below.
-	 * A target that has never had one reports to nobody,
-	 * and a caller watching the loop has nothing to tell
-	 * that apart from a stall.
-	 */
 	if (attest_target_should_announce_wait(t))
 		lota_info("Nothing is reported to %s until a title of theirs "
-			  "runs; enrollment, key rotation and certificate "
-			  "renewal continue meanwhile",
+			  "runs; enrollment and certificate renewal "
+			  "continue meanwhile",
 			  t->label);
 
 	if (t->attested) {
@@ -1516,52 +1351,64 @@ static bool target_reporting_now(struct attest_target *t)
 	return false;
 }
 
-/*
- * One round against one target: how long to wait before the next one.
- * Failure backs this target off; the other publishers keep their cadence.
- */
+/* Each step of a round may wait on a peer or the TPM: ping before it */
+static void watchdog_ping(struct watchdog_pace *pace)
+{
+	if (!watchdog_pace_armed(pace))
+		return;
+
+	sdnotify_watchdog_ping();
+	watchdog_pace_mark(pace, monotonic_ms());
+}
+
+/* One round against one target: seconds to wait before its next one */
 static int attest_target_round(struct attest_target *t, int skip_verify,
-			       const uint8_t *pin_sha256, uint32_t aik_ttl)
+			       const uint8_t *pin_sha256,
+			       struct watchdog_pace *pace)
 {
 	time_t now = time(NULL);
 	int ret;
 
+	t->refusal = NULL;
+
 	/*
-	 * Every publisher this host answers to needs the same ceremony,
-	 * whether or not a title of theirs is running and whether or not they
-	 * run a verifier: the enrollment their trust starts at, the AIK rotation,
-	 * and the certificate renewal that keeps the key a token is signed with
-	 * chainable. It runs before either gate below.
-	 *
-	 * Gating it on a session would leave a session-gated publisher unreachable
-	 * for good: the ceremony would wait for a title, and a title cannot select
-	 * a publisher this host never enrolled with -- SET_PROFILE refuses one.
-	 *
-	 * Gating it on verifier would let the certificate lapse under player
-	 * who is playing.
+	 * Ahead of both gates below: a token-only publisher's tokens are
+	 * signed with this key, and a title selecting a publisher with no
+	 * session yet reads not attested until enrollment completes.
 	 */
+	watchdog_ping(pace);
 	if (!enroll_target_if_needed(t)) {
-		/*
-		 * No certificate yet, so every verifier would refuse the evidence;
-		 * enrollment retries on its own backoff.
-		 */
 		t->attested = false;
 		t->valid_until = 0;
-		return t->interval;
+		return attest_target_enroll_wait(t, monotonic_ms());
 	}
 
+	watchdog_ping(pace);
 	ret = bind_target(t);
+	if (ret == -EKEYREJECTED) {
+		watchdog_ping(pace);
+		ret = reenroll_target(t);
+	} else if (ret == 0) {
+		attest_target_reenroll_clear(t);
+	}
 	if (ret == 0) {
-		rotate_bound_aik_if_due(aik_ttl);
+		watchdog_ping(pace);
 		renew_target_cert_if_due(t);
 	}
 
 	/*
-	 * A key the certificate does not name stays wrong on retry,
-	 * so no backoff: the target keeps its ordinary interval
-	 * and resumes once the profile is re-enrolled.
+	 * A key the certificate does not name stays wrong on retry:
+	 * the ordinary interval, or the re-enrollment backoff,
+	 * until the profile is re-enrolled.
 	 */
 	if (ret == -EKEYREJECTED) {
+		t->attested = false;
+		t->valid_until = 0;
+		return attest_target_reenroll_wait(t, monotonic_ms());
+	}
+
+	/* Likewise a shared key, until the profile is re-enrolled */
+	if (ret == -ENOTSUP && t->shared_key_announced) {
 		t->attested = false;
 		t->valid_until = 0;
 		return t->interval;
@@ -1571,20 +1418,15 @@ static int attest_target_round(struct attest_target *t, int skip_verify,
 		return t->interval;
 
 	if (ret == 0) {
-		/*
-		 * The publisher's own pin answers for the publisher's own verifier.
-		 * @pin_sha256 is the single-verifier deployment's and is only
-		 * ever set when there are no profiles at all -- the configuration
-		 * and the command line both refuse it beside them -- so this is
-		 * a choice between two pins that never coexist.
-		 */
 		const uint8_t *pin = t->has_pin ? t->pin_sha256 : pin_sha256;
 
 		lota_dbg("Attestation round starting for %s", t->label);
+		watchdog_ping(pace);
 		ret = attest_once(t->server, t->port,
 				  t->ca_cert[0] ? t->ca_cert : NULL,
 				  skip_verify, pin,
-				  t->has_profile ? &t->paths : NULL, 0);
+				  t->has_profile ? &t->paths : NULL, 0,
+				  &t->refusal);
 	}
 
 	if (ret == 0) {
@@ -1601,23 +1443,17 @@ static int attest_target_round(struct attest_target *t, int skip_verify,
 		return t->interval;
 	}
 
-	/*
-	 * A refused quote authorization stays refused on retry, and each retry
-	 * spends a dictionary-attack attempt.
-	 * The backoff would retry sooner than the ordinary interval,
-	 * so the target keeps that interval and reports the refusal once.
-	 */
+	/* A refused quote authorization stays refused on retry: no backoff */
 	if (ret == -LOTA_ERR_TPM_AUTH_FAIL) {
 		if (!t->auth_fail_announced) {
 			lota_err("The TPM refused to authorize a quote for "
-				 "%s. The attestation key or its stored "
-				 "authorization is not the one this publisher "
-				 "enrolled, and every retry spends a "
-				 "dictionary-attack attempt, so no round is "
-				 "attempted until this publisher is "
-				 "re-enrolled: lota-agent --reenroll "
-				 "--ca-cert <their anchor>.",
-				 t->label);
+				 "%s: the stored authorization is not the "
+				 "attestation key's. Until the agent restarts, "
+				 "the TPM is not asked again with it, so "
+				 "rounds fail until it changes: lota-agent "
+				 "--reprovision-aik, then lota-agent "
+				 "--reenroll --publisher %s.",
+				 t->label, t->paths.id);
 			t->auth_fail_announced = true;
 		}
 		t->attested = false;
@@ -1642,7 +1478,7 @@ static int attest_target_round(struct attest_target *t, int skip_verify,
 		lota_warn("Last success for %s: %ld seconds ago", t->label,
 			  (long)(now - t->last_success));
 
-	/* one round may be a blip; three in a row is a host nobody trusts */
+	/* up to two failed rounds keep the verdict */
 	if (t->consecutive_failures >= 3) {
 		t->attested = false;
 		t->valid_until = 0;
@@ -1666,12 +1502,6 @@ static int attest_target_round(struct attest_target *t, int skip_verify,
 	}
 }
 
-/*
- * Host's single answer to "is this machine attested".
- *
- * Every configured publisher has to be satisfied, and the window closes at
- * the earliest of theirs.
- */
 static void publish_aggregate_status(const struct attest_target *targets,
 				     size_t count, uint32_t *status_flags)
 {
@@ -1684,6 +1514,10 @@ static void publish_aggregate_status(const struct attest_target *targets,
 		*status_flags |= LOTA_STATUS_ATTESTED;
 	else
 		*status_flags &= ~LOTA_STATUS_ATTESTED;
+	if (agg.reenrolling)
+		*status_flags |= LOTA_STATUS_REENROLLING;
+	else
+		*status_flags &= ~LOTA_STATUS_REENROLLING;
 
 	flags = reconcile_tpm_lockout(*status_flags);
 
@@ -1695,23 +1529,38 @@ static void publish_aggregate_status(const struct attest_target *targets,
 		sdnotify_status("Attested (%zu publisher%s), valid until %lu",
 				agg.considered, agg.considered == 1 ? "" : "s",
 				(unsigned long)agg.valid_until);
+	else if (count == 0)
+		sdnotify_status("Idle: no publisher configured");
 	else if (agg.considered == 0)
 		sdnotify_status("Idle: no title running, nothing reported");
+	else if (agg.refusal)
+		sdnotify_status("Attestation refused: %s", agg.refusal);
 	else
 		sdnotify_status("Attestation incomplete");
 }
 
-/* Who this host reports to, said once at startup and again after a reload,
- * because a list that changed under the operator is a list worth restating */
+static void watchdog_keepalive(struct watchdog_pace *pace)
+{
+	uint64_t now = monotonic_ms();
+
+	if (!watchdog_pace_due(pace, now))
+		return;
+
+	sdnotify_watchdog_ping();
+	watchdog_pace_mark(pace, now);
+}
+
 static void announce_targets(const struct attest_target *targets, size_t count)
 {
+	if (count == 0)
+		lota_info("No publisher and no verifier configured: nothing "
+			  "is reported until a reload names one");
 	for (size_t i = 0; i < count; i++) {
 		if (targets[i].token_only)
 			lota_info("Target %zu: %s -- nothing is reported to "
 				  "them; their backend verifies the tokens "
 				  "titles fetch. Checked every %d seconds for "
-				  "enrollment, AIK rotation and certificate "
-				  "renewal",
+				  "enrollment and certificate renewal",
 				  i + 1, targets[i].label, targets[i].interval);
 		else
 			lota_info("Target %zu: %s every %d seconds%s", i + 1,
@@ -1734,12 +1583,6 @@ static void announce_targets(const struct attest_target *targets, size_t count)
 				  targets[i].label);
 	}
 
-	/*
-	 * Title that names its publisher gets that publisher's AIK
-	 * and that publisher's verdict.
-	 * One that names none gets the first profile's token and the host-wide
-	 * verdict, which is every publisher agreeing.
-	 */
 	if (count > 1)
 		lota_info("A title that does not select a publisher is "
 			  "answered for %s:%d and with the host-wide verdict, "
@@ -1749,34 +1592,62 @@ static void announce_targets(const struct attest_target *targets, size_t count)
 			  targets[0].server, targets[0].port);
 }
 
-/* The same decision for the whole list, at startup and after a reload */
 static void resolve_auto_renew(struct attest_target *targets, size_t count)
 {
 	for (size_t i = 0; i < count; i++)
 		resolve_target_renew(&targets[i]);
 }
 
-/*
- * The loop itself.
- * @targets is the caller's array, LOTA_CONFIG_MAX_PROFILES long;
- * do_continuous_attest owns it so that every exit below can keep the cleanup
- * it already had.
- * The list never outlives this call -- everything it is handed to reads it
- * synchronously -- so it is the wrapper's to free.
- */
+/* Bind the first target's publisher and provision its AIK */
+static int aik_ready_for(const struct attest_target *first)
+{
+	int key_present;
+	int ret;
+
+	if (first->has_profile) {
+		ret = tpm_bind_profile(&g_agent.tpm_ctx, &first->paths);
+		if (ret < 0) {
+			lota_err("Failed to bind the publisher profile: %s",
+				 tpm_strerror(ret));
+			return ret;
+		}
+	}
+
+	lota_info("Checking AIK");
+	key_present = tpm_aik_key_present(&g_agent.tpm_ctx);
+	ret = provision_bound_aik();
+	if (ret == -EKEYREVOKED && !g_agent.tpm_ctx.aik_meta_loaded) {
+		report_no_record(first->label);
+		return ret;
+	}
+	if (ret < 0) {
+		lota_err("Failed to provision AIK: %s", tpm_strerror(ret));
+		return ret;
+	}
+	if (first->has_profile)
+		attest_warn_cert_orphaned(&first->paths, first->label,
+					  key_present);
+
+	ret = tpm_aik_load_metadata(&g_agent.tpm_ctx);
+	if (ret < 0) {
+		lota_err("Failed to load AIK metadata: %s", tpm_strerror(ret));
+		return ret;
+	}
+	return 0;
+}
+
+/* @targets is the caller's array, LOTA_CONFIG_MAX_PROFILES long */
 static int continuous_attest_run(const struct lota_config *cfg,
 				 const char *config_path, const char *server,
 				 int port, const char *ca_cert, int skip_verify,
 				 const uint8_t *pin_sha256, int interval_sec,
-				 uint32_t aik_ttl,
 				 struct attest_target *targets)
 {
 	struct attest_peer peer;
 	size_t target_count = 0;
 	uint32_t status_flags = 0;
+	struct watchdog_pace pace;
 	uint64_t wd_usec = 0;
-	bool wd_enabled;
-	int key_present;
 	int ret;
 
 	lota_info("Continuous attestation starting");
@@ -1792,7 +1663,13 @@ static int continuous_attest_run(const struct lota_config *cfg,
 	ret = attest_targets_build(cfg, server, port, ca_cert, interval_sec,
 				   targets, LOTA_CONFIG_MAX_PROFILES,
 				   &target_count);
-	if (ret < 0) {
+	/*
+	 * Naming nothing is a host before its first publisher, not a failure:
+	 * exiting would leave the unit stopped when one is added.
+	 */
+	if (ret == -EINVAL) {
+		target_count = 0;
+	} else if (ret < 0) {
 		lota_err("Cannot build the attestation target list: %s",
 			 strerror(-ret));
 		return 1;
@@ -1800,12 +1677,6 @@ static int continuous_attest_run(const struct lota_config *cfg,
 
 	announce_targets(targets, target_count);
 
-	/*
-	 * Long-running attestation loop: install tracer refusal and the
-	 * seccomp blocklist before any TPM/IPC/BPF work. Diagnostic CLI
-	 * paths already skipped this in main() so admins keep strace
-	 * access on --shutdown, --test-tpm, and similar one-shots.
-	 */
 	ret = hardening_apply_daemon();
 	if (ret < 0) {
 		lota_err("Failed to apply daemon hardening: %s",
@@ -1813,19 +1684,12 @@ static int continuous_attest_run(const struct lota_config *cfg,
 		return 1;
 	}
 
-	wd_enabled = sdnotify_watchdog_enabled(&wd_usec);
+	/* 0 when systemd is not watching */
+	if (!sdnotify_watchdog_enabled(&wd_usec))
+		wd_usec = 0;
+	watchdog_pace_init(&pace, wd_usec / 1000, monotonic_ms());
 
-	/*
-	 * No IPC server here.
-	 * Enforcement daemon owns LOTA_IPC_SOCKET_PATH:
-	 * it is the always-on unit, it is what the packaged socket unit activates,
-	 * and it holds the BPF context, the enforcement policy digest
-	 * and the boot state a title asks about.
-	 * Binding it here would take it away from the process that has those,
-	 * which is how a host with the LSM attached came to tell a title
-	 * BPF_LOADED = 0.
-	 * This loop is a client of that socket instead.
-	 */
+	/* LOTA_IPC_SOCKET_PATH is the enforcement daemon's: this is a client */
 	ret = net_init();
 	if (ret < 0) {
 		lota_err("Failed to initialize network: %s", net_strerror(ret));
@@ -1841,49 +1705,21 @@ static int continuous_attest_run(const struct lota_config *cfg,
 	}
 	status_flags |= LOTA_STATUS_TPM_OK;
 
-	if (targets[0].has_profile) {
-		ret = tpm_bind_profile(&g_agent.tpm_ctx, &targets[0].paths);
+	/* no key is made for a host that names nobody to quote for */
+	if (target_count > 0) {
+		ret = aik_ready_for(&targets[0]);
 		if (ret < 0) {
-			lota_err("Failed to bind the publisher profile: %s",
-				 tpm_strerror(ret));
 			tpm_cleanup(&g_agent.tpm_ctx);
 			net_cleanup();
-			return 1;
+			/* the same record is read again on a restart */
+			return ret == -EKEYREVOKED ? LOTA_EXIT_OPERATOR_ACTION :
+						     1;
 		}
 	}
 
-	lota_info("Checking AIK");
-	key_present = tpm_aik_key_present(&g_agent.tpm_ctx);
-	ret = tpm_provision_aik(&g_agent.tpm_ctx);
-	if (ret < 0) {
-		lota_err("Failed to provision AIK: %s", tpm_strerror(ret));
-		tpm_cleanup(&g_agent.tpm_ctx);
-		net_cleanup();
-		return 1;
-	}
-	if (targets[0].has_profile)
-		attest_warn_cert_orphaned(&targets[0].paths, targets[0].label,
-					  key_present);
-
-	/*
-	 * Self-measurement extends PCR14 with a commitment over the agent
-	 * binary alone, so it needs no key and no counters.
-	 * The AIK is provisioned first because everything after it does:
-	 * the quote this round sends is signed with the publisher's key.
-	 */
 	lota_info("Performing self-measurement");
 	ret = self_measure(&g_agent.tpm_ctx);
 	if (ret < 0) {
-		/*
-		 * Continuing here would let the agent quote PCR14 values that
-		 * the verifier cannot rederive (self_hash unpinned, or PCR14
-		 * already bound to a different agent binary), so every
-		 * subsequent attestation would be rejected as
-		 * integrity_mismatch. Fail closed instead so systemd surfaces
-		 * the startup failure and the operator addresses the root cause
-		 * (typically a cold reboot after a live binary upgrade) before
-		 * traffic resumes.
-		 */
 		int status;
 
 		lota_err("Self-measurement failed: %s", tpm_strerror(ret));
@@ -1893,35 +1729,12 @@ static int continuous_attest_run(const struct lota_config *cfg,
 		return status;
 	}
 
-	ret = tpm_aik_load_metadata(&g_agent.tpm_ctx);
-	if (ret < 0) {
-		lota_err("Failed to load AIK metadata: %s", tpm_strerror(ret));
-		tpm_cleanup(&g_agent.tpm_ctx);
-		net_cleanup();
-		return 1;
-	} else {
-		int64_t age = tpm_aik_age(&g_agent.tpm_ctx);
-		lota_info("AIK generation: %lu, age: %ld seconds",
-			  (unsigned long)g_agent.tpm_ctx.aik_meta.generation,
-			  (long)age);
-	}
-
 	/*
-	 * First sync before the first round:
-	 * it hands the socket owner empty verdict for every publisher and reads
-	 * back which of them a title is already playing for, so loop that starts
-	 * after a title did does not spend an interval reporting to nobody.
+	 * Before the first round: a title may already be playing for a
+	 * publisher, and this reads back which.
 	 */
 	attest_peer_sync(&peer, targets, target_count, &g_attest_counters);
 
-	/*
-	 * Auto-renew the CA-issued AIK certificate:
-	 * it is short-lived (24h by default) and would otherwise lapse a day
-	 * after install.
-	 * Enabled per publisher, whenever that profile recorded CA endpoint
-	 * at enroll time.
-	 * Manual --reenroll stays the fallback when no endpoint is on disk.
-	 */
 	resolve_auto_renew(targets, target_count);
 
 	sdnotify_ready();
@@ -1931,20 +1744,25 @@ static int continuous_attest_run(const struct lota_config *cfg,
 		uint64_t now_ms = monotonic_ms();
 		uint64_t wake_ms = 0;
 
-		/*
-		 * A publisher registered while this host runs -- which is what
-		 * a game's installer does -- is reported to from here on,
-		 * without the restart that would spend a boot's PCR 14 commitment
-		 * to pick it up.
-		 */
+		watchdog_keepalive(&pace);
+
 		if (daemon_reload_taken()) {
 			size_t before = target_count;
 			int rret = attest_targets_reload(
 				config_path, server, port, ca_cert,
-				interval_sec, targets, LOTA_CONFIG_MAX_PROFILES,
-				&target_count);
+				interval_sec, pin_sha256 != NULL, targets,
+				LOTA_CONFIG_MAX_PROFILES, &target_count);
 
-			if (rret < 0) {
+			if (rret == -ENOTUNIQ) {
+				lota_warn("Reload refused: the certificate pin "
+					  "this loop started with is for %s, "
+					  "but the file now configures "
+					  "publisher profiles; still reporting "
+					  "to the %zu target(s) it started "
+					  "with. Restart without the pin to "
+					  "report to the profiles",
+					  server ? server : "(none)", before);
+			} else if (rret < 0) {
 				lota_warn("Reload failed (%s); still reporting "
 					  "to the %zu publisher(s) this loop "
 					  "started with",
@@ -1955,26 +1773,15 @@ static int continuous_attest_run(const struct lota_config *cfg,
 					  target_count);
 				announce_targets(targets, target_count);
 				resolve_auto_renew(targets, target_count);
-				/*
-				 * A token is answered with the first publisher's
-				 * AIK, and the reload may have changed which
-				 * publisher that is.
-				 */
-				if (target_count > 0 &&
-				    targets[0].has_profile &&
-				    bind_target(&targets[0]) < 0)
-					lota_warn("Tokens will keep the "
-						  "previous publisher's AIK "
-						  "until the next round");
+				if (before == 0 && target_count > 0 &&
+				    aik_ready_for(&targets[0]) < 0)
+					lota_warn("The first round retries "
+						  "the AIK");
 			}
 			now_ms = monotonic_ms();
 		}
 
-		/*
-		 * Every target that has come due, then the earliest deadline left.
-		 * Rounds are serialized on purpose: they share one TPM and one
-		 * binding, and a quote is short.
-		 */
+		/* Serialized: rounds share one TPM and one binding */
 		for (size_t i = 0; i < target_count && g_agent.running; i++) {
 			int wait_sec;
 
@@ -1982,92 +1789,55 @@ static int continuous_attest_run(const struct lota_config *cfg,
 				continue;
 
 			wait_sec = attest_target_round(&targets[i], skip_verify,
-						       pin_sha256, aik_ttl);
+						       pin_sha256, &pace);
 			targets[i].next_due_ms =
 				monotonic_ms() + (uint64_t)wait_sec * 1000;
 		}
 
 		publish_aggregate_status(targets, target_count, &status_flags);
 
-		/*
-		 * Hand the round's verdicts to the socket owner and take back
-		 * the sessions and enrollment requests it has seen.
-		 * Done after the rounds so a title reads this round's answer,
-		 * not the previous one's.
-		 */
+		/* After the rounds: a title reads this round's answer */
 		attest_peer_sync(&peer, targets, target_count,
 				 &g_attest_counters);
-
-		/*
-		 * Leave the TPM on the first publisher between rounds:
-		 * it is the AIK a GET_TOKEN is answered with, and token must not
-		 * depend on which target happened to attest last
-		 */
-		if (target_count > 1 && targets[0].has_profile) {
-			ret = bind_target(&targets[0]);
-			if (ret < 0)
-				lota_warn("Tokens will keep the previous "
-					  "publisher's AIK until the next "
-					  "round");
-		}
 
 		for (size_t i = 0; i < target_count; i++) {
 			if (wake_ms == 0 || targets[i].next_due_ms < wake_ms)
 				wake_ms = targets[i].next_due_ms;
 		}
+		/* nothing due: wait for a reload, keeping the peer in sync */
+		if (target_count == 0)
+			wake_ms =
+				monotonic_ms() + (uint64_t)interval_sec * 1000;
 		lota_dbg("Next attestation round in %llu ms",
 			 (unsigned long long)(wake_ms > monotonic_ms() ?
 						      wake_ms - monotonic_ms() :
 						      0));
 
 		while (g_agent.running) {
-			uint64_t current_ms = monotonic_ms();
-			bool asked = false;
+			uint64_t current_ms;
 			int timeout_ms;
+
+			watchdog_keepalive(&pace);
+			current_ms = monotonic_ms();
 
 			if (current_ms >= wake_ms)
 				break;
 
-			/* a reload waits at most until the next pass,
-			 * not until the next round */
 			if (daemon_reload_pending())
 				break;
 
-			/*
-			 * title selected a publisher this host has never
-			 * enrolled with, or session opened or closed.
-			 * Both are moments this loop exists to serve,
-			 * so stop sleeping through them:
-			 * title that just launched wants its first report now,
-			 * not one interval from now
-			 */
-			for (size_t i = 0; i < target_count; i++) {
-				if (targets[i].enroll_pending ||
-				    targets[i].session_changed) {
-					targets[i].session_changed = false;
-					targets[i].next_due_ms = current_ms;
-					asked = true;
-				}
-			}
-			if (asked)
+			/* a launched title wants its first report now */
+			if (attest_targets_take_wakeups(targets, target_count,
+							current_ms))
 				break;
 
-			timeout_ms = (int)(wake_ms - current_ms);
-
-			if (wd_enabled && wd_usec > 0) {
-				int wd_timeout_ms = (int)(wd_usec / 2000);
-
-				if (timeout_ms > wd_timeout_ms)
-					timeout_ms = wd_timeout_ms;
-			}
+			timeout_ms = (int)watchdog_pace_sleep_ms(
+				&pace, current_ms, wake_ms - current_ms);
 
 			/*
-			 * Sleep on the socket owner's connection so a session
-			 * opening wakes this loop rather than waiting out the
-			 * interval.
-			 * With no connection there is nothing to wake on,
-			 * so the sleep is a plain one and the next sync retries
-			 * the link.
+			 * On the socket owner's connection a session opening
+			 * wakes this sleep. With no connection the next sync
+			 * retries the link.
 			 */
 			{
 				int peer_fd = attest_peer_fd(&peer);
@@ -2092,8 +1862,6 @@ static int continuous_attest_run(const struct lota_config *cfg,
 					nanosleep(&req, NULL);
 				}
 			}
-			if (wd_enabled)
-				sdnotify_watchdog_ping();
 		}
 	}
 
@@ -2105,20 +1873,10 @@ static int continuous_attest_run(const struct lota_config *cfg,
 	return 0;
 }
 
-/*
- * Continuous attestation loop.
- * Re-attests every target on its own interval, with exponential backoff on failure.
- *
- * The target list is 8 entries of 29648 bytes, so it is allocated, not held
- * in a frame.
- * It lives here, outside the loop, because the loop has 9 exits with 3 different
- * amounts of unwinding behind them.
- * 1 owner, 1 free, and the loop keeps the cleanup it already had.
- */
 int do_continuous_attest(const struct lota_config *cfg, const char *config_path,
 			 const char *server, int port, const char *ca_cert,
 			 int skip_verify, const uint8_t *pin_sha256,
-			 int interval_sec, uint32_t aik_ttl)
+			 int interval_sec)
 {
 	struct attest_target *targets;
 	int ret;
@@ -2129,16 +1887,11 @@ int do_continuous_attest(const struct lota_config *cfg, const char *config_path,
 		return 1;
 	}
 
-	/*
-	 * The packaged unit runs `lota-agent --attest` with no --config,
-	 * so the path is only ever explicit when an operator names one.
-	 * Resolve it here: a reload has to know which file to re-read,
-	 * and "the default one" is an answer the loop cannot act on.
-	 */
+	/* A reload re-reads this file; the packaged unit names none */
 	ret = continuous_attest_run(
 		cfg, config_path ? config_path : LOTA_CONFIG_DEFAULT_PATH,
 		server, port, ca_cert, skip_verify, pin_sha256, interval_sec,
-		aik_ttl, targets);
+		targets);
 	free(targets);
 	return ret;
 }

@@ -23,36 +23,71 @@
 #include <sys/types.h>
 
 #include "../../include/lota_endian.h"
+#include "../../include/lota_flag_names.h"
 #include "../../include/lota_gaming.h"
 #include "../../include/lota_ipc.h"
 #include "../../include/lota_token.h"
 
-/* the only unit that sees both headers */
 _Static_assert(LOTA_TOKEN_MAX_PROTECT_PIDS == LOTA_IPC_TOKEN_MAX_PROTECT_PIDS,
 	       "wire protected-PID cap must be the IPC-derived cap");
 _Static_assert(LOTA_TOKEN_MAX_PID_LIST_SIZE == LOTA_IPC_TOKEN_MAX_PID_LIST_SIZE,
 	       "wire and IPC PID-list bounds must agree");
 
+/* a title's flags are the status word; the name table is keyed by the latter */
+_Static_assert(LOTA_FLAG_ATTESTED == LOTA_STATUS_ATTESTED, "ATTESTED differs");
+_Static_assert(LOTA_FLAG_TPM_OK == LOTA_STATUS_TPM_OK, "TPM_OK differs");
+_Static_assert(LOTA_FLAG_IOMMU_OK == LOTA_STATUS_IOMMU_OK, "IOMMU_OK differs");
+_Static_assert(LOTA_FLAG_BPF_LOADED == LOTA_STATUS_BPF_LOADED,
+	       "BPF_LOADED differs");
+_Static_assert(LOTA_FLAG_SECURE_BOOT == LOTA_STATUS_SECURE_BOOT,
+	       "SECURE_BOOT differs");
+_Static_assert(LOTA_FLAG_UPDATE_PENDING == LOTA_STATUS_UPDATE_PENDING,
+	       "UPDATE_PENDING differs");
+_Static_assert(LOTA_FLAG_TOKEN_ONLY == LOTA_STATUS_TOKEN_ONLY,
+	       "TOKEN_ONLY differs");
+_Static_assert(LOTA_FLAG_IMAGE_FULLY_MEASURED ==
+		       LOTA_STATUS_IMAGE_FULLY_MEASURED,
+	       "IMAGE_FULLY_MEASURED differs");
+_Static_assert(LOTA_FLAG_IMAGE_CONTENT_HASHED ==
+		       LOTA_STATUS_IMAGE_CONTENT_HASHED,
+	       "IMAGE_CONTENT_HASHED differs");
+_Static_assert(LOTA_FLAG_PROTECTED_TERMINATED ==
+		       LOTA_STATUS_PROTECTED_TERMINATED,
+	       "PROTECTED_TERMINATED differs");
+_Static_assert(LOTA_FLAG_KERNEL_APPRAISAL == LOTA_STATUS_KERNEL_APPRAISAL,
+	       "KERNEL_APPRAISAL differs");
+_Static_assert(LOTA_FLAG_BENCH == LOTA_STATUS_BENCH, "BENCH differs");
+_Static_assert(LOTA_FLAG_ENFORCE == LOTA_STATUS_ENFORCE, "ENFORCE differs");
+_Static_assert(LOTA_FLAG_STRICT_MMAP == LOTA_STATUS_STRICT_MMAP,
+	       "STRICT_MMAP differs");
+_Static_assert(LOTA_FLAG_STRICT_EXEC == LOTA_STATUS_STRICT_EXEC,
+	       "STRICT_EXEC differs");
+_Static_assert(LOTA_FLAG_STRICT_MODULES == LOTA_STATUS_STRICT_MODULES,
+	       "STRICT_MODULES differs");
+_Static_assert(LOTA_FLAG_BLOCK_ANON_EXEC == LOTA_STATUS_BLOCK_ANON_EXEC,
+	       "BLOCK_ANON_EXEC differs");
+_Static_assert(LOTA_FLAG_BLOCK_PTRACE == LOTA_STATUS_BLOCK_PTRACE,
+	       "BLOCK_PTRACE differs");
+_Static_assert(LOTA_FLAG_AGENT_RESTARTED == LOTA_STATUS_AGENT_RESTARTED,
+	       "AGENT_RESTARTED differs");
+_Static_assert(LOTA_FLAG_EVENTS_LOST == LOTA_STATUS_EVENTS_LOST,
+	       "EVENTS_LOST differs");
+_Static_assert(LOTA_FLAG_REENROLLING == LOTA_STATUS_REENROLLING,
+	       "REENROLLING differs");
+
 #define DEFAULT_TIMEOUT_MS 5000
 
-/*
- * Maximum number of candidate socket paths to try during autodiscovery.
- */
 #define MAX_DISCOVERY_PATHS 4
 #define DRAIN_READ_TIMEOUT_MS 50
 
 /*
- * Build identity, injected from the VERSION file by the Makefile.
- * Library that cannot name the build it came from is useless to advisory
- * or a support ticket, so refuse to compile instead of reporting a placeholder.
+ * Injected from the VERSION file by the Makefile. A library that cannot name
+ * its build is useless to an advisory or a support ticket.
  */
 #ifndef LOTA_BUILD_VERSION_STRING
 #error "LOTA_BUILD_VERSION_STRING must be defined at build time"
 #endif
 
-/*
- * Client context
- */
 struct lota_client {
 	int fd;
 	int timeout_ms;
@@ -112,6 +147,9 @@ static int wait_for_socket(int fd, int events, int timeout_ms)
 		return -errno;
 	if (ret == 0)
 		return -ETIMEDOUT;
+	/* a reply queued before the hangup is still read */
+	if (pfd.revents & POLLIN)
+		return 0;
 	if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
 		return -ECONNRESET;
 
@@ -128,12 +166,10 @@ static int send_request(struct lota_client *client,
 	if (ret < 0)
 		return ret;
 
-	/* send header */
 	ret = send_all(client->fd, req, sizeof(*req));
 	if (ret < 0)
 		return ret;
 
-	/* send payload if present */
 	if (payload && payload_len > 0) {
 		ret = send_all(client->fd, payload, payload_len);
 		if (ret < 0)
@@ -143,7 +179,6 @@ static int send_request(struct lota_client *client,
 	return 0;
 }
 
-/* for helpers used by recv_response */
 static int dispatch_notification(struct lota_client *client,
 				 const void *payload, size_t payload_len);
 static int drain_payload(int fd, size_t remaining, int timeout_ms);
@@ -211,11 +246,7 @@ static int recv_response(struct lota_client *client,
 {
 	int ret;
 
-	/*
-	 * Loop until LOTA receive a command response (not a notification!).
-	 * Server-push notifications that arrive while waiting for a
-	 * response are dispatched via the callback and skipped.
-	 */
+	/* a notification before the response goes to any set callback */
 	for (;;) {
 		ret = recv_exact_timeout(client->fd, resp, sizeof(*resp),
 					 client->timeout_ms);
@@ -247,10 +278,9 @@ static int recv_response(struct lota_client *client,
 			continue;
 		}
 
-		break; /* got a real response */
+		break;
 	}
 
-	/* receive payload if present */
 	if (resp->payload_len > 0) {
 		if (resp->payload_len > payload_size) {
 			drain_payload(client->fd, resp->payload_len,
@@ -301,6 +331,10 @@ static int ipc_result_to_error(uint32_t result)
 		return LOTA_ERR_NO_KEY_SLOT;
 	case LOTA_IPC_ERR_TPM_LOCKOUT:
 		return LOTA_ERR_TPM_LOCKED;
+	case LOTA_IPC_ERR_NOT_PROTECTED:
+		return LOTA_ERR_NOT_PROTECTED;
+	case LOTA_IPC_ERR_TOO_MANY_PROTECTED_PIDS:
+		return LOTA_ERR_TOO_MANY_PROCESSES;
 	case LOTA_IPC_ERR_TPM_FAILURE:
 	case LOTA_IPC_ERR_INTERNAL:
 	default:
@@ -308,10 +342,7 @@ static int ipc_result_to_error(uint32_t result)
 	}
 }
 
-/*
- * Dispatch a server-push notification via the client's callback.
- * Returns 1 if dispatched, 0 if no callback registered.
- */
+/* Return: 1 if the callback ran, else 0. */
 static int dispatch_notification(struct lota_client *client,
 				 const void *payload, size_t payload_len)
 {
@@ -387,11 +418,7 @@ struct lota_client *lota_connect(void)
 	return lota_connect_opts(NULL);
 }
 
-/*
- * Try to connect to a specific socket path.
- *
- * Returns a connected fd on success, -1 on failure.
- */
+/* Return: a connected fd, or -1. */
 static int try_connect_path(const char *path, int timeout_ms)
 {
 	struct sockaddr_un addr;
@@ -432,7 +459,7 @@ static int try_connect_path(const char *path, int timeout_ms)
 		}
 	}
 
-	/* restore blocking mode so recv(MSG_WAITALL) works correctly */
+	/* send_all() does not retry EAGAIN */
 	if (clear_nonblock(fd) < 0) {
 		close(fd);
 		return -1;
@@ -442,24 +469,20 @@ static int try_connect_path(const char *path, int timeout_ms)
 }
 
 /*
- * Build the list of candidate socket paths for autodiscovery.
- *
  * Discovery order:
- *   1. /run/lota/lota.sock (primary agent socket)
- *   2. $XDG_RUNTIME_DIR/lota/lota.sock (container-accessible)
+ *   1. /run/lota/lota.sock
+ *   2. $XDG_RUNTIME_DIR/lota/lota.sock (reachable from a container)
  */
 static int build_discovery_paths(char paths[][PATH_MAX], int max)
 {
 	const char *env;
 	int n = 0;
 
-	/* primary path */
 	if (n < max) {
 		snprintf(paths[n], PATH_MAX, "%s", LOTA_IPC_SOCKET_PATH);
 		n++;
 	}
 
-	/* container-accessible path via XDG_RUNTIME_DIR */
 	env = getenv("XDG_RUNTIME_DIR");
 	if (env && env[0] && n < max) {
 		snprintf(paths[n], PATH_MAX, "%s/lota/lota.sock", env);
@@ -469,11 +492,20 @@ static int build_discovery_paths(char paths[][PATH_MAX], int max)
 	return n;
 }
 
+/* recv_response() mixes negative errnos with LOTA_ERR_* codes, which overlap. */
+static int select_transport_error(int ret)
+{
+	if (ret == -ETIMEDOUT)
+		return -ETIMEDOUT;
+	if (ret == LOTA_ERR_PROTOCOL || ret == LOTA_ERR_BUFFER_TOO_SMALL)
+		return -EPROTO;
+	return -ECONNRESET;
+}
+
 /*
- * Bind the connection to one publisher, named by the hex SHA-256 of its CA trust
- * anchor's SubjectPublicKeyInfo.
- * Returns 0, or negative errno when the name is malformed
- * or the agent has no profile for it.
+ * @hex names a publisher: the hex SHA-256 of its CA trust anchor's
+ * SubjectPublicKeyInfo.
+ * Return: 0 or negative errno.
  */
 static int select_publisher(struct lota_client *client, const char *hex)
 {
@@ -501,25 +533,19 @@ static int select_publisher(struct lota_client *client, const char *hex)
 	req.cmd = LOTA_IPC_CMD_SET_PROFILE;
 	req.payload_len = (uint32_t)sizeof(payload);
 
+	/* no answer says nothing about the publisher */
 	ret = send_request(client, &req, &payload, sizeof(payload));
 	if (ret < 0)
-		return ret;
+		return select_transport_error(ret);
 
 	ret = recv_response(client, &resp, NULL, 0, &payload_len);
 	if (ret < 0)
-		return ret;
+		return select_transport_error(ret);
 	if (resp.result == LOTA_IPC_ERR_CONSENT_REQUIRED)
 		return -EACCES;
-	/*
-	 * Only the agent's "no such publisher" reads as one.
-	 * Anything else -- malformed request, agent that refused the command
-	 * outright -- is fault on this side of the socket, and reporting it as
-	 * unknown publisher sends integrator to check the identity they sent,
-	 * which is not where the problem is.
-	 */
+	/* only the agent's "no such publisher" reads as one */
 	if (resp.result == LOTA_IPC_ERR_UNKNOWN_PROFILE)
 		return -ENOENT;
-	/* known publisher, no key slot left on this machine */
 	if (resp.result == LOTA_IPC_ERR_NO_KEY_SLOT)
 		return -ENOSPC;
 	if (resp.result != LOTA_IPC_OK)
@@ -528,11 +554,7 @@ static int select_publisher(struct lota_client *client, const char *hex)
 	return 0;
 }
 
-/*
- * Why the last connect on this thread failed.
- * Thread-local so two titles in one process (or title and its launcher) cannot
- * read each other's answer.
- */
+/* Why the last connect on this thread failed. */
 static _Thread_local int g_connect_error = LOTA_OK;
 
 int lota_connect_last_error(void)
@@ -548,10 +570,8 @@ struct lota_client *lota_connect_opts(const struct lota_connect_opts *opts)
 	int fd = -1;
 
 	/*
-	 * Caller that passes options has to say how big they are.
-	 * Refusing zero here costs integrator one assignment and buys every
-	 * later member of this structure way in;
-	 * guessing would read memory the caller never wrote
+	 * A caller passing options says how big they are: guessing would read
+	 * memory it never wrote.
 	 */
 	g_connect_error = LOTA_OK;
 
@@ -563,10 +583,6 @@ struct lota_client *lota_connect_opts(const struct lota_connect_opts *opts)
 	timeout_ms = (opts && opts->timeout_ms > 0) ? opts->timeout_ms :
 						      DEFAULT_TIMEOUT_MS;
 
-	/*
-	 * if the caller provided an explicit socket path, use only that
-	 * otherwise, try autodiscovery across known paths
-	 */
 	if (opts && opts->socket_path) {
 		fd = try_connect_path(opts->socket_path, timeout_ms);
 	} else {
@@ -574,8 +590,6 @@ struct lota_client *lota_connect_opts(const struct lota_connect_opts *opts)
 			build_discovery_paths(discovery, MAX_DISCOVERY_PATHS);
 
 		for (int i = 0; i < count; i++) {
-			/* quick existence check to avoid blocking connect on
-			 * missing sockets */
 			struct stat st;
 			if (stat(discovery[i], &st) != 0)
 				continue;
@@ -604,18 +618,19 @@ struct lota_client *lota_connect_opts(const struct lota_connect_opts *opts)
 	if (opts && opts->publisher_profile) {
 		int sel = select_publisher(client, opts->publisher_profile);
 
-		/* Caller asked to attest for a specific publisher and the agent
-		 * cannot answer for that one.
-		 * Failing the connection is the point:
-		 * falling back would hand the title another publisher's evidence
-		 * under its own name
+		/*
+		 * Falling back would hand the title another publisher's
+		 * evidence under its own name.
 		 */
 		if (sel < 0) {
 			g_connect_error =
-				sel == -EACCES ? LOTA_ERR_CONSENT_REQUIRED :
-				sel == -ENOSPC ? LOTA_ERR_NO_KEY_SLOT :
-				sel == -EINVAL ? LOTA_ERR_INVALID_ARG :
-						 LOTA_ERR_UNKNOWN_PROFILE;
+				sel == -EACCES	  ? LOTA_ERR_CONSENT_REQUIRED :
+				sel == -ENOSPC	  ? LOTA_ERR_NO_KEY_SLOT :
+				sel == -EINVAL	  ? LOTA_ERR_INVALID_ARG :
+				sel == -ENOENT	  ? LOTA_ERR_UNKNOWN_PROFILE :
+				sel == -ETIMEDOUT ? LOTA_ERR_TIMEOUT :
+				sel == -EPROTO	  ? LOTA_ERR_PROTOCOL :
+						    LOTA_ERR_CONNECTION_FAILED;
 			lota_disconnect(client);
 			return NULL;
 		}
@@ -642,6 +657,15 @@ int lota_get_fd(struct lota_client *client)
 	return client->fd;
 }
 
+int lota_set_request_timeout(struct lota_client *client, int timeout_ms)
+{
+	if (!client || timeout_ms <= 0)
+		return LOTA_ERR_INVALID_ARG;
+
+	client->timeout_ms = timeout_ms;
+	return LOTA_OK;
+}
+
 int lota_ping(struct lota_client *client, uint64_t *uptime_sec)
 {
 	struct lota_ipc_request req;
@@ -653,7 +677,6 @@ int lota_ping(struct lota_client *client, uint64_t *uptime_sec)
 	if (!client)
 		return LOTA_ERR_NOT_CONNECTED;
 
-	/* build request */
 	memset(&req, 0, sizeof(req));
 	req.magic = LOTA_IPC_MAGIC;
 	req.version = LOTA_IPC_VERSION;
@@ -692,7 +715,6 @@ int lota_protect_self(struct lota_client *client)
 		return LOTA_ERR_NOT_CONNECTED;
 
 	memset(&body, 0, sizeof(body));
-	body.pid = (uint32_t)getpid();
 
 	memset(&req, 0, sizeof(req));
 	req.magic = LOTA_IPC_MAGIC;
@@ -732,7 +754,6 @@ int lota_get_status(struct lota_client *client, struct lota_status *status)
 
 	memset(status, 0, sizeof(*status));
 
-	/* build request */
 	memset(&req, 0, sizeof(req));
 	memset(&ipc_status, 0, sizeof(ipc_status));
 	req.magic = LOTA_IPC_MAGIC;
@@ -754,7 +775,6 @@ int lota_get_status(struct lota_client *client, struct lota_status *status)
 	if (resp.result != LOTA_IPC_OK)
 		return ipc_result_to_error(resp.result);
 
-	/* copy to output */
 	if (payload_len >= sizeof(ipc_status)) {
 		status->flags = ipc_status.flags;
 		status->last_attest_time = ipc_status.last_attest_time;
@@ -797,10 +817,8 @@ int lota_get_token(struct lota_client *client, const uint8_t *nonce,
 	if (!token)
 		return LOTA_ERR_INVALID_ARG;
 
-	/* initialize token */
 	memset(token, 0, sizeof(*token));
 
-	/* build request */
 	memset(&req, 0, sizeof(req));
 	req.magic = LOTA_IPC_MAGIC;
 	req.version = LOTA_IPC_VERSION;
@@ -831,7 +849,6 @@ int lota_get_token(struct lota_client *client, const uint8_t *nonce,
 	if (payload_len < LOTA_IPC_TOKEN_HEADER_SIZE)
 		return LOTA_ERR_PROTOCOL;
 
-	/* parse token header */
 	memcpy(&ipc_token_hdr, buf, sizeof(ipc_token_hdr));
 
 	token->valid_until = ipc_token_hdr.valid_until;
@@ -845,8 +862,8 @@ int lota_get_token(struct lota_client *client, const uint8_t *nonce,
 	memcpy(token->runtime_protect_digest,
 	       ipc_token_hdr.runtime_protect_digest,
 	       sizeof(token->runtime_protect_digest));
-	token->runtime_protect_epoch = ipc_token_hdr.runtime_protect_epoch;
 	token->runtime_protect_version = ipc_token_hdr.runtime_protect_version;
+	token->stopped_ms = ipc_token_hdr.stopped_ms;
 	token->protect_pid_count = ipc_token_hdr.protect_pid_count;
 
 	if (ipc_token_hdr.pid_list_size !=
@@ -856,21 +873,18 @@ int lota_get_token(struct lota_client *client, const uint8_t *nonce,
 		return LOTA_ERR_PROTOCOL;
 	if (token->protect_pid_count > LOTA_IPC_TOKEN_MAX_PROTECT_PIDS)
 		return LOTA_ERR_PROTOCOL;
-	if (token->runtime_protect_version > LOTA_IPC_RUNTIME_PROTECT_V2)
+	if (token->runtime_protect_version != LOTA_IPC_RUNTIME_PROTECT_V1)
 		return LOTA_ERR_PROTOCOL;
 
-	/* validate sizes */
 	if (ipc_token_hdr.attest_size > LOTA_IPC_TOKEN_MAX_ATTEST ||
 	    ipc_token_hdr.sig_size > LOTA_IPC_TOKEN_MAX_SIG)
 		return LOTA_ERR_PROTOCOL;
 
-	size_t image_list_size = 0;
-	if (token->runtime_protect_version == LOTA_IPC_RUNTIME_PROTECT_V2)
-		image_list_size = (size_t)token->protect_pid_count *
-				  LOTA_IPC_TOKEN_IMAGE_DIGEST_SIZE;
+	size_t registry_list_size = (size_t)token->protect_pid_count *
+				    LOTA_IPC_TOKEN_REGISTRY_DIGEST_SIZE;
 
 	size_t expected_len = LOTA_IPC_TOKEN_HEADER_SIZE +
-			      ipc_token_hdr.pid_list_size + image_list_size +
+			      ipc_token_hdr.pid_list_size + registry_list_size +
 			      ipc_token_hdr.attest_size +
 			      ipc_token_hdr.sig_size;
 	if (payload_len < expected_len)
@@ -894,20 +908,18 @@ int lota_get_token(struct lota_client *client, const uint8_t *nonce,
 		}
 	}
 
-	/* copy the v2 per-PID kernel image digests if present */
-	if (image_list_size > 0) {
-		token->protected_image_digests =
+	if (registry_list_size > 0) {
+		token->protected_registry_digests =
 			calloc(token->protect_pid_count,
-			       sizeof(*token->protected_image_digests));
-		if (!token->protected_image_digests)
+			       sizeof(*token->protected_registry_digests));
+		if (!token->protected_registry_digests)
 			goto oom;
 
-		memcpy(token->protected_image_digests, data_ptr,
-		       image_list_size);
-		data_ptr += image_list_size;
+		memcpy(token->protected_registry_digests, data_ptr,
+		       registry_list_size);
+		data_ptr += registry_list_size;
 	}
 
-	/* copy attest_data if present */
 	if (ipc_token_hdr.attest_size > 0) {
 		token->attest_data = malloc(ipc_token_hdr.attest_size);
 		if (!token->attest_data)
@@ -918,7 +930,6 @@ int lota_get_token(struct lota_client *client, const uint8_t *nonce,
 		data_ptr += ipc_token_hdr.attest_size;
 	}
 
-	/* copy signature if present */
 	if (ipc_token_hdr.sig_size > 0) {
 		token->signature = malloc(ipc_token_hdr.sig_size);
 		if (!token->signature) {
@@ -934,6 +945,91 @@ int lota_get_token(struct lota_client *client, const uint8_t *nonce,
 oom:
 	lota_token_free(token);
 	return LOTA_ERR_NO_MEMORY;
+}
+
+int lota_get_boot_evidence(struct lota_client *client, uint8_t *buf,
+			   size_t buflen, size_t *written)
+{
+	struct lota_ipc_request req;
+	struct lota_ipc_response resp;
+	size_t len = 0;
+	int ret;
+
+	if (!client)
+		return LOTA_ERR_NOT_CONNECTED;
+	if (!buf)
+		return LOTA_ERR_INVALID_ARG;
+
+	memset(&req, 0, sizeof(req));
+	req.magic = LOTA_IPC_MAGIC;
+	req.version = LOTA_IPC_VERSION;
+	req.cmd = LOTA_IPC_CMD_GET_BOOT_EVIDENCE;
+
+	ret = send_request(client, &req, NULL, 0);
+	if (ret < 0)
+		return (ret == -ETIMEDOUT) ? LOTA_ERR_TIMEOUT :
+					     LOTA_ERR_PROTOCOL;
+
+	ret = recv_response(client, &resp, buf, buflen, &len);
+	if (ret == LOTA_ERR_BUFFER_TOO_SMALL)
+		return ret;
+	if (ret < 0)
+		return (ret == -ETIMEDOUT) ? LOTA_ERR_TIMEOUT :
+					     LOTA_ERR_PROTOCOL;
+	if (resp.result != LOTA_IPC_OK)
+		return ipc_result_to_error(resp.result);
+
+	if (written)
+		*written = len;
+	return LOTA_OK;
+}
+
+int lota_get_refusal(struct lota_client *client, char *object, size_t len,
+		     uint64_t *at_ns)
+{
+	struct lota_ipc_request req;
+	struct lota_ipc_response resp;
+	struct lota_ipc_refusal r;
+	size_t got = 0;
+	size_t n;
+	int ret;
+
+	if (!client)
+		return LOTA_ERR_NOT_CONNECTED;
+	if (!object || len == 0)
+		return LOTA_ERR_INVALID_ARG;
+
+	memset(&req, 0, sizeof(req));
+	req.magic = LOTA_IPC_MAGIC;
+	req.version = LOTA_IPC_VERSION;
+	req.cmd = LOTA_IPC_CMD_GET_REFUSAL;
+
+	ret = send_request(client, &req, NULL, 0);
+	if (ret < 0)
+		return (ret == -ETIMEDOUT) ? LOTA_ERR_TIMEOUT :
+					     LOTA_ERR_PROTOCOL;
+
+	ret = recv_response(client, &resp, &r, sizeof(r), &got);
+	if (ret == LOTA_ERR_BUFFER_TOO_SMALL)
+		return LOTA_ERR_PROTOCOL;
+	if (ret < 0)
+		return (ret == -ETIMEDOUT) ? LOTA_ERR_TIMEOUT :
+					     LOTA_ERR_PROTOCOL;
+	if (resp.result != LOTA_IPC_OK)
+		return ipc_result_to_error(resp.result);
+	if (got != sizeof(r))
+		return LOTA_ERR_PROTOCOL;
+
+	n = strnlen(r.object, sizeof(r.object));
+	if (n == sizeof(r.object))
+		return LOTA_ERR_PROTOCOL;
+	if (n >= len)
+		return LOTA_ERR_BUFFER_TOO_SMALL;
+
+	memcpy(object, r.object, n + 1);
+	if (at_ns)
+		*at_ns = r.at_ns;
+	return LOTA_OK;
 }
 
 void lota_token_free(struct lota_token *token)
@@ -953,8 +1049,8 @@ void lota_token_free(struct lota_token *token)
 	token->protected_pids = NULL;
 	token->protect_pid_count = 0;
 
-	free(token->protected_image_digests);
-	token->protected_image_digests = NULL;
+	free(token->protected_registry_digests);
+	token->protected_registry_digests = NULL;
 	token->runtime_protect_version = 0;
 }
 
@@ -972,19 +1068,16 @@ size_t lota_token_serialized_size(const struct lota_token *token)
 	if (token->protect_pid_count > LOTA_TOKEN_MAX_PROTECT_PIDS)
 		return 0;
 
-	if (token->runtime_protect_version == LOTA_RUNTIME_PROTECT_V2 &&
-	    token->protect_pid_count > 0 && !token->protected_image_digests)
+	if (token->protect_pid_count > 0 && !token->protected_registry_digests)
 		return 0;
 
 	total = LOTA_TOKEN_HEADER_SIZE +
 		(size_t)token->protect_pid_count * sizeof(uint32_t) +
+		(size_t)token->protect_pid_count *
+			LOTA_TOKEN_REGISTRY_DIGEST_SIZE +
 		token->attest_size + token->signature_len;
 
-	if (token->runtime_protect_version == LOTA_RUNTIME_PROTECT_V2)
-		total += (size_t)token->protect_pid_count *
-			 LOTA_TOKEN_IMAGE_DIGEST_SIZE;
-
-	/* wire.total_size is uint16_t on wire; reject impossible encodings */
+	/* wire.total_size is a uint16_t */
 	if (total > 0xFFFFu)
 		return 0;
 
@@ -997,12 +1090,11 @@ int lota_token_serialize(const struct lota_token *token, uint8_t *buf,
 	if (!token || !buf)
 		return LOTA_ERR_INVALID_ARG;
 
-	/* runtime_protect_version has to name version.
-	 * Caller that zeroes its struct and forgets the field would otherwise
-	 * get token every parser refuses, and would only find out at the far end
+	/*
+	 * A caller that zeroes its struct and forgets the field would get a
+	 * token lota_server_parse_token() refuses, at the far end.
 	 */
-	if (token->runtime_protect_version < LOTA_RUNTIME_PROTECT_V1 ||
-	    token->runtime_protect_version > LOTA_RUNTIME_PROTECT_V2)
+	if (token->runtime_protect_version != LOTA_RUNTIME_PROTECT_V1)
 		return LOTA_ERR_INVALID_ARG;
 
 	size_t total = lota_token_serialized_size(token);
@@ -1013,7 +1105,6 @@ int lota_token_serialize(const struct lota_token *token, uint8_t *buf,
 	if (buflen < total)
 		return LOTA_ERR_BUFFER_TOO_SMALL;
 
-	/* populate header struct */
 	struct lota_token_wire wire;
 	memset(&wire, 0, sizeof(wire));
 
@@ -1031,15 +1122,14 @@ int lota_token_serialize(const struct lota_token *token, uint8_t *buf,
 	       sizeof(wire.policy_digest));
 	memcpy(wire.runtime_protect_digest, token->runtime_protect_digest,
 	       sizeof(wire.runtime_protect_digest));
-	wire.runtime_protect_epoch = htole64(token->runtime_protect_epoch);
 	wire.protect_pid_count = htole32(token->protect_pid_count);
 	wire.pid_list_size = htole16(
 		(uint16_t)(token->protect_pid_count * sizeof(uint32_t)));
 	wire.attest_size = htole16((uint16_t)token->attest_size);
 	wire.sig_size = htole16((uint16_t)token->signature_len);
 	wire.runtime_protect_version = htole16(token->runtime_protect_version);
+	wire.stopped_ms = htole64(token->stopped_ms);
 
-	/* write header */
 	memcpy(buf, &wire, sizeof(wire));
 	size_t off = sizeof(wire);
 
@@ -1052,22 +1142,19 @@ int lota_token_serialize(const struct lota_token *token, uint8_t *buf,
 		}
 	}
 
-	/* write the v2 per-PID kernel image digests */
-	if (token->runtime_protect_version == LOTA_RUNTIME_PROTECT_V2 &&
-	    token->protect_pid_count > 0 && token->protected_image_digests) {
-		size_t image_bytes = (size_t)token->protect_pid_count *
-				     LOTA_TOKEN_IMAGE_DIGEST_SIZE;
-		memcpy(buf + off, token->protected_image_digests, image_bytes);
-		off += image_bytes;
+	if (token->protect_pid_count > 0 && token->protected_registry_digests) {
+		size_t registry_bytes = (size_t)token->protect_pid_count *
+					LOTA_TOKEN_REGISTRY_DIGEST_SIZE;
+		memcpy(buf + off, token->protected_registry_digests,
+		       registry_bytes);
+		off += registry_bytes;
 	}
 
-	/* write attest_data */
 	if (token->attest_size > 0 && token->attest_data) {
 		memcpy(buf + off, token->attest_data, token->attest_size);
 		off += token->attest_size;
 	}
 
-	/* write signature */
 	if (token->signature_len > 0 && token->signature) {
 		memcpy(buf + off, token->signature, token->signature_len);
 		off += token->signature_len;
@@ -1151,8 +1238,6 @@ int lota_poll_events(struct lota_client *client, int timeout_ms)
 	if (!infinite_wait && !nonblocking)
 		deadline_ms = monotonic_ms() + timeout_ms;
 
-	/* timeout_ms == 0: non-blocking one-shot drain of queued events */
-
 	for (;;) {
 		int wait_ms;
 
@@ -1176,7 +1261,6 @@ int lota_poll_events(struct lota_client *client, int timeout_ms)
 		if (ret < 0)
 			return LOTA_ERR_PROTOCOL;
 
-		/* drain all currently queued frames without blocking */
 		for (;;) {
 			ret = recv_exact_timeout(client->fd, &resp,
 						 sizeof(resp),
@@ -1193,8 +1277,6 @@ int lota_poll_events(struct lota_client *client, int timeout_ms)
 				return LOTA_ERR_PROTOCOL;
 
 			if (resp.result != LOTA_IPC_NOTIFY) {
-				/* unexpected non-notification -> drain and skip
-				 */
 				if (resp.payload_len > 0)
 					drain_payload(client->fd,
 						      resp.payload_len,
@@ -1228,7 +1310,6 @@ int lota_poll_events(struct lota_client *client, int timeout_ms)
 								    nlen);
 			}
 
-			/* see if more data is queued right now */
 			{
 				int more =
 					wait_for_socket(client->fd, POLLIN, 0);
@@ -1241,10 +1322,7 @@ int lota_poll_events(struct lota_client *client, int timeout_ms)
 			}
 		}
 
-		/*
-		 * For infinite wait, return once at least one notification has
-		 * been delivered and the currently queued frames were drained.
-		 */
+		/* an infinite wait ends once something was delivered */
 		if (infinite_wait && dispatched > 0)
 			break;
 
@@ -1253,6 +1331,279 @@ int lota_poll_events(struct lota_client *client, int timeout_ms)
 	}
 
 	return dispatched;
+}
+
+/* bounds the allocation a reply asks for */
+#define REGISTRY_MAX_OBJECTS LOTA_IPC_REGISTRY_MAX_OBJECTS
+#define REGISTRY_MAX_ACTORS LOTA_IPC_REGISTRY_MAX_ACTORS
+#define REGISTRY_FLAGS                                                 \
+	(LOTA_IPC_REGISTRY_MEASURED | LOTA_IPC_REGISTRY_HISTORY_LOST | \
+	 LOTA_IPC_REGISTRY_ACTORS_LOST | LOTA_IPC_REGISTRY_FROM_EXEC | \
+	 LOTA_IPC_REGISTRY_TRUNCATED)
+_Static_assert(
+	LOTA_REGISTRY_MEASURED == LOTA_IPC_REGISTRY_MEASURED &&
+		LOTA_REGISTRY_HISTORY_LOST == LOTA_IPC_REGISTRY_HISTORY_LOST &&
+		LOTA_REGISTRY_ACTORS_LOST == LOTA_IPC_REGISTRY_ACTORS_LOST &&
+		LOTA_REGISTRY_FROM_EXEC == LOTA_IPC_REGISTRY_FROM_EXEC &&
+		LOTA_REGISTRY_TRUNCATED == LOTA_IPC_REGISTRY_TRUNCATED &&
+		LOTA_REGISTRY_OBJECT_UNMAPPED ==
+			LOTA_IPC_REGISTRY_ENTRY_UNMAPPED &&
+		LOTA_REGISTRY_OBJECT_WRITABLE ==
+			LOTA_IPC_REGISTRY_ENTRY_WRITABLE &&
+		LOTA_REGISTRY_OBJECT_MEMORY == LOTA_IPC_REGISTRY_ENTRY_MEMORY,
+	"lota_gaming.h registry flags copy lota_ipc.h");
+_Static_assert(LOTA_REGISTRY_ACTOR_CONNECT == LOTA_IPC_REGISTRY_ACTOR_CONNECT &&
+		       LOTA_REGISTRY_ACTOR_SEND ==
+			       LOTA_IPC_REGISTRY_ACTOR_SEND &&
+		       LOTA_REGISTRY_ACTOR_PTRACE_READ ==
+			       LOTA_IPC_REGISTRY_ACTOR_PTRACE_READ &&
+		       LOTA_REGISTRY_ACTOR_PTRACE_ATTACH ==
+			       LOTA_IPC_REGISTRY_ACTOR_PTRACE_ATTACH &&
+		       LOTA_REGISTRY_ACTOR_SIGNAL ==
+			       LOTA_IPC_REGISTRY_ACTOR_SIGNAL &&
+		       LOTA_REGISTRY_ACTOR_ANON_EXEC ==
+			       LOTA_IPC_REGISTRY_ACTOR_ANON_EXEC &&
+		       LOTA_IPC_REGISTRY_ACTOR_KIND_MAX ==
+			       LOTA_IPC_REGISTRY_ACTOR_ANON_EXEC,
+	       "lota_gaming.h actor kinds copy lota_ipc.h");
+_Static_assert(
+	sizeof(((struct lota_registry_actor *)0)->comm) ==
+			sizeof(((struct lota_ipc_registry_actor *)0)->comm) &&
+		sizeof(((struct lota_registry_actor *)0)->owner_comm) ==
+			sizeof(((struct lota_ipc_registry_actor *)0)
+				       ->owner_comm),
+	"lota_gaming.h copies the agent's name width");
+/* a token round between two pages restarts the listing */
+#define REGISTRY_FETCH_TRIES 4
+
+void lota_registry_free(struct lota_registry *reg)
+{
+	if (!reg)
+		return;
+	free(reg->objects);
+	free(reg->actors);
+	free(reg);
+}
+
+static int registry_request_page(struct lota_client *client, uint32_t pid,
+				 uint32_t start, uint8_t *buf, size_t cap,
+				 size_t *len)
+{
+	struct lota_ipc_request req;
+	struct lota_ipc_response resp;
+	struct lota_ipc_registry_request body;
+	int ret;
+
+	memset(&body, 0, sizeof(body));
+	body.pid = pid;
+	body.start = start;
+
+	memset(&req, 0, sizeof(req));
+	req.magic = LOTA_IPC_MAGIC;
+	req.version = LOTA_IPC_VERSION;
+	req.cmd = LOTA_IPC_CMD_GET_REGISTRY;
+	req.payload_len = sizeof(body);
+
+	ret = send_request(client, &req, &body, sizeof(body));
+	if (ret < 0)
+		return (ret == -ETIMEDOUT) ? LOTA_ERR_TIMEOUT :
+					     LOTA_ERR_PROTOCOL;
+
+	ret = recv_response(client, &resp, buf, cap, len);
+	if (ret < 0)
+		return (ret == -ETIMEDOUT) ? LOTA_ERR_TIMEOUT :
+					     LOTA_ERR_PROTOCOL;
+	if (resp.result != LOTA_IPC_OK)
+		return ipc_result_to_error(resp.result);
+	return LOTA_OK;
+}
+
+/* Decode the actor at @off into @p; 0 or LOTA_ERR_PROTOCOL */
+static int registry_decode_actor(const uint8_t *buf, size_t len, size_t *off,
+				 struct lota_registry_actor *p)
+{
+	struct lota_ipc_registry_actor w;
+
+	if (len - *off < sizeof(w))
+		return LOTA_ERR_PROTOCOL;
+	memcpy(&w, buf + *off, sizeof(w));
+	*off += sizeof(w);
+
+	if (w.kind < LOTA_IPC_REGISTRY_ACTOR_CONNECT ||
+	    w.kind > LOTA_IPC_REGISTRY_ACTOR_KIND_MAX)
+		return LOTA_ERR_PROTOCOL;
+	if (!memchr(w.comm, '\0', sizeof(w.comm)) ||
+	    !memchr(w.owner_comm, '\0', sizeof(w.owner_comm)))
+		return LOTA_ERR_PROTOCOL;
+
+	memset(p, 0, sizeof(*p));
+	p->count = w.count;
+	p->start_ticks = w.start_ticks;
+	p->exe_dev = w.exe_dev;
+	p->exe_ino = w.exe_ino;
+	p->tgid = w.tgid;
+	p->uid = w.uid;
+	p->owner_tgid = w.owner_tgid;
+	p->kind = w.kind;
+	memcpy(p->comm, w.comm, sizeof(p->comm));
+	memcpy(p->owner_comm, w.owner_comm, sizeof(p->owner_comm));
+	return LOTA_OK;
+}
+
+/* Decode @count entries after the page header, the first at @start. */
+static int registry_decode_entries(const uint8_t *buf, size_t len,
+				   uint32_t start, uint16_t count,
+				   struct lota_registry *reg)
+{
+	size_t off = sizeof(struct lota_ipc_registry_page);
+
+	for (uint32_t i = start; i < start + count; i++) {
+		struct lota_ipc_registry_entry e;
+		struct lota_registry_object *o;
+
+		if (i >= reg->count) {
+			if (registry_decode_actor(buf, len, &off,
+						  &reg->actors[i - reg->count]))
+				return LOTA_ERR_PROTOCOL;
+			continue;
+		}
+
+		o = &reg->objects[i];
+		if (len - off < sizeof(e))
+			return LOTA_ERR_PROTOCOL;
+		memcpy(&e, buf + off, sizeof(e));
+		off += sizeof(e);
+
+		if (e.soname_len == 0 ||
+		    e.soname_len >= LOTA_REGISTRY_SONAME_MAX ||
+		    e.path_len >= LOTA_REGISTRY_PATH_MAX ||
+		    len - off < (size_t)e.soname_len + e.path_len)
+			return LOTA_ERR_PROTOCOL;
+		if (e.road > LOTA_IPC_REGISTRY_ROAD_CONTENT)
+			return LOTA_ERR_PROTOCOL;
+		if (e.road == LOTA_IPC_REGISTRY_ROAD_NONE ?
+			    e.digest_len != 0 :
+			    (e.digest_len != 32 && e.digest_len != 64))
+			return LOTA_ERR_PROTOCOL;
+		if (e.flags & ~LOTA_IPC_REGISTRY_ENTRY_KNOWN)
+			return LOTA_ERR_PROTOCOL;
+
+		memset(o, 0, sizeof(*o));
+		o->size = e.size;
+		o->dev = e.dev;
+		o->ino = e.ino;
+		o->road = e.road;
+		o->flags = e.flags;
+		o->digest_len = e.digest_len;
+		memcpy(o->digest, e.digest, e.digest_len);
+		memcpy(o->soname, buf + off, e.soname_len);
+		off += e.soname_len;
+		memcpy(o->path, buf + off, e.path_len);
+		off += e.path_len;
+	}
+	return off == len ? LOTA_OK : LOTA_ERR_PROTOCOL;
+}
+
+/* One listing; 1 asks for a restart because a token round intervened. */
+static int registry_fetch(struct lota_client *client, uint32_t pid,
+			  uint8_t *buf, struct lota_registry **out)
+{
+	struct lota_registry *reg = NULL;
+	uint32_t start = 0;
+	uint32_t all = 0;
+	int ret;
+
+	do {
+		struct lota_ipc_registry_page hdr;
+		size_t len = 0;
+
+		ret = registry_request_page(client, pid, start, buf,
+					    LOTA_IPC_MAX_PAYLOAD, &len);
+		if (ret != LOTA_OK)
+			goto fail;
+		ret = LOTA_ERR_PROTOCOL;
+		if (len < sizeof(hdr))
+			goto fail;
+		memcpy(&hdr, buf, sizeof(hdr));
+		if (hdr.pid != pid || hdr.start != start)
+			goto fail;
+
+		if (!reg) {
+			if (hdr.total > REGISTRY_MAX_OBJECTS ||
+			    hdr.actor_total > REGISTRY_MAX_ACTORS ||
+			    (hdr.flags & ~REGISTRY_FLAGS))
+				goto fail;
+			ret = LOTA_ERR_NO_MEMORY;
+			reg = calloc(1, sizeof(*reg));
+			if (!reg)
+				goto fail;
+			if (hdr.total > 0) {
+				reg->objects = calloc(hdr.total,
+						      sizeof(*reg->objects));
+				if (!reg->objects)
+					goto fail;
+			}
+			if (hdr.actor_total > 0) {
+				reg->actors = calloc(hdr.actor_total,
+						     sizeof(*reg->actors));
+				if (!reg->actors)
+					goto fail;
+			}
+			reg->round = hdr.round;
+			reg->pid = pid;
+			reg->flags = hdr.flags;
+			reg->count = hdr.total;
+			reg->actor_count = hdr.actor_total;
+			memcpy(reg->registry_digest, hdr.registry_digest,
+			       sizeof(reg->registry_digest));
+		} else if (hdr.round != reg->round || hdr.total != reg->count ||
+			   hdr.actor_total != reg->actor_count) {
+			lota_registry_free(reg);
+			return 1;
+		}
+
+		ret = LOTA_ERR_PROTOCOL;
+		all = reg->count + reg->actor_count;
+		if ((hdr.count == 0 && start < all) || hdr.count > all - start)
+			goto fail;
+		ret = registry_decode_entries(buf, len, start, hdr.count, reg);
+		if (ret != LOTA_OK)
+			goto fail;
+		start += hdr.count;
+	} while (start < all);
+
+	*out = reg;
+	return LOTA_OK;
+fail:
+	lota_registry_free(reg);
+	return ret;
+}
+
+int lota_get_registry(struct lota_client *client, uint32_t pid,
+		      struct lota_registry **out)
+{
+	uint8_t *buf;
+	int ret = LOTA_ERR_AGENT_ERROR;
+
+	if (!client)
+		return LOTA_ERR_NOT_CONNECTED;
+	if (!out || pid == 0)
+		return LOTA_ERR_INVALID_ARG;
+	*out = NULL;
+
+	buf = malloc(LOTA_IPC_MAX_PAYLOAD);
+	if (!buf)
+		return LOTA_ERR_NO_MEMORY;
+
+	/* torn by a token round on every try: reported as an agent error */
+	for (int i = 0; i < REGISTRY_FETCH_TRIES; i++) {
+		ret = registry_fetch(client, pid, buf, out);
+		if (ret != 1)
+			break;
+		ret = LOTA_ERR_AGENT_ERROR;
+	}
+	free(buf);
+	return ret;
 }
 
 const char *lota_strerror(int error)
@@ -1287,7 +1638,7 @@ const char *lota_strerror(int error)
 	case LOTA_ERR_CONSENT_REQUIRED:
 		return "Nobody on this machine has agreed to answer to that publisher";
 	case LOTA_ERR_UNMEASURABLE_SELF:
-		return "This program's own executable carries no measurable identity (enable fs-verity on it)";
+		return "This program's own executable could not be measured on this machine (the agent's log names the object and why)";
 	case LOTA_ERR_NO_TPM:
 		return "The agent on this machine has no TPM and will not issue an unsigned token";
 	case LOTA_ERR_NO_ENFORCEMENT:
@@ -1296,6 +1647,10 @@ const char *lota_strerror(int error)
 		return "This machine has no attestation-key slot left for that publisher";
 	case LOTA_ERR_TPM_LOCKED:
 		return "The TPM on this machine is locked out after too many failed authorizations and signs nothing until it is cleared";
+	case LOTA_ERR_NOT_PROTECTED:
+		return "The last token round did not measure that process";
+	case LOTA_ERR_TOO_MANY_PROCESSES:
+		return "More processes are protected than one token lists";
 	default:
 		return "Unknown error";
 	}
@@ -1308,29 +1663,6 @@ const char *lota_sdk_version(void)
 
 int lota_flags_to_string(uint32_t flags, char *buf, size_t buflen)
 {
-	static const struct {
-		uint32_t flag;
-		const char *name;
-	} flag_names[] = {
-		{ LOTA_FLAG_ATTESTED, "ATTESTED" },
-		{ LOTA_FLAG_TPM_OK, "TPM_OK" },
-		{ LOTA_FLAG_IOMMU_OK, "IOMMU_OK" },
-		{ LOTA_FLAG_BPF_LOADED, "BPF_LOADED" },
-		{ LOTA_FLAG_SECURE_BOOT, "SECURE_BOOT" },
-		{ LOTA_FLAG_UPDATE_PENDING, "UPDATE_PENDING" },
-		/*
-		 * The flag this branch exists for.
-		 * Title that renders the decoded string is showing player why
-		 * the machine reads the way it does, and "nobody verifies here"
-		 * is the one answer that is not failure
-		 * -- leaving it out of the table turns it back into bare
-		 *  NOT ATTESTED, which is the confusion the flag was added to remove
-		 */
-		{ LOTA_FLAG_TOKEN_ONLY, "TOKEN_ONLY" },
-		{ LOTA_FLAG_IMAGE_FULLY_MEASURED, "IMAGE_FULLY_MEASURED" },
-		{ LOTA_FLAG_PROTECTED_TERMINATED, "PROTECTED_TERMINATED" },
-		{ LOTA_FLAG_KERNEL_APPRAISAL, "KERNEL_APPRAISAL" },
-	};
 	size_t pos = 0;
 	int first = 1;
 
@@ -1339,12 +1671,11 @@ int lota_flags_to_string(uint32_t flags, char *buf, size_t buflen)
 
 	buf[0] = '\0';
 
-	for (size_t i = 0; i < sizeof(flag_names) / sizeof(flag_names[0]);
-	     i++) {
-		if (!(flags & flag_names[i].flag))
+	for (size_t i = 0; i < LOTA_FLAG_NAME_COUNT; i++) {
+		if (!(flags & lota_flag_names[i].flag))
 			continue;
 
-		size_t name_len = strlen(flag_names[i].name);
+		size_t name_len = strlen(lota_flag_names[i].name);
 		size_t needed = name_len + (first ? 0 : 1);
 
 		if (pos + needed >= buflen)
@@ -1353,7 +1684,7 @@ int lota_flags_to_string(uint32_t flags, char *buf, size_t buflen)
 		if (!first)
 			buf[pos++] = ',';
 
-		memcpy(buf + pos, flag_names[i].name, name_len);
+		memcpy(buf + pos, lota_flag_names[i].name, name_len);
 		pos += name_len;
 		first = 0;
 	}

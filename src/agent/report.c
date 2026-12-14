@@ -1,15 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * LOTA - Attestation Report Serialization
- * Implements variable-length wire format for attestation reports.
+ * LOTA - Attestation report serialization.
  *
- * Wire format:
- *   [lota_attestation_report]    (fixed struct, see the static asserts below)
- *   [event_count: uint32_t]
- *   [lota_exec_event * event_count]
+ * Wire format, sizes and ESRT fields little-endian:
+ *   [lota_attestation_report]
  *   [event_log_size: uint32_t]
  *   [tpm_event_log: uint8_t * event_log_size]
- *   [lota_esrt]                  (mandatory trailing section)
+ *   [lota_esrt]
+ *   [mok_list_size: uint32_t]
+ *   [mok_list: uint8_t * mok_list_size]
  *
  * Copyright (C) 2026 Szymon Wilczek
  */
@@ -21,119 +20,77 @@
 #include <sys/types.h>
 
 #include "../../include/attestation.h"
-#include "lota.h"
 
 /*
- * Go verifier parses this layout from hand-computed offsets
- * (src/verifier/types/report.go: FixedReportSize, MinReportSize
- * and the offset walk in ParseReport).
- * Nothing links the two languages at build time, so pin the sizes here:
- * field added, removed or reordered on either side breaks this build instead
- * of producing reports the verifier silently misreads.
- *
- * Keep these in step with the constants in report.go
+ * The verifier walks this layout by the constants in
+ * src/verifier/types/report.go; nothing else ties the two at build time.
  */
-_Static_assert(sizeof(struct lota_tpm_evidence) == 5466,
+_Static_assert(sizeof(struct lota_tpm_evidence) == 4912,
 	       "lota_tpm_evidence size changed; update types/report.go and its "
 	       "layout test");
 _Static_assert(sizeof(struct lota_system_measurement) == 396,
 	       "lota_system_measurement size changed; update types/report.go");
-_Static_assert(sizeof(struct lota_bpf_summary) == 24,
-	       "lota_bpf_summary size changed; update types/report.go");
-_Static_assert(sizeof(struct lota_attestation_report) == 5902,
+_Static_assert(sizeof(struct lota_attestation_report) == 5324,
 	       "fixed report size changed; update FixedReportSize in "
 	       "types/report.go");
 _Static_assert(sizeof(struct lota_esrt) == 28,
 	       "lota_esrt size changed; update ESRTWireSize in types/report.go");
-
-size_t calculate_report_size(uint32_t event_count, uint32_t event_log_size)
+size_t calculate_report_size(uint32_t event_log_size, uint32_t mok_list_size)
 {
 	size_t size = sizeof(struct lota_attestation_report);
-	size_t events_size;
-
-	/* BPF event section: count + events */
-	events_size = (size_t)event_count * sizeof(struct lota_exec_event);
-	if (event_count != 0 &&
-	    events_size / event_count != sizeof(struct lota_exec_event))
-		return 0;
 
 	if (size + sizeof(uint32_t) < size)
 		return 0;
-	size += sizeof(uint32_t); /* event_count */
-
-	if (size + events_size < size)
-		return 0;
-	size += events_size;
-
-	/* TPM event log section: size + data */
-	if (size + sizeof(uint32_t) < size)
-		return 0;
-	size += sizeof(uint32_t); /* event_log_size */
+	size += sizeof(uint32_t);
 
 	if (size + event_log_size < size)
 		return 0;
 	size += event_log_size;
 
-	/* Mandatory trailing ESRT section (fixed size) */
 	if (size + sizeof(struct lota_esrt) < size)
 		return 0;
 	size += sizeof(struct lota_esrt);
+
+	if (size + sizeof(uint32_t) < size)
+		return 0;
+	size += sizeof(uint32_t);
+
+	if (size + mok_list_size < size)
+		return 0;
+	size += mok_list_size;
 
 	return size;
 }
 
 ssize_t serialize_report(const struct lota_attestation_report *report,
-			 const struct lota_exec_event *events,
-			 uint32_t event_count, const uint8_t *event_log,
-			 uint32_t event_log_size, const struct lota_esrt *esrt,
-			 uint8_t *out_buf, size_t out_buf_size)
+			 const uint8_t *event_log, uint32_t event_log_size,
+			 const struct lota_esrt *esrt, const uint8_t *mok_list,
+			 uint32_t mok_list_size, uint8_t *out_buf,
+			 size_t out_buf_size)
 {
 	size_t total;
 	size_t offset = 0;
 
-	/*
-	 * esrt is mandatory:
-	 * verifier requires the section and reads present == 0 as
-	 * "this platform exposes no ESRT System Firmware entry",
-	 * so there is no such thing as a report without it
-	 */
+	/* the verifier requires the ESRT section; present == 0 says none */
 	if (!report || !out_buf || !esrt)
 		return -EINVAL;
 
-	/* count without data pointer means no events */
-	if (!events)
-		event_count = 0;
 	if (!event_log)
 		event_log_size = 0;
 
-	total = calculate_report_size(event_count, event_log_size);
+	if (!mok_list)
+		mok_list_size = 0;
+
+	total = calculate_report_size(event_log_size, mok_list_size);
 	if (total == 0)
 		return -EOVERFLOW;
 
 	if (out_buf_size < total)
 		return -ENOSPC;
 
-	/* fixed report struct */
 	memcpy(out_buf + offset, report, sizeof(*report));
 	offset += sizeof(*report);
 
-	/* BPF event section */
-	{
-		uint32_t ec_le = htole32(event_count);
-		memcpy(out_buf + offset, &ec_le, sizeof(ec_le));
-	}
-	offset += sizeof(event_count);
-
-	if (event_count > 0 && events) {
-		size_t events_size =
-			(size_t)event_count * sizeof(struct lota_exec_event);
-		if (events_size / event_count != sizeof(struct lota_exec_event))
-			return -EOVERFLOW;
-		memcpy(out_buf + offset, events, events_size);
-		offset += events_size;
-	}
-
-	/* TPM event log section */
 	{
 		uint32_t els_le = htole32(event_log_size);
 		memcpy(out_buf + offset, &els_le, sizeof(els_le));
@@ -145,7 +102,6 @@ ssize_t serialize_report(const struct lota_attestation_report *report,
 		offset += event_log_size;
 	}
 
-	/* mandatory trailing ESRT section, little-endian fields */
 	{
 		uint32_t present_le = htole32(esrt->present);
 		uint32_t ver_le = htole32(esrt->fw_version);
@@ -160,6 +116,18 @@ ssize_t serialize_report(const struct lota_attestation_report *report,
 		memcpy(out_buf + offset, esrt->fw_class,
 		       sizeof(esrt->fw_class));
 		offset += sizeof(esrt->fw_class);
+	}
+
+	{
+		uint32_t mls_le = htole32(mok_list_size);
+
+		memcpy(out_buf + offset, &mls_le, sizeof(mls_le));
+		offset += sizeof(mls_le);
+	}
+
+	if (mok_list_size > 0) {
+		memcpy(out_buf + offset, mok_list, mok_list_size);
+		offset += mok_list_size;
 	}
 
 	return (ssize_t)offset;

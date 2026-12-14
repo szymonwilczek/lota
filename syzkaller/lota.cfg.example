@@ -24,6 +24,10 @@
 
   "enable_syscalls": [
     "socket$unix",
+    "bind$unix",
+    "listen",
+    "connect$unix",
+    "sendmsg$unix",
     "connect",
     "sendto",
     "recvfrom",
@@ -56,6 +60,7 @@
     "bpf$OBJ_PIN_MAP",
     "bpf$OBJ_GET_MAP",
 
+    "ptrace",
     "ptrace$cont",
     "ptrace$setopts",
     "ptrace$poke",
@@ -64,6 +69,12 @@
     "tgkill",
     "pidfd_open",
     "pidfd_send_signal",
+    "fcntl$setown",
+    "fcntl$setsig",
+    "prlimit64",
+    "setrlimit",
+    "clone",
+    "clone3",
 
     "kexec_load",
     "init_module",
@@ -92,6 +103,7 @@
     "openat$lota_mem",
     "openat$lota_kmem",
     "openat$lota_port",
+    "truncate",
     "faccessat"
   ],
 

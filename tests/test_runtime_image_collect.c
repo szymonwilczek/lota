@@ -15,28 +15,9 @@
 #include <unistd.h>
 #include <sys/types.h>
 
+#include "test.h"
 #include "../src/agent/runtime_image_measure.h"
 #include "lota_runtime_image_measure.h"
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                        \
-	do {                                              \
-		tests_run++;                              \
-		printf("  [%2d] %-55s", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(reason)                           \
-	do {                                   \
-		printf("FAIL (%s)\n", reason); \
-	} while (0)
 
 static const char *self_basename(char *buf, size_t len)
 {
@@ -52,25 +33,23 @@ static const char *self_basename(char *buf, size_t len)
 
 int main(void)
 {
+	test_begin("runtime image collect");
 	struct lota_rt_map_entry e;
 	struct lota_rt_map_entry entries[LOTA_RUNTIME_IMAGE_MAX_MODULES];
 	char exe[PATH_MAX];
 	const char *self;
 	size_t n = 0;
+	uint32_t past = 0;
 	int rc;
-
-	printf("Runtime image mapping enumeration tests:\n");
 
 	TEST("file-backed executable mapping is selected");
 	rc = lota_rt_parse_maps_line(
 		"55a3c0e00000-55a3c0e21000 r-xp 00001000 fd:01 1234567 "
 		"/usr/bin/foo\n",
 		&e);
-	if (rc == 1 && strcmp(e.soname, "foo") == 0 && e.ino == 1234567ULL &&
-	    e.dev_major == 0xfd && e.dev_minor == 0x01 &&
-	    e.start == 0x55a3c0e00000UL && e.end == 0x55a3c0e21000UL)
-		PASS();
-	else
+	if (!(rc == 1 && strcmp(e.soname, "foo") == 0 && e.ino == 1234567ULL &&
+	      e.dev_major == 0xfd && e.dev_minor == 0x01 &&
+	      e.start == 0x55a3c0e00000UL && e.end == 0x55a3c0e21000UL))
 		FAIL("not selected / wrong fields");
 
 	TEST("read-only mapping is skipped");
@@ -78,9 +57,7 @@ int main(void)
 		"7f0000000000-7f0000001000 r--p 00000000 fd:01 2222 "
 		"/usr/lib/libc.so.6\n",
 		&e);
-	if (rc == 0)
-		PASS();
-	else
+	if (rc != 0)
 		FAIL("selected non-exec mapping");
 
 	TEST("writable data mapping is skipped");
@@ -88,44 +65,81 @@ int main(void)
 		"7f0000002000-7f0000003000 rw-p 00002000 fd:01 2222 "
 		"/usr/lib/libc.so.6\n",
 		&e);
-	if (rc == 0)
-		PASS();
-	else
+	if (rc != 0)
 		FAIL("selected writable mapping");
 
 	TEST("anonymous executable mapping is skipped");
 	rc = lota_rt_parse_maps_line(
 		"7f0000004000-7f0000005000 r-xp 00000000 00:00 0 \n", &e);
-	if (rc == 0)
-		PASS();
-	else
+	if (rc != 0)
 		FAIL("selected anonymous exec");
 
 	TEST("vDSO region is skipped");
 	rc = lota_rt_parse_maps_line(
 		"7ffff7fc1000-7ffff7fc3000 r-xp 00000000 00:00 0 [vdso]\n", &e);
-	if (rc == 0)
-		PASS();
-	else
+	if (rc != 0)
 		FAIL("selected vdso");
 
 	TEST("special bracketed region is skipped");
 	rc = lota_rt_parse_maps_line(
 		"7f0000006000-7f0000007000 r-xp 00000000 fd:01 55 [heap]\n",
 		&e);
-	if (rc == 0)
-		PASS();
-	else
+	if (rc != 0)
 		FAIL("selected bracketed region");
+
+	/* Two copies of one library under different roots are two objects */
+	TEST("the mapping keeps the path it came from");
+	rc = lota_rt_parse_maps_line(
+		"55a3c0e00000-55a3c0e21000 r-xp 00001000 fd:01 1234567 "
+		"/usr/bin/foo\n",
+		&e);
+	if (!(rc == 1 && strcmp(e.path, "/usr/bin/foo") == 0))
+		FAIL("path not kept");
+
+	TEST("a path with spaces is kept whole");
+	rc = lota_rt_parse_maps_line(
+		"55a3c0e00000-55a3c0e21000 r-xp 00001000 fd:01 1234567 "
+		"/opt/game dir/game bin\n",
+		&e);
+	if (!(rc == 1 && strcmp(e.path, "/opt/game dir/game bin") == 0))
+		FAIL("path with spaces not preserved");
+
+	TEST("deleted suffix is stripped from the path too");
+	rc = lota_rt_parse_maps_line(
+		"55a3c0e00000-55a3c0e21000 r-xp 00001000 fd:01 1234567 "
+		"/tmp/game.bin (deleted)\n",
+		&e);
+	if (!(rc == 1 && strcmp(e.path, "/tmp/game.bin") == 0))
+		FAIL("deleted suffix left on the path");
+
+	TEST("a path past the buffer keeps its tail and its soname");
+	{
+		char line[640];
+		char path[421];
+		size_t len;
+
+		memset(path, 'd', sizeof(path) - 1);
+		path[0] = '/';
+		memcpy(path + sizeof(path) - 10, "/game.bin", 10);
+		snprintf(line, sizeof(line),
+			 "55a3c0e00000-55a3c0e21000 r-xp 00001000 fd:01 "
+			 "1234567 %s (deleted)\n",
+			 path);
+		rc = lota_rt_parse_maps_line(line, &e);
+		len = strlen(e.path);
+		if (!(rc == 1 && strcmp(e.soname, "game.bin") == 0 &&
+		      len == sizeof(e.path) - 1 &&
+		      strncmp(e.path, "...", 3) == 0 &&
+		      strcmp(e.path + 3, path + strlen(path) - (len - 3)) == 0))
+			FAIL("long path refused or not cut to its tail");
+	}
 
 	TEST("deleted suffix is stripped from soname");
 	rc = lota_rt_parse_maps_line(
 		"55a3c0e00000-55a3c0e21000 r-xp 00001000 fd:01 1234567 "
 		"/tmp/game.bin (deleted)\n",
 		&e);
-	if (rc == 1 && strcmp(e.soname, "game.bin") == 0)
-		PASS();
-	else
+	if (!(rc == 1 && strcmp(e.soname, "game.bin") == 0))
 		FAIL("deleted suffix not stripped");
 
 	TEST("basename keeps embedded spaces");
@@ -133,31 +147,25 @@ int main(void)
 		"55a3c0e00000-55a3c0e21000 r-xp 00001000 fd:01 1234567 "
 		"/opt/game dir/game bin\n",
 		&e);
-	if (rc == 1 && strcmp(e.soname, "game bin") == 0)
-		PASS();
-	else
+	if (!(rc == 1 && strcmp(e.soname, "game bin") == 0))
 		FAIL("basename with spaces not preserved");
 
 	TEST("malformed line is rejected");
 	rc = lota_rt_parse_maps_line("not a maps line\n", &e);
-	if (rc < 0)
-		PASS();
-	else
+	if (rc >= 0)
 		FAIL("accepted malformed line");
 
 	TEST("collector finds the process's own executable");
 	self = self_basename(exe, sizeof(exe));
-	rc = lota_rt_collect_exec_maps(getpid(), entries,
-				       LOTA_RUNTIME_IMAGE_MAX_MODULES, &n);
+	rc = lota_rt_collect_exec_maps(
+		getpid(), entries, LOTA_RUNTIME_IMAGE_MAX_MODULES, &n, &past);
 	if (rc == 0 && self && n >= 1) {
 		int found = 0;
 		for (size_t i = 0; i < n; i++) {
 			if (strcmp(entries[i].soname, self) == 0)
 				found = 1;
 		}
-		if (found)
-			PASS();
-		else
+		if (!found)
 			FAIL("own exe not in collected set");
 	} else {
 		FAIL("collect failed");
@@ -176,13 +184,20 @@ int main(void)
 					dup = 1;
 			}
 		}
-		if (!dup)
-			PASS();
-		else
+		if (dup)
 			FAIL("duplicate inode in set");
 	}
 
-	printf("\n%d/%d runtime image enumeration tests passed\n", tests_passed,
-	       tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	TEST("collector counts the mappings past its capacity");
+	{
+		size_t all = n;
+		uint32_t past_all = past;
+
+		rc = lota_rt_collect_exec_maps(getpid(), entries, 1, &n, &past);
+		if (!(past_all == 0 && all > 1 && rc == 0 && n == 1 &&
+		      past >= all - 1))
+			FAIL("capacity lost or refused a mapping");
+	}
+
+	return test_end();
 }

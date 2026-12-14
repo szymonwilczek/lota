@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <syslog.h>
 #include <unistd.h>
 #include <sys/types.h>
 
@@ -26,10 +27,6 @@
 #include "pin.h"
 #include "tpm.h"
 
-/*
- * Trims leading and trailing whitespace in-place.
- * Returns pointer into the same buffer (no allocation).
- */
 static char *trim(char *s)
 {
 	char *end;
@@ -72,26 +69,47 @@ static int parse_mode_strict(const char *value)
 	if (!value)
 		return -1;
 
-	if (strcmp(value, "monitor") == 0 || strcmp(value, "enforce") == 0 ||
-	    strcmp(value, "maintenance") == 0)
+	if (strcmp(value, "monitor") == 0 || strcmp(value, "enforce") == 0)
 		return 0;
 
 	return -1;
 }
 
-/*
- * Safe string copy into fixed-size buffer.
- * Always NUL-terminates.
- */
-static void set_str(char *dst, size_t dst_size, const char *src)
+/* Leaves @dst unchanged when @src does not fit. */
+static int set_str(char *dst, size_t dst_size, const char *src)
 {
 	size_t len = strlen(src);
 
 	if (len >= dst_size)
-		len = dst_size - 1;
+		return -1;
 
-	memcpy(dst, src, len);
-	dst[len] = '\0';
+	memcpy(dst, src, len + 1);
+	return 0;
+}
+
+static int set_value(char *dst, size_t dst_size, const char *key,
+		     const char *value, const char *filepath, int lineno)
+{
+	if (set_str(dst, dst_size, value) == 0)
+		return 0;
+	fprintf(stderr, "%s:%d: %s is too long (%zu bytes, max %zu)\n",
+		filepath, lineno, key, strlen(value), dst_size - 1);
+	return -1;
+}
+
+int config_log_priority(const char *name)
+{
+	if (!name)
+		return -1;
+	if (strcmp(name, "error") == 0)
+		return LOG_ERR;
+	if (strcmp(name, "warn") == 0)
+		return LOG_WARNING;
+	if (strcmp(name, "info") == 0)
+		return LOG_INFO;
+	if (strcmp(name, "debug") == 0)
+		return LOG_DEBUG;
+	return -1;
 }
 
 static int validate_path_value(const char *key, const char *value,
@@ -100,7 +118,7 @@ static int validate_path_value(const char *key, const char *value,
 	if (!key || !value)
 		return -1;
 
-	/* allow clearing optional fields by setting empty value */
+	/* passes: clears a single-value key */
 	if (value[0] == '\0')
 		return 0;
 
@@ -124,16 +142,20 @@ static int validate_path_value(const char *key, const char *value,
 		return -1;
 	}
 
-	/*
-	 * Note: this validates only the path string shape.
-	 * It intentionally does not canonicalize (realpath) or resolve
-	 * symlinks. Callers that treat these files as security boundaries
-	 * should open them safely (e.g. O_NOFOLLOW + fstat) and/or rely on
-	 * higher-level trust models (fs-verity / measured boot / remote
-	 * attestation).
-	 */
+	/* the string's shape only: no symlink is resolved */
 
 	return 0;
+}
+
+static int validate_list_value(const char *key, const char *value,
+			       const char *filepath, int lineno)
+{
+	if (value[0] == '\0') {
+		fprintf(stderr, "%s:%d: invalid %s: empty path\n", filepath,
+			lineno, key);
+		return -1;
+	}
+	return validate_path_value(key, value, filepath, lineno);
 }
 
 static int config_validate_file_security(int fd, const char *filepath)
@@ -162,11 +184,6 @@ static int config_validate_file_security(int fd, const char *filepath)
 		return -EPERM;
 	}
 
-	/*
-	 * Ownership policy:
-	 * - root agent: config must be root-owned
-	 * - non-root agent: config must be owned by current euid or by root
-	 */
 	if (euid == 0) {
 		if (st.st_uid != 0) {
 			fprintf(stderr,
@@ -194,35 +211,27 @@ void config_init(struct lota_config *cfg)
 
 	memset(cfg, 0, sizeof(*cfg));
 
-	set_str(cfg->server, sizeof(cfg->server), "localhost");
+	/* server stays empty: there is no default verifier */
 	cfg->port = LOTA_DEFAULT_VERIFIER_PORT;
 
 	cfg->allow_verity_count = 0;
 	set_str(cfg->bpf_path, sizeof(cfg->bpf_path),
 		"/usr/lib/lota/lota_lsm.bpf.o");
 	set_str(cfg->mode, sizeof(cfg->mode), "enforce");
-	cfg->strict_mmap = true;
 	/*
-	 * strict_exec and strict_modules require at least one
-	 * allow_verity entry (startup_policy.c::apply_startup_policy)
-	 * because both gates check the BPF allowlist before honouring
-	 * an exec / kernel_read_file. A fresh install has no
-	 * allow_verity entries until the operator runs the fs-verity
-	 * provisioning step, so defaulting either flag to true bricks
-	 * the agent on first start. Operators opt into strict mode by
-	 * setting strict_exec / strict_modules = true in
-	 * /etc/lota/lota.conf alongside the allow_verity list.
+	 * strict_exec and strict_modules also need an allow_verity entry:
+	 * startup_policy.c refuses them without one.
 	 */
+	cfg->strict_mmap = false;
 	cfg->strict_exec = false;
-	cfg->block_ptrace = true;
+	cfg->block_ptrace = false;
 	cfg->strict_modules = false;
-	cfg->block_anon_exec = true;
+	cfg->block_anon_exec = false;
 	cfg->seal_aik_auth = false;
 	cfg->seal_aik_auth_strict = false;
 	cfg->seal_persistent_primary = false;
 
 	cfg->attest_interval = 0;
-	cfg->aik_ttl = 0;
 	cfg->aik_handle = TPM_AIK_HANDLE;
 
 	cfg->daemon = false;
@@ -235,12 +244,6 @@ void config_init(struct lota_config *cfg)
 	set_str(cfg->log_level, sizeof(cfg->log_level), "info");
 }
 
-/*
- * calloc not malloc: config_init zeroes the struct anyway, but the allocation
- * is over a megabyte and the kernel hands back zeroed pages for one that size,
- * so the memset walks pages that are already clean instead of pages full of
- * whatever the allocator last held.
- */
 struct lota_config *config_new(void)
 {
 	struct lota_config *cfg = calloc(1, sizeof(*cfg));
@@ -257,11 +260,6 @@ void config_free(struct lota_config *cfg)
 	free(cfg);
 }
 
-/*
- * Shared by the top-level attest_interval and the per-profile interval:
- * 0 has a meaning at each level, anything else has to sit between the bounds
- * the attestation loop can actually mint verifiable tokens within.
- */
 static int check_attest_interval(long v, const char *key, const char *filepath,
 				 int lineno)
 {
@@ -269,50 +267,22 @@ static int check_attest_interval(long v, const char *key, const char *filepath,
 		return 0;
 
 	fprintf(stderr,
-		"%s:%d: %s %ld out of range (0 or %d-%d; above %d the minted "
-		"tokens outlive every relying party's freshness window)\n",
+		"%s:%d: %s %ld out of range (0 or %d-%d; above %d a minted "
+		"token outlives the token age the SDK verifiers accept and "
+		"spends their clock skew)\n",
 		filepath, lineno, key, v, MIN_ATTEST_INTERVAL,
 		MAX_ATTEST_INTERVAL, MAX_ATTEST_INTERVAL);
 	return -1;
 }
 
-/* The default a host falls back to has to be one an operator could have set. */
-_Static_assert(TPM_AIK_DEFAULT_TTL_SEC >= MIN_AIK_TTL,
-	       "the default AIK TTL must not sit below the floor");
-
-/* One sentence, so the two roads cannot drift into two answers. */
-#define AIK_TTL_LIFTED_MSG "Warning: AIK TTL %u too low, using %ds (1 hour)\n"
-
-uint32_t config_clamp_aik_ttl(uint32_t ttl, const char *filepath, int lineno)
-{
-	if (ttl == 0 || ttl >= MIN_AIK_TTL)
-		return ttl;
-
-	if (filepath)
-		fprintf(stderr, "%s:%d: " AIK_TTL_LIFTED_MSG, filepath, lineno,
-			ttl, MIN_AIK_TTL);
-	else
-		fprintf(stderr, AIK_TTL_LIFTED_MSG, ttl, MIN_AIK_TTL);
-
-	return MIN_AIK_TTL;
-}
-
-/*
- * Apply a single key = value pair to the profile a [profile "name"] header
- * opened.
- *
- * Returns 0 applied, 1 unknown key, -1 invalid value.
- * Top-level key used inside profile section lands here as unknown, which is
- * the fail-closed answer: the operator meant one of the two and the file
- * cannot say which.
- */
+/* Returns 0 applied, 1 unknown key, -1 invalid value. */
 static int apply_profile_key(struct lota_profile *p, const char *key,
 			     const char *value, const char *filepath,
 			     int lineno)
 {
 	if (strcmp(key, "ca") == 0) {
-		set_str(p->ca, sizeof(p->ca), value);
-		return 0;
+		return set_value(p->ca, sizeof(p->ca), key, value, filepath,
+				 lineno);
 	}
 	if (strcmp(key, "ca_port") == 0 || strcmp(key, "ca-port") == 0) {
 		long v;
@@ -329,24 +299,18 @@ static int apply_profile_key(struct lota_profile *p, const char *key,
 		if (validate_path_value("ca_cert", value, filepath, lineno) !=
 		    0)
 			return -1;
-		set_str(p->ca_cert, sizeof(p->ca_cert), value);
-		return 0;
+		return set_value(p->ca_cert, sizeof(p->ca_cert), key, value,
+				 filepath, lineno);
 	}
 	if (strcmp(key, "verifier") == 0) {
-		/*
-		 * Publisher verifies tokens in their own backend
-		 * and runs no verifier here.
-		 * Spelled out rather than inferred from absent key,
-		 * so a typo stays a refused config.
-		 */
 		if (strcmp(value, "none") == 0) {
 			p->token_only = true;
 			p->verifier[0] = '\0';
 			return 0;
 		}
 		p->token_only = false;
-		set_str(p->verifier, sizeof(p->verifier), value);
-		return 0;
+		return set_value(p->verifier, sizeof(p->verifier), key, value,
+				 filepath, lineno);
 	}
 	if (strcmp(key, "verifier_port") == 0 ||
 	    strcmp(key, "verifier-port") == 0) {
@@ -359,15 +323,12 @@ static int apply_profile_key(struct lota_profile *p, const char *key,
 			return -1;
 		}
 		p->verifier_port = (int)v;
+		p->verifier_port_set = true;
 		return 0;
 	}
 	if (strcmp(key, "pin_sha256") == 0 || strcmp(key, "pin-sha256") == 0) {
 		uint8_t bin[LOTA_PIN_SHA256_LEN];
 
-		/*
-		 * Parsed here only to reject it: a pin the connection cannot
-		 * read would start the profile unpinned
-		 */
 		if (lota_pin_sha256_parse(value, bin) != 0) {
 			fprintf(stderr,
 				"%s:%d: invalid pin_sha256 '%s' (expected 64 "
@@ -375,8 +336,8 @@ static int apply_profile_key(struct lota_profile *p, const char *key,
 				filepath, lineno, value);
 			return -1;
 		}
-		set_str(p->pin_sha256, sizeof(p->pin_sha256), value);
-		return 0;
+		return set_value(p->pin_sha256, sizeof(p->pin_sha256), key,
+				 value, filepath, lineno);
 	}
 	if (strcmp(key, "reporting") == 0) {
 		if (strcmp(value, "session") == 0) {
@@ -429,9 +390,6 @@ int config_profile_name_defect(const char *name, char *why, size_t why_cap)
 	}
 
 	for (p = (const unsigned char *)name; *p; p++) {
-		/* the quote is not a control character, but it is what closes
-		 * the header, so a label carrying one names a section that
-		 * ends where the label does */
 		if (*p == '"') {
 			snprintf(why, why_cap,
 				 "contains a quote (0x22), which is what ends "
@@ -449,10 +407,8 @@ int config_profile_name_defect(const char *name, char *why, size_t why_cap)
 }
 
 /*
- * Why the parser would read @value back as something other than what
- * the writer put on a key's line, or 0 for one it reads back as written.
- *
- * @key is named only to size the line the value has to fit on.
+ * Why the parser would not read non-empty @value back as written on a line of
+ * @key, or 0 when it would.
  */
 static int value_defect(const char *key, const char *value, char *why,
 			size_t why_cap)
@@ -470,8 +426,6 @@ static int value_defect(const char *key, const char *value, char *why,
 		}
 	}
 
-	/* the parser trims a value, so a value with an edge of whitespace
-	 * is not the value the host would read */
 	if (isspace((unsigned char)value[0]) ||
 	    isspace((unsigned char)value[strlen(value) - 1])) {
 		snprintf(why, why_cap,
@@ -480,18 +434,27 @@ static int value_defect(const char *key, const char *value, char *why,
 		return -EILSEQ;
 	}
 
-	/* an over-long line is skipped with an error,
-	 * so the key never reaches the profile at all */
-	line = strlen(key) + strlen(" = ") + strlen(value) + 1;
-	if (line >= LOTA_CONFIG_MAX_LINE) {
+	line = strlen(key) + strlen(" = ") + strlen(value);
+	if (line > LOTA_CONFIG_MAX_LINE - 2) {
 		snprintf(why, why_cap,
 			 "needs a %zu-character line; the parser reads at most "
 			 "%d",
-			 line, LOTA_CONFIG_MAX_LINE - 1);
+			 line, LOTA_CONFIG_MAX_LINE - 2);
 		return -EILSEQ;
 	}
 
 	return 0;
+}
+
+/*
+ * host:port or [v6]:port; a bare IPv6 literal has two colons or more and
+ * the resolver takes no brackets.
+ */
+static bool host_has_port(const char *host)
+{
+	const char *c = strchr(host, ':');
+
+	return host[0] == '[' || (c && c == strrchr(host, ':'));
 }
 
 int config_profile_defect(const struct lota_profile *p, char *why,
@@ -520,6 +483,13 @@ int config_profile_defect(const struct lota_profile *p, char *why,
 
 	if (value_defect("ca", p->ca, sub, sizeof(sub))) {
 		snprintf(why, why_cap, "the CA host %s", sub);
+		return -EILSEQ;
+	}
+	if (host_has_port(p->ca)) {
+		snprintf(why, why_cap,
+			 "the CA host carries a port after ':' or brackets, "
+			 "which the resolver does not strip; pass the bare "
+			 "host and the port with --ca-port");
 		return -EILSEQ;
 	}
 
@@ -561,13 +531,25 @@ int config_profile_defect(const struct lota_profile *p, char *why,
 		snprintf(why, why_cap, "the verifier host %s", sub);
 		return -EILSEQ;
 	}
+	if (!p->token_only && host_has_port(p->verifier)) {
+		snprintf(why, why_cap,
+			 "the verifier host carries a port after ':' or "
+			 "brackets, which the resolver does not strip; pass "
+			 "the bare host and the port with --port");
+		return -EILSEQ;
+	}
+	if (!p->token_only && strcmp(p->verifier, "none") == 0) {
+		snprintf(why, why_cap,
+			 "the verifier host is none, which the parser reads as "
+			 "no verifier; leave out --server for a publisher who "
+			 "runs none");
+		return -EILSEQ;
+	}
 
 	return 0;
 }
 
 /*
- * Parse a [profile "name"] header and open the profile it names.
- *
  * @line is the trimmed line, known to start with '['.
  * Returns 0 with *out set, or -1 with a reason on stderr.
  */
@@ -655,21 +637,12 @@ static int open_profile_section(struct lota_config *cfg, char *line,
 	return 0;
 }
 
-/*
- * Profile that names no CA, no anchor or no verifier cannot enroll or report,
- * and the identity everything else will be keyed by is derived from the anchor.
- * Incomplete is refused rather than half-configured.
- */
+/* Returns the number of problems it reported on stderr. */
 static int validate_profiles(const struct lota_config *cfg,
 			     const char *filepath)
 {
 	int errors = 0;
 
-	/*
-	 * A pin matches one certificate and each publisher runs its own verifier:
-	 * a host-level pin would fail every other profile at TLS time, where
-	 * it looks like a network fault. Refuse it here.
-	 */
 	if (cfg->profile_count > 0 && cfg->pin_sha256[0]) {
 		fprintf(stderr,
 			"%s: pin_sha256 outside a profile pins one verifier's "
@@ -697,13 +670,7 @@ static int validate_profiles(const struct lota_config *cfg,
 			errors++;
 		}
 
-		/*
-		 * Port for a verifier that was declared absent is a contradiction,
-		 * and ignoring the key an operator deliberately wrote is worse
-		 * than refusing it.
-		 */
-		if (p->token_only &&
-		    p->verifier_port != LOTA_DEFAULT_VERIFIER_PORT) {
+		if (p->token_only && p->verifier_port_set) {
 			fprintf(stderr,
 				"%s: profile '%s' says verifier = none and "
 				"still sets verifier_port\n",
@@ -715,20 +682,13 @@ static int validate_profiles(const struct lota_config *cfg,
 	return errors;
 }
 
-/*
- * Apply a single key = value pair to the config struct.
- *
- * Returns:
- *   0  if the key was recognised and applied
- *   1  if the key was unknown (caller should warn)
- */
+/* Returns 0 applied, 1 unknown key, -1 invalid value. */
 static int apply_key(struct lota_config *cfg, const char *key,
 		     const char *value, const char *filepath, int lineno)
 {
-	/* verifier connection */
 	if (strcmp(key, "server") == 0) {
-		set_str(cfg->server, sizeof(cfg->server), value);
-		return 0;
+		return set_value(cfg->server, sizeof(cfg->server), key, value,
+				 filepath, lineno);
 	}
 	if (strcmp(key, "port") == 0) {
 		long v;
@@ -745,16 +705,16 @@ static int apply_key(struct lota_config *cfg, const char *key,
 		if (validate_path_value("ca_cert", value, filepath, lineno) !=
 		    0)
 			return -1;
-		set_str(cfg->ca_cert, sizeof(cfg->ca_cert), value);
-		return 0;
+		return set_value(cfg->ca_cert, sizeof(cfg->ca_cert), key, value,
+				 filepath, lineno);
 	}
 	if (strcmp(key, "no_verify_tls") == 0 ||
 	    strcmp(key, "no-verify-tls") == 0) {
 		fprintf(stderr,
 			"%s:%d: no_verify_tls is a security-critical option "
 			"and cannot\n"
-			"be set via config file. Use --no-verify-tls CLI flag "
-			"instead.\n",
+			"be set via config file. Pass --no-verify-tls on the "
+			"command line.\n",
 			filepath, lineno);
 		return -1;
 	}
@@ -768,8 +728,8 @@ static int apply_key(struct lota_config *cfg, const char *key,
 				filepath, lineno, value);
 			return -1;
 		}
-		set_str(cfg->pin_sha256, sizeof(cfg->pin_sha256), value);
-		return 0;
+		return set_value(cfg->pin_sha256, sizeof(cfg->pin_sha256), key,
+				 value, filepath, lineno);
 	}
 
 	if (strcmp(key, "allow_verity") == 0 ||
@@ -781,33 +741,34 @@ static int apply_key(struct lota_config *cfg, const char *key,
 			return -1;
 		}
 
-		if (validate_path_value("allow_verity", value, filepath,
+		if (validate_list_value("allow_verity", value, filepath,
 					lineno) != 0)
 			return -1;
-		set_str(cfg->allow_verity[cfg->allow_verity_count],
-			sizeof(cfg->allow_verity[0]), value);
+		if (set_value(cfg->allow_verity[cfg->allow_verity_count],
+			      sizeof(cfg->allow_verity[0]), key, value,
+			      filepath, lineno) != 0)
+			return -1;
 		cfg->allow_verity_count++;
 		return 0;
 	}
-	/* bpf / enforcement */
 	if (strcmp(key, "bpf_path") == 0 || strcmp(key, "bpf-path") == 0 ||
 	    strcmp(key, "bpf") == 0) {
 		if (validate_path_value("bpf_path", value, filepath, lineno) !=
 		    0)
 			return -1;
-		set_str(cfg->bpf_path, sizeof(cfg->bpf_path), value);
-		return 0;
+		return set_value(cfg->bpf_path, sizeof(cfg->bpf_path), key,
+				 value, filepath, lineno);
 	}
 	if (strcmp(key, "mode") == 0) {
 		if (parse_mode_strict(value) != 0) {
 			fprintf(stderr,
 				"%s:%d: invalid mode '%s' (valid: "
-				"monitor/enforce/maintenance)\n",
+				"monitor/enforce)\n",
 				filepath, lineno, value);
 			return -1;
 		}
-		set_str(cfg->mode, sizeof(cfg->mode), value);
-		return 0;
+		return set_value(cfg->mode, sizeof(cfg->mode), key, value,
+				 filepath, lineno);
 	}
 	if (strcmp(key, "strict_mmap") == 0 ||
 	    strcmp(key, "strict-mmap") == 0) {
@@ -874,6 +835,17 @@ static int apply_key(struct lota_config *cfg, const char *key,
 		cfg->block_anon_exec = parsed;
 		return 0;
 	}
+	if (strcmp(key, "bench") == 0) {
+		bool parsed;
+		if (parse_bool_strict(value, &parsed) != 0) {
+			fprintf(stderr,
+				"%s:%d: invalid bench '%s' (use true/false)\n",
+				filepath, lineno, value);
+			return -1;
+		}
+		cfg->bench = parsed;
+		return 0;
+	}
 	if (strcmp(key, "seal_aik_auth") == 0 ||
 	    strcmp(key, "seal-aik-auth") == 0) {
 		bool parsed;
@@ -914,7 +886,6 @@ static int apply_key(struct lota_config *cfg, const char *key,
 		return 0;
 	}
 
-	/* attestation */
 	if (strcmp(key, "attest_interval") == 0 ||
 	    strcmp(key, "attest-interval") == 0) {
 		long v;
@@ -927,18 +898,6 @@ static int apply_key(struct lota_config *cfg, const char *key,
 					  lineno) != 0)
 			return -1;
 		cfg->attest_interval = (int)v;
-		return 0;
-	}
-	if (strcmp(key, "aik_ttl") == 0 || strcmp(key, "aik-ttl") == 0) {
-		long v;
-		if (safe_parse_long(value, &v) != 0 || v < 0 ||
-		    v > (long)UINT32_MAX) {
-			fprintf(stderr, "%s:%d: invalid aik_ttl '%s'\n",
-				filepath, lineno, value);
-			return -1;
-		}
-		cfg->aik_ttl =
-			config_clamp_aik_ttl((uint32_t)v, filepath, lineno);
 		return 0;
 	}
 	if (strcmp(key, "aik_handle") == 0 || strcmp(key, "aik-handle") == 0) {
@@ -957,11 +916,10 @@ static int apply_key(struct lota_config *cfg, const char *key,
 		if (validate_path_value("kernel_path", value, filepath,
 					lineno) != 0)
 			return -1;
-		set_str(cfg->kernel_path, sizeof(cfg->kernel_path), value);
-		return 0;
+		return set_value(cfg->kernel_path, sizeof(cfg->kernel_path),
+				 key, value, filepath, lineno);
 	}
 
-	/* daemon */
 	if (strcmp(key, "daemon") == 0) {
 		bool parsed;
 		if (parse_bool_strict(value, &parsed) != 0) {
@@ -977,29 +935,19 @@ static int apply_key(struct lota_config *cfg, const char *key,
 		if (validate_path_value("pid_file", value, filepath, lineno) !=
 		    0)
 			return -1;
-		set_str(cfg->pid_file, sizeof(cfg->pid_file), value);
-		return 0;
+		return set_value(cfg->pid_file, sizeof(cfg->pid_file), key,
+				 value, filepath, lineno);
 	}
 
-	/* policy signing */
-	if (strcmp(key, "signing_key") == 0 ||
-	    strcmp(key, "signing-key") == 0) {
-		if (validate_path_value("signing_key", value, filepath,
-					lineno) != 0)
-			return -1;
-		set_str(cfg->signing_key, sizeof(cfg->signing_key), value);
-		return 0;
-	}
 	if (strcmp(key, "policy_pubkey") == 0 ||
 	    strcmp(key, "policy-pubkey") == 0) {
 		if (validate_path_value("policy_pubkey", value, filepath,
 					lineno) != 0)
 			return -1;
-		set_str(cfg->policy_pubkey, sizeof(cfg->policy_pubkey), value);
-		return 0;
+		return set_value(cfg->policy_pubkey, sizeof(cfg->policy_pubkey),
+				 key, value, filepath, lineno);
 	}
 
-	/* lists */
 	if (strcmp(key, "trust_lib") == 0 || strcmp(key, "trust-lib") == 0) {
 		if (cfg->trust_lib_count >= LOTA_CONFIG_MAX_LIBS) {
 			fprintf(stderr,
@@ -1008,11 +956,13 @@ static int apply_key(struct lota_config *cfg, const char *key,
 			return -1;
 		}
 
-		if (validate_path_value("trust_lib", value, filepath, lineno) !=
+		if (validate_list_value("trust_lib", value, filepath, lineno) !=
 		    0)
 			return -1;
-		set_str(cfg->trust_libs[cfg->trust_lib_count],
-			sizeof(cfg->trust_libs[0]), value);
+		if (set_value(cfg->trust_libs[cfg->trust_lib_count],
+			      sizeof(cfg->trust_libs[0]), key, value, filepath,
+			      lineno) != 0)
+			return -1;
 		cfg->trust_lib_count++;
 		return 0;
 	}
@@ -1070,13 +1020,19 @@ static int apply_key(struct lota_config *cfg, const char *key,
 		return 0;
 	}
 
-	/* logging */
 	if (strcmp(key, "log_level") == 0 || strcmp(key, "log-level") == 0) {
-		set_str(cfg->log_level, sizeof(cfg->log_level), value);
-		return 0;
+		if (config_log_priority(value) < 0) {
+			fprintf(stderr,
+				"%s:%d: invalid log_level '%s' (valid: "
+				"error/warn/info/debug)\n",
+				filepath, lineno, value);
+			return -1;
+		}
+		return set_value(cfg->log_level, sizeof(cfg->log_level), key,
+				 value, filepath, lineno);
 	}
 
-	return 1; /* unknown key */
+	return 1;
 }
 
 static int config_load_stream(struct lota_config *cfg, FILE *f,
@@ -1103,9 +1059,8 @@ static int config_load_stream(struct lota_config *cfg, FILE *f,
 		len = strlen(line);
 		if (len > 0 && line[len - 1] != '\n' && !feof(f)) {
 			int ch;
-			fprintf(stderr,
-				"%s:%d: line exceeds %d characters, skipping\n",
-				filepath, lineno, LOTA_CONFIG_MAX_LINE - 1);
+			fprintf(stderr, "%s:%d: line exceeds %d characters\n",
+				filepath, lineno, LOTA_CONFIG_MAX_LINE - 2);
 			errors++;
 			while ((ch = fgetc(f)) != EOF && ch != '\n')
 				;
@@ -1119,9 +1074,8 @@ static int config_load_stream(struct lota_config *cfg, FILE *f,
 
 		if (*trimmed == '[') {
 			/*
-			 * rejected header leaves the section open with no profile
-			 * behind it, so the keys that follow are skipped rather
-			 * than landing in the previous profile or at the top level
+			 * a rejected header leaves the section open with no
+			 * profile, so the keys that follow are skipped
 			 */
 			in_section = true;
 			if (open_profile_section(cfg, trimmed, filepath, lineno,
@@ -1230,11 +1184,11 @@ int config_load(struct lota_config *cfg, const char *path)
 
 	int open_flags = O_RDONLY | O_CLOEXEC;
 #ifdef O_NOFOLLOW
-	/* avoid reading config through symlink indirection */
 	open_flags |= O_NOFOLLOW;
 #endif
 
-	fd = open(filepath, open_flags);
+	/* a FIFO with no writer reaches the regular-file check, not a wait */
+	fd = open(filepath, open_flags | O_NONBLOCK);
 	if (fd < 0)
 		return -errno;
 
@@ -1309,7 +1263,8 @@ void config_dump(const struct lota_config *cfg, FILE *fp)
 	fprintf(fp, "# LOTA Agent effective configuration\n\n");
 
 	fprintf(fp, "# Verifier connection\n");
-	fprintf(fp, "server = %s\n", cfg->server);
+	if (cfg->server[0])
+		fprintf(fp, "server = %s\n", cfg->server);
 	fprintf(fp, "port = %d\n", cfg->port);
 	if (cfg->ca_cert[0])
 		fprintf(fp, "ca_cert = %s\n", cfg->ca_cert);
@@ -1320,7 +1275,6 @@ void config_dump(const struct lota_config *cfg, FILE *fp)
 	fprintf(fp, "bpf_path = %s\n", cfg->bpf_path);
 	fprintf(fp, "mode = %s\n", cfg->mode);
 
-	/* name the strict keys this mode ignores */
 	inert_count =
 		config_inert_strict_flags(cfg, inert, LOTA_STRICT_FLAG_COUNT);
 	if (inert_count > 0) {
@@ -1341,10 +1295,10 @@ void config_dump(const struct lota_config *cfg, FILE *fp)
 		cfg->strict_modules ? "true" : "false");
 	fprintf(fp, "block_anon_exec = %s\n",
 		cfg->block_anon_exec ? "true" : "false");
+	fprintf(fp, "bench = %s\n", cfg->bench ? "true" : "false");
 
 	fprintf(fp, "\n# Attestation\n");
 	fprintf(fp, "attest_interval = %d\n", cfg->attest_interval);
-	fprintf(fp, "aik_ttl = %u\n", cfg->aik_ttl);
 	fprintf(fp, "aik_handle = 0x%08X\n", cfg->aik_handle);
 	if (cfg->kernel_path[0])
 		fprintf(fp, "kernel_path = %s\n", cfg->kernel_path);
@@ -1362,8 +1316,6 @@ void config_dump(const struct lota_config *cfg, FILE *fp)
 		cfg->seal_aik_auth_strict ? "true" : "false");
 
 	fprintf(fp, "\n# Policy signing\n");
-	if (cfg->signing_key[0])
-		fprintf(fp, "signing_key = %s\n", cfg->signing_key);
 	if (cfg->policy_pubkey[0])
 		fprintf(fp, "policy_pubkey = %s\n", cfg->policy_pubkey);
 
@@ -1398,9 +1350,8 @@ void config_dump(const struct lota_config *cfg, FILE *fp)
 	}
 
 	/*
-	 * profiles come last, and nothing top-level may follow them:
-	 * every key after section header belongs to that section, so dump that
-	 * emitted them earlier would not parse back as what it printed
+	 * profiles come last: every key after a section header belongs to
+	 * that section
 	 */
 	for (int i = 0; i < cfg->profile_count; i++) {
 		const struct lota_profile *p = &cfg->profiles[i];
@@ -1425,49 +1376,13 @@ void config_dump(const struct lota_config *cfg, FILE *fp)
 	}
 }
 
-/*
- * Whether @text already carries a `[profile "name"]` header, and how many profile
- * sections it holds.
- * Deliberately text scan rather than a parse:
- * the file may hold keys this build does not know, and refusing to add publisher
- * because of one would be the wrong answer.
- */
-static int profile_section_scan(const char *text, const char *name,
-				int *out_count)
-{
-	const char *p = text;
-	int count = 0;
-	int found = 0;
-
-	while ((p = strstr(p, "[profile")) != NULL) {
-		const char *q = strchr(p, '"');
-		const char *r = q ? strchr(q + 1, '"') : NULL;
-
-		count++;
-		if (q && r && name) {
-			size_t len = (size_t)(r - q - 1);
-
-			if (len == strlen(name) &&
-			    strncmp(q + 1, name, len) == 0)
-				found = 1;
-		}
-		p += 8;
-	}
-
-	if (out_count)
-		*out_count = count;
-	return found;
-}
-
-/* The profile as the parser reads it back.
- * Keys are written in the order the documentation lists them so a file
- * an installer touched still reads like one a person wrote. */
 static int profile_section_render(const struct lota_profile *p, char *buf,
 				  size_t cap)
 {
-	/* Publisher who runs none, said the way validate_profiles() requires:
-	 * the key is present and the port is absent, because the parser refuses
-	 * a port for a verifier declared absent */
+	/*
+	 * validate_profiles() refuses an absent verifier key, so a profile with
+	 * none says verifier = none
+	 */
 	bool no_verifier = p->token_only || p->verifier[0] == '\0';
 	int n;
 
@@ -1517,26 +1432,18 @@ static int profile_section_render(const struct lota_profile *p, char *buf,
 	return n;
 }
 
-int config_profile_append_text(const char *existing,
+static int profile_append_text(const char *label, const char *existing,
 			       const struct lota_profile *p, char *out,
 			       size_t out_cap)
 {
-	char section[1024];
+	struct lota_config *cur;
 	size_t existing_len;
-	int count = 0;
 	int rendered;
+	int ret;
 
 	if (!existing || !p || !out || out_cap == 0)
 		return -EINVAL;
 
-	/*
-	 * Every field below is interpolated into text the parser reads back at
-	 * the next start, and the values arrive from a command line:
-	 * a label carrying a quote closes the header being built, a host carrying
-	 * a newline forges a key.
-	 * So the writer applies the parser's own rules first and refuses
-	 * -- or a file that does not load at all.
-	 */
 	{
 		char why[192];
 		int defect = config_profile_defect(p, why, sizeof(why));
@@ -1548,46 +1455,66 @@ int config_profile_append_text(const char *existing,
 		}
 	}
 
-	/*
-	 * A publisher is its trust anchor, not its label.
-	 * The same anchor already in the file is the installer running twice
-	 * -- or the same publisher configured under another name -- and either
-	 * way a second section would resolve to one profile directory and one
-	 * AIK, burning a slot and attesting twice to the same place.
-	 */
-	{
-		char probe[PATH_MAX + 64];
-		int n = snprintf(probe, sizeof(probe), "ca_cert = %s",
-				 p->ca_cert);
+	existing_len = strlen(existing);
+	cur = config_new();
+	if (!cur)
+		return -ENOMEM;
+	if (existing_len > 0) {
+		FILE *f = fmemopen((void *)existing, existing_len, "r");
 
-		if (n > 0 && (size_t)n < sizeof(probe) &&
-		    strstr(existing, probe) != NULL) {
-			if (strlen(existing) >= out_cap)
-				return -EOVERFLOW;
-			memcpy(out, existing, strlen(existing) + 1);
-			return 0;
+		if (!f) {
+			ret = -errno;
+			config_free(cur);
+			return ret;
+		}
+		ret = config_load_stream(cur, f, label);
+		fclose(f);
+		if (ret < 0) {
+			config_free(cur);
+			return -EBADMSG;
 		}
 	}
 
-	/* label already spoken for by a different anchor is two publishers claiming
-	 * one name, which only the operator can resolve */
-	if (profile_section_scan(existing, p->name, &count))
-		return -EEXIST;
+	/*
+	 * A second section with the same ca_cert would resolve to the same
+	 * profile directory, so the publisher counts as present under any
+	 * label.
+	 */
+	ret = 1;
+	for (int i = 0; i < cur->profile_count && ret == 1; i++)
+		if (strcmp(cur->profiles[i].ca_cert, p->ca_cert) == 0)
+			ret = 0;
+	for (int i = 0; i < cur->profile_count && ret == 1; i++)
+		if (strcmp(cur->profiles[i].name, p->name) == 0)
+			ret = -EEXIST;
+	if (ret == 1 && cur->profile_count >= LOTA_CONFIG_MAX_PROFILES)
+		ret = -E2BIG;
+	config_free(cur);
 
-	if (count >= LOTA_CONFIG_MAX_PROFILES)
-		return -E2BIG;
+	if (ret == 0) {
+		if (existing_len >= out_cap)
+			return -EOVERFLOW;
+		memcpy(out, existing, existing_len + 1);
+		return 0;
+	}
+	if (ret < 0)
+		return ret;
 
-	rendered = profile_section_render(p, section, sizeof(section));
+	if (existing_len >= out_cap)
+		return -EOVERFLOW;
+	memcpy(out, existing, existing_len);
+	rendered = profile_section_render(p, out + existing_len,
+					  out_cap - existing_len);
 	if (rendered < 0)
 		return rendered;
-
-	existing_len = strlen(existing);
-	if (existing_len + (size_t)rendered + 1 > out_cap)
-		return -EOVERFLOW;
-
-	memcpy(out, existing, existing_len);
-	memcpy(out + existing_len, section, (size_t)rendered + 1);
 	return 1;
+}
+
+int config_profile_append_text(const char *existing,
+			       const struct lota_profile *p, char *out,
+			       size_t out_cap)
+{
+	return profile_append_text("(text)", existing, p, out, out_cap);
 }
 
 int config_profile_append(const char *path, const struct lota_profile *p)
@@ -1603,10 +1530,7 @@ int config_profile_append(const char *path, const struct lota_profile *p)
 	if (!path || !p)
 		return -EINVAL;
 
-	/* A file that is not there yet is an empty one:
-	 * the agent ships a config, but a host may have removed it and the verb
-	 * still has to work rather than telling the player to create one.
-	 * The reader reports a missing file as zero bytes, which is the same thing. */
+	/* the reader reports a missing file as zero bytes */
 	existing = calloc(1, LOTA_CONFIG_MAX_FILE + 1);
 	if (!existing)
 		return -ENOMEM;
@@ -1626,33 +1550,52 @@ int config_profile_append(const char *path, const struct lota_profile *p)
 		return -ENOMEM;
 	}
 
-	ret = config_profile_append_text(existing, p, updated, cap);
+	ret = profile_append_text(path, existing, p, updated, cap);
 	free(existing);
 	if (ret <= 0) {
 		free(updated);
 		return ret;
 	}
 
-	/*
-	 * Rename into place so crash mid-write leaves the old config rather than
-	 * half of one:
-	 * the agent reads this file on every start, and a truncated one is host
-	 * that will not come back.
-	 */
 	if (snprintf(tmp_path, sizeof(tmp_path), "%s.new", path) >=
 	    (int)sizeof(tmp_path)) {
 		free(updated);
 		return -ENAMETOOLONG;
 	}
 
-	int tmp_flags = O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC;
+	struct stat live;
+	bool have_live = stat(path, &live) == 0;
+
+	if (!have_live && errno != ENOENT) {
+		ret = -errno;
+		free(updated);
+		return ret;
+	}
+	if (unlink(tmp_path) < 0 && errno != ENOENT) {
+		ret = -errno;
+		free(updated);
+		return ret;
+	}
+
+	int tmp_flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
 #ifdef O_NOFOLLOW
 	tmp_flags |= O_NOFOLLOW;
 #endif
 
-	fd = open(tmp_path, tmp_flags, 0644);
+	fd = open(tmp_path, tmp_flags, 0600);
 	if (fd < 0) {
 		ret = -errno;
+		free(updated);
+		return ret;
+	}
+
+	ret = have_live ? fchown(fd, live.st_uid, live.st_gid) : 0;
+	if (ret == 0)
+		ret = fchmod(fd, have_live ? live.st_mode & 07777 : 0644);
+	if (ret < 0) {
+		ret = -errno;
+		close(fd);
+		unlink(tmp_path);
 		free(updated);
 		return ret;
 	}
@@ -1680,14 +1623,6 @@ int config_profile_append(const char *path, const struct lota_profile *p)
 	close(fd);
 	free(updated);
 
-	/*
-	 * Parse the replacement before renaming it into place.
-	 * The field rules cover only what this writer added; the rest of
-	 * the file is copied through as is, and if that no longer parses
-	 * -- a hand edit, a package that half-replaced it -- the host would
-	 * start with no configuration.
-	 * On refusal the live file stays untouched.
-	 */
 	{
 		struct lota_config *readback = config_new();
 		int lret;
@@ -1708,21 +1643,13 @@ int config_profile_append(const char *path, const struct lota_profile *p)
 				"reading the replacement back.\n",
 				path, path);
 			unlink(tmp_path);
-			return -EBADMSG;
+			return -EPROTO;
 		}
 	}
 
 	/*
-	 * Temporary file took its SELinux type from this directory,
-	 * not from the file it is about to replace.
-	 * Where the two differ -- a packaged lota.conf under an unlabelled
-	 * /etc/lota -- the rename would hand the agent a config it may not
-	 * read, and the policy dontaudits that denial, so the host would
-	 * simply not come up.
-	 *
-	 * A destination that refuses the attribute is not a reason to throw
-	 * away a correct config: the writer says so and the operator can
-	 * restorecon.
+	 * The replacement takes the live file's SELinux label; a failure to
+	 * carry it only warns.
 	 */
 	{
 		int lret = lota_copy_xattr(path, tmp_path, "security.selinux");

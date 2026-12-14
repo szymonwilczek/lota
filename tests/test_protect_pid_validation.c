@@ -22,10 +22,10 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "test.h"
 #include "../src/agent/agent.h"
 #include "../src/agent/bpf_loader.h"
 #include "../src/agent/main_utils.h"
@@ -49,32 +49,17 @@ int __wrap_bpf_loader_verify_kernel_runtime_hardening(bool allow_mutable_rootfs)
 	return 0;
 }
 
+/* No socket owner here, so no verdict to drop */
+void ipc_runtime_coverage_forget(void)
+{
+}
+
 /* named by the apply path, which nothing here reaches */
 const char *mode_to_string(int mode)
 {
 	(void)mode;
 	return "monitor";
 }
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-58s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
 
 /*
  * A pid nothing holds. The child is reaped before it is used, so the number
@@ -103,8 +88,6 @@ static void test_probe_accepts_a_live_pid(void)
 		FAIL("the probe refuses a process that is running");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_probe_refuses_a_pid_that_is_gone(void)
@@ -128,8 +111,6 @@ static void test_probe_refuses_a_pid_that_is_gone(void)
 		FAIL("the refusal does not say the process is not there");
 		return;
 	}
-
-	PASS();
 }
 
 /* refusal has to land before anything is spent */
@@ -164,8 +145,6 @@ static void test_validator_refuses_before_the_commitment(void)
 		FAIL("the validator carried on past a pid it cannot protect");
 		return;
 	}
-
-	PASS();
 }
 
 /* and that a policy naming a live process is not refused for its pids */
@@ -191,19 +170,16 @@ static void test_validator_accepts_a_live_pid(void)
 		FAIL("the validator never reached the kernel prerequisites");
 		return;
 	}
-
-	PASS();
 }
 
 int main(void)
 {
-	printf("=== --protect-pid before the boot commitment ===\n\n");
+	test_begin("protect pid validation");
 
 	test_probe_accepts_a_live_pid();
 	test_probe_refuses_a_pid_that_is_gone();
 	test_validator_refuses_before_the_commitment();
 	test_validator_accepts_a_live_pid();
 
-	printf("\n=== %d/%d passed ===\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

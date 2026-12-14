@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Szymon Wilczek
 // LOTA Verifier - SQLite database management
-//
-// Manages database connection, schema migrations, and connection tuning.
-// All SQLite-backed stores share a single database connection for consistency.
-//
-// Schema versioning ensures safe upgrades between verifier releases.
-// Each migration runs in a transaction with automatic rollback on failure.
-//
-// Pre-v1.0: Schema is consolidated into a single migration.
-// Post-v1.0: Append new migrations only. Never modify existing ones.
 
 package store
 
@@ -24,55 +15,16 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
 	sqlite "modernc.org/sqlite"
 )
 
-// sqliteConstraintUnique and sqliteConstraintPrimaryKey are the extended
-// SQLITE_CONSTRAINT result codes for a UNIQUE and a PRIMARY KEY violation.
-// Matching the precise subtypes keeps a future non-uniqueness constraint
-// on the same table from being misreported as a uniqueness violation,
-// and mirrors the Postgres path that checks the precise SQLSTATE.
-const (
-	sqliteConstraintUnique     = 2067
-	sqliteConstraintPrimaryKey = 1555
-)
-
 // rollbackOnErr unwinds a transaction after cause aborted it.
-// It returns cause unless the rollback itself fails, in which case both are wrapped
-// so neither the original failure nor leaked transaction is lost.
+// It returns cause, wrapped with the rollback error when the rollback fails.
 func rollbackOnErr(tx *sql.Tx, cause error) error {
 	if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
 		return fmt.Errorf("%w (rollback failed: %v)", cause, rbErr)
 	}
 	return cause
-}
-
-// pgUniqueViolation is the SQLSTATE for a Postgres unique_violation
-const pgUniqueViolation = "23505"
-
-// isSQLiteUniqueViolationCode reports whether an extended SQLite result code
-// is a UNIQUE or PRIMARY KEY constraint violation.
-func isSQLiteUniqueViolationCode(code int) bool {
-	return code == sqliteConstraintUnique || code == sqliteConstraintPrimaryKey
-}
-
-// isUniqueViolation reports whether err is a unique / primary-key constraint
-// violation from either backend.
-// Global AIK-uniqueness index raises one when a concurrent registration wins
-// the race after a caller's pre-check passed.
-// Callers map it back to ErrAIKAlreadyRegistered so the race surfaces the same
-// typed error as the sequential path.
-func isUniqueViolation(err error) bool {
-	var se *sqlite.Error
-	if errors.As(err, &se) {
-		return isSQLiteUniqueViolationCode(se.Code())
-	}
-	var pe *pgconn.PgError
-	if errors.As(err, &pe) {
-		return pe.Code == pgUniqueViolation
-	}
-	return false
 }
 
 type sqliteConnector struct {
@@ -88,30 +40,19 @@ func (c *sqliteConnector) Driver() driver.Driver {
 	return c.driver
 }
 
-// represents a single schema version upgrade
+// migration is one schema version, applied in its own transaction.
 type migration struct {
 	version     int
 	description string
 	sql         string
 }
 
-// Schema migration history
-// One consolidated schema: verifier creates the database at its final shape.
-// runMigrations stays so post-1.0 change can append entry.
+// migrations lists the schema versions in order. A schema change appends one.
 var migrations = []migration{
 	{
 		version:     1,
-		description: "consolidated schema: clients, baselines, nonces, revocations, bans, audit, attestation log, baseline archive",
+		description: "consolidated schema: baselines, nonces, revocations, bans, audit, attestation log, baseline archive",
 		sql: `
-			CREATE TABLE clients (
-				id          TEXT PRIMARY KEY,
-				aik_der     BLOB NOT NULL,
-				hardware_id BLOB,
-				created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-			);
-
-			CREATE UNIQUE INDEX idx_clients_aik_der_unique ON clients(aik_der);
-
 			CREATE TABLE baselines (
 				client_id                TEXT PRIMARY KEY,
 				pcr14                    BLOB NOT NULL CHECK(length(pcr14) = 32),
@@ -134,7 +75,8 @@ var migrations = []migration{
 				tenant                   TEXT NOT NULL DEFAULT 'default',
 				agent_hash_repin_count   INTEGER DEFAULT 0,
 				last_agent_hash_repin_at TIMESTAMP,
-				kernel_hash              BLOB
+				kernel_hash              BLOB,
+				machine_keys             TEXT
 			);
 
 			CREATE INDEX idx_baselines_tenant ON baselines(tenant);
@@ -180,10 +122,6 @@ var migrations = []migration{
 				tenant    TEXT NOT NULL DEFAULT 'default'
 			);
 
-			CREATE INDEX idx_audit_log_timestamp ON audit_log(timestamp);
-			CREATE INDEX idx_audit_log_target ON audit_log(target_id);
-			CREATE INDEX idx_audit_log_tenant ON audit_log(tenant);
-
 			CREATE TABLE attestation_log (
 				id          INTEGER PRIMARY KEY AUTOINCREMENT,
 				timestamp   TIMESTAMP NOT NULL,
@@ -195,13 +133,22 @@ var migrations = []migration{
 				details     TEXT NOT NULL DEFAULT '',
 				remote_addr TEXT NOT NULL DEFAULT '',
 				tenant      TEXT NOT NULL DEFAULT 'default',
-				kernel_hash TEXT NOT NULL DEFAULT ''
+				kernel_hash TEXT NOT NULL DEFAULT '',
+
+				-- identical trusted rounds extend one row;
+				-- timestamp is its first, last_seen its last
+				last_seen   TIMESTAMP NOT NULL,
+				rounds      INTEGER NOT NULL DEFAULT 1
 			);
 
 			CREATE INDEX idx_attestation_log_timestamp ON attestation_log(timestamp);
 			CREATE INDEX idx_attestation_log_client ON attestation_log(client_id);
 			CREATE INDEX idx_attestation_log_result ON attestation_log(result);
 			CREATE INDEX idx_attestation_log_tenant ON attestation_log(tenant);
+
+			-- newest row per tenant and client, read by every record
+			CREATE INDEX idx_attestation_log_standing
+				ON attestation_log(tenant, client_id, id DESC);
 
 			CREATE TABLE baseline_archive (
 				id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -216,12 +163,16 @@ var migrations = []migration{
 			);
 
 			CREATE INDEX idx_baseline_archive_client ON baseline_archive(client_id);
+
+			CREATE TABLE forced_reanchors (
+				client_id TEXT PRIMARY KEY
+			);
 		`,
 	},
 }
 
-// opens or creates a SQLite database at the given path
-// Applies pending schema migrations automatically.
+// OpenDB opens or creates the SQLite database at path and applies the
+// pending migrations.
 func OpenDB(path string) (*sql.DB, error) {
 	pragmas := []string{
 		"PRAGMA journal_mode=WAL",   // write-ahead logging for concurrent reads
@@ -254,7 +205,6 @@ func OpenDB(path string) (*sql.DB, error) {
 
 	db := sql.OpenDB(&sqliteConnector{driver: sqliteDriver, dsn: path})
 
-	// verify connectivity
 	if err := db.Ping(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("database ping failed: %w", err)
@@ -272,7 +222,8 @@ func OpenDB(path string) (*sql.DB, error) {
 	return db, nil
 }
 
-// applies pending schema migrations inside transactions
+// runMigrations applies the pending migrations, then checks the schema
+// identity.
 func runMigrations(db *sql.DB) error {
 	_, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS schema_version (
@@ -426,7 +377,7 @@ func sqliteTableNames(db *sql.DB) ([]string, error) {
 	return names, rows.Err()
 }
 
-// returns the current database schema version
+// SchemaVersion returns the highest applied migration version.
 func SchemaVersion(db *sql.DB) (int, error) {
 	var version int
 	err := db.QueryRow("SELECT COALESCE(MAX(version), 0) FROM schema_version").Scan(&version)

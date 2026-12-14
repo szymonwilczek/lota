@@ -10,9 +10,13 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -84,6 +88,15 @@ func newSignedHeartbeat(t *testing.T, key *rsa.PrivateKey,
 	mutate func(h *lachHeader),
 ) []byte {
 	t.Helper()
+	return newSignedHeartbeatPIDs(t, key, mutate, 0)
+}
+
+// newSignedHeartbeatPIDs signs a heartbeat whose token lists pidCount
+// protected PIDs.
+func newSignedHeartbeatPIDs(t *testing.T, key *rsa.PrivateKey,
+	mutate func(h *lachHeader), pidCount int,
+) []byte {
+	t.Helper()
 
 	hdr := &lachHeader{
 		magic:         lachMagic,
@@ -94,7 +107,7 @@ func newSignedHeartbeat(t *testing.T, key *rsa.PrivateKey,
 		lotaFlags:     0x07,
 		timestamp:     uint64(time.Now().Unix()),
 		gameIDHash:    computeGameBindingHash(testGameID, testAnticheatExeDigest),
-		domainVersion: domainVersionV2,
+		domainVersion: domainVersion,
 		runtimeMeas:   testRuntimeMeasure,
 	}
 	if mutate != nil {
@@ -105,7 +118,13 @@ func newSignedHeartbeat(t *testing.T, key *rsa.PrivateKey,
 	validUntil := uint64(time.Now().Add(5 * time.Minute).Unix())
 	pcrMask := uint32(0x4001)
 	policyDigest := [32]byte{0xA1, 0xB2, 0xC3}
-	runtimeDigest := verifysdk.ComputeRuntimeProtectDigest(nil)
+	var pids []uint32
+	var digests [][32]byte
+	for i := range pidCount {
+		pids = append(pids, uint32(4242+i))
+		digests = append(digests, [32]byte{0x5A, byte(i)})
+	}
+	runtimeDigest := verifysdk.ComputeRuntimeProtectDigest(pids, digests)
 
 	pcrDigest := make([]byte, 32)
 	for i := range pcrDigest {
@@ -113,7 +132,8 @@ func newSignedHeartbeat(t *testing.T, key *rsa.PrivateKey,
 	}
 
 	expectedTPMNonce := verifysdk.ComputeTokenQuoteNonce(validUntil,
-		hdr.lotaFlags, pcrMask, heartbeatNonce, policyDigest, runtimeDigest, 0)
+		hdr.lotaFlags, pcrMask, heartbeatNonce, policyDigest,
+		runtimeDigest, 0)
 
 	attest := buildFakeTPMSAttest(expectedTPMNonce[:], pcrMask, pcrDigest)
 	hash := sha256.Sum256(attest)
@@ -124,7 +144,7 @@ func newSignedHeartbeat(t *testing.T, key *rsa.PrivateKey,
 
 	token, err := verifysdk.SerializeToken(validUntil, hdr.lotaFlags,
 		heartbeatNonce, 0x0014, 0x000B, pcrMask, policyDigest, runtimeDigest,
-		nil, attest, sig)
+		0, pids, digests, attest, sig)
 	if err != nil {
 		t.Fatalf("serialize: %v", err)
 	}
@@ -204,6 +224,24 @@ func TestHeartbeat_TrustedPath(t *testing.T) {
 	}
 }
 
+func TestHeartbeat_FullProtectedSetIsTrusted(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa: %v", err)
+	}
+	s := newTestServer(t, key)
+	pkt := newSignedHeartbeatPIDs(t, key, nil, verifysdk.MaxProtectPIDs)
+
+	w := postHeartbeat(s, pkt)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	resp := decodeVerdict(t, w)
+	if resp.State != verdictTrusted {
+		t.Fatalf("state=%s reason=%s", resp.State, resp.Reason)
+	}
+}
+
 func TestHeartbeat_UntrustedOnSignatureFromOtherKey(t *testing.T) {
 	serverKey, _ := rsa.GenerateKey(rand.Reader, 2048)
 	attackerKey, _ := rsa.GenerateKey(rand.Reader, 2048)
@@ -274,12 +312,8 @@ func TestHeartbeat_UntrustedOnFlagMismatch(t *testing.T) {
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
 	s := newTestServer(t, key)
 	pkt := newSignedHeartbeat(t, key, nil)
-	// rewrite header flags so they differ from the signed token, but keep
-	// the rest of the nonce-bound fields intact. Verification of the token
-	// itself succeeds (the producer used the original flags for the
-	// nonce binding too, so flipping the header alone changes nothing
-	// in the signed payload); the demo server then catches the
-	// mismatch in its post-verify guard.
+	// the heartbeat nonce does not cover the header flags, so the token
+	// still verifies and the post-verify guard catches the mismatch
 	hdr, _, err := parseHeartbeat(pkt)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
@@ -288,8 +322,54 @@ func TestHeartbeat_UntrustedOnFlagMismatch(t *testing.T) {
 	binary.LittleEndian.PutUint32(pkt[28:32], hdr.lotaFlags)
 
 	resp := decodeVerdict(t, postHeartbeat(s, pkt))
-	if resp.State != verdictUntrust {
+	if resp.State != verdictUntrust ||
+		resp.Reason != "header flags do not match signed token" {
 		t.Fatalf("state=%s reason=%s", resp.State, resp.Reason)
+	}
+}
+
+// stdoutOf returns what f prints with logf.
+func stdoutOf(t *testing.T, f func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	saved := os.Stdout
+	os.Stdout = w
+	f()
+	os.Stdout = saved
+	w.Close()
+	var out bytes.Buffer
+	_, _ = out.ReadFrom(r)
+	r.Close()
+	return out.String()
+}
+
+func TestHeartbeat_LogsTheReasonItAnswers(t *testing.T) {
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	for _, tc := range []struct {
+		name  string
+		setup func(s *demoServer, pkt []byte)
+	}{
+		{"no AIK", func(s *demoServer, _ []byte) { s.aik = nil }},
+		{"flag mismatch", func(_ *demoServer, pkt []byte) {
+			pkt[28] ^= 0x01
+		}},
+	} {
+		s := newTestServer(t, key)
+		pkt := newSignedHeartbeat(t, key, nil)
+		tc.setup(s, pkt)
+
+		var resp heartbeatResponse
+		log := stdoutOf(t, func() {
+			resp = decodeVerdict(t, postHeartbeat(s, pkt))
+		})
+		want := "reason=" + strconv.Quote(resp.Reason)
+		if resp.Reason == "" || !strings.Contains(log, want) {
+			t.Fatalf("%s: answered %q, logged %q",
+				tc.name, resp.Reason, log)
+		}
 	}
 }
 
@@ -347,6 +427,35 @@ func TestHeartbeat_UntrustedOnReplay(t *testing.T) {
 	replay := decodeVerdict(t, postHeartbeat(s, first))
 	if replay.State != verdictUntrust {
 		t.Fatalf("replay state=%s reason=%s", replay.State, replay.Reason)
+	}
+}
+
+func TestCheckFreshness_ClockSkew(t *testing.T) {
+	cases := []struct {
+		name   string
+		offset int64
+		reason string
+	}{
+		{"ahead within skew", 30, ""},
+		{"ahead past skew", 61, "timestamp in the future"},
+		{"past the age window", -(5*60 + 1), "heartbeat too old"},
+		{"within the age window", -(5*60 - 5), ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t, nil)
+			at := time.Now().Unix() + tc.offset
+			hdr := &lachHeader{
+				sequence: 1,
+				// #nosec G115 -- the test clock is after 1970
+				timestamp: uint64(at),
+			}
+			reason, ok := s.checkFreshness(hdr)
+			if ok != (tc.reason == "") || reason != tc.reason {
+				t.Fatalf("got (%q, %v), want reason %q",
+					reason, ok, tc.reason)
+			}
+		})
 	}
 }
 
@@ -515,5 +624,121 @@ func TestState_TrustedCarriesNoReason(t *testing.T) {
 	}
 	if st.Reason != "" {
 		t.Fatalf("reason = %q, want none on a trusted session", st.Reason)
+	}
+}
+
+/* two verdicts in one second share updated_at_unix, not verdict_seq */
+func TestState_VerdictSeqCountsEveryVerdict(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa: %v", err)
+	}
+	s := newTestServer(t, key)
+	game := s.games[testGameID]
+	hash := hex.EncodeToString(game.gameIDHash[:])
+
+	state := func() stateResponse {
+		url := "/state?game_id=" + testGameID
+		r := httptest.NewRequest(http.MethodGet, url, nil)
+		w := httptest.NewRecorder()
+		s.handleState(w, r)
+		var st stateResponse
+		if err := json.NewDecoder(w.Body).Decode(&st); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return st
+	}
+
+	s.recordVerdict("", hash, verdictUntrust, "", "first", &lachHeader{})
+	first := state()
+	s.recordVerdict("", hash, verdictUntrust, "", "second", &lachHeader{})
+	second := state()
+
+	if first.VerdictSeq == 0 || second.VerdictSeq != first.VerdictSeq+1 {
+		t.Fatalf("verdict_seq = %d then %d, want n then n+1",
+			first.VerdictSeq, second.VerdictSeq)
+	}
+}
+
+func gameState(t *testing.T, s *demoServer) stateResponse {
+	t.Helper()
+	url := "/state?game_id=" + testGameID
+	r := httptest.NewRequest(http.MethodGet, url, nil)
+	w := httptest.NewRecorder()
+	s.handleState(w, r)
+	var st stateResponse
+	if err := json.NewDecoder(w.Body).Decode(&st); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	return st
+}
+
+/* only a packet that proved something changes /state or a session */
+func TestHeartbeat_UnverifiedPacketLeavesNoState(t *testing.T) {
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	other, _ := rsa.GenerateKey(rand.Reader, 2048)
+	s := newTestServer(t, key)
+
+	for i := range 2 {
+		pkt := newSignedHeartbeat(t, other, func(h *lachHeader) {
+			h.sessionID[0] = byte(0xA0 + i)
+		})
+		r := decodeVerdict(t, postHeartbeat(s, pkt))
+		if r.State != verdictUntrust {
+			t.Fatalf("junk token: state=%s", r.State)
+		}
+	}
+	unknown := newSignedHeartbeat(t, key, func(h *lachHeader) {
+		h.gameIDHash = computeGameBindingHash("other-game",
+			testAnticheatExeDigest)
+	})
+	_ = decodeVerdict(t, postHeartbeat(s, unknown))
+	stale := newSignedHeartbeat(t, other, func(h *lachHeader) {
+		h.timestamp = uint64(time.Now().Unix()) + 120
+	})
+	_ = decodeVerdict(t, postHeartbeat(s, stale))
+
+	if st := gameState(t, s); st.State != "PENDING" {
+		t.Fatalf("/state = %s after unverified packets", st.State)
+	}
+	if len(s.verdict) != 0 || len(s.sessions) != 0 {
+		t.Fatalf("verdicts %d, sessions %d, want none",
+			len(s.verdict), len(s.sessions))
+	}
+}
+
+func TestHeartbeat_FailedTokenKeepsSessionSequence(t *testing.T) {
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	other, _ := rsa.GenerateKey(rand.Reader, 2048)
+	s := newTestServer(t, key)
+	post := func(pkt []byte) heartbeatResponse {
+		return decodeVerdict(t, postHeartbeat(s, pkt))
+	}
+
+	first := newSignedHeartbeat(t, key, nil)
+	if r := post(first); r.State != verdictTrusted {
+		t.Fatalf("first: state=%s reason=%s", r.State, r.Reason)
+	}
+	forged := newSignedHeartbeat(t, other, func(h *lachHeader) {
+		h.sequence = math.MaxUint32
+	})
+	if r := post(forged); r.State != verdictUntrust {
+		t.Fatalf("forged: state=%s", r.State)
+	}
+	if st := gameState(t, s); st.State != verdictUntrust {
+		t.Fatalf("/state = %s after a failed token", st.State)
+	}
+	for _, st := range s.sessions {
+		if st.lastSeq != 1 {
+			t.Fatalf("lastSeq = %d after a failed token, want 1",
+				st.lastSeq)
+		}
+	}
+
+	next := newSignedHeartbeat(t, key, func(h *lachHeader) {
+		h.sequence = 2
+	})
+	if r := post(next); r.State != verdictTrusted {
+		t.Fatalf("next: state=%s reason=%s", r.State, r.Reason)
 	}
 }

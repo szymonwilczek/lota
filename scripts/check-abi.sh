@@ -10,8 +10,8 @@
 # of the types those headers declare.
 #
 # This gate compares all of it against the baseline checked in under packaging/abi/
-# and fails when they drift, so widening or breaking the surface is deliberate edit
-# to that baseline rather than side effect of making a helper non-static.
+# and fails when they drift, so widening or breaking the surface takes a deliberate
+# edit to that baseline.
 #
 # It then stages a prefix holding exactly what the packages install and builds
 # against it the way an integrator does: each public header on its own,
@@ -311,7 +311,7 @@ layout_dump() {
 
     printf '# Layout of the public types, as the compiler reports it.\n'
     printf '# Regenerate with `make abi-baseline`; the diff is the review signal.\n'
-    printf '# See Documentation/contributor/development/api-stability.rst\n'
+    printf '# See Documentation/userspace-api/stability.rst\n'
     "$work/dump"
     local rc=$?
     rm -rf "$work"
@@ -381,7 +381,9 @@ for lib in "${LIBRARIES[@]}"; do
     [[ -f "$BUILD_DIR/$lib.so.$ABI_VERSION" ]] || continue
     cp "$BUILD_DIR/$lib.so.$ABI_VERSION" "$PREFIX/lib64/"
     ln -sf "$lib.so.$ABI_VERSION" "$PREFIX/lib64/$lib.so.$ABI_MAJOR"
-    ln -sf "$lib.so.$ABI_VERSION" "$PREFIX/lib64/$lib.so"
+    # as installed: nothing links the hook, so it has no linker name
+    [[ $lib == liblota_wine_hook ]] ||
+	ln -sf "$lib.so.$ABI_VERSION" "$PREFIX/lib64/$lib.so"
 done
 
 for header in "${PUBLIC_HEADERS[@]}"; do
@@ -406,12 +408,13 @@ declare -A PC_NAME=(
 )
 
 # One trivially callable function per library,
-# so the link is real and not dropped by --as-needed
+# so the link is real and not dropped by --as-needed;
+# the hook declares none, so its header alone is compiled
 declare -A PC_PROBE=(
     [liblotagaming]='lota_gaming.h|(void)lota_sdk_version();'
     [liblotaserver]='lota_server.h|(void)lota_server_sdk_version();'
     [liblota_anticheat]='lota_anticheat.h|(void)lota_ac_state_str(0);'
-    [liblota_wine_hook]='lota_wine_hook.h|(void)lota_hook_active();'
+    [liblota_wine_hook]='lota_wine_hook.h|(void)LOTA_HOOK_STATUS_FILE;'
 )
 
 packaged_pkgconfig() {
@@ -461,7 +464,7 @@ fi
 
 if [[ $FAILURES -gt 0 ]]; then
     printf 'ABI: %d problem(s); see %s\n' "$FAILURES" \
-	   "Documentation/contributor/development/api-stability.rst" >&2
+	   "Documentation/userspace-api/stability.rst" >&2
     exit 1
 fi
 

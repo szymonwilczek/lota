@@ -6,28 +6,29 @@ package verify
 
 import (
 	"crypto/sha256"
+	"strings"
 	"testing"
 
 	"github.com/szymonwilczek/lota/verifier/types"
 )
 
 func secureBootEntry(value []byte) EventLogEntry {
-	return EventLogEntry{
-		PCRIndex:  7,
-		EventType: EvEFIVariableDriverConfig,
-		EventData: encodeUEFIVariableData(efiGlobalVariableGUID, "SecureBoot", value),
-	}
+	return measuredEntry(7, EvEFIVariableDriverConfig,
+		encodeUEFIVariableData(efiGlobalVariableGUID, "SecureBoot", value))
+}
+
+func separatorEntry() EventLogEntry {
+	return measuredEntry(7, EvSeparator, []byte{0, 0, 0, 0})
 }
 
 func TestExtractSecureBootState_Enabled(t *testing.T) {
 	t.Log("TEST: SecureBoot variable 0x01 reports enabled")
 
 	parsed := &ParsedEventLog{Entries: []EventLogEntry{
-		{
-			PCRIndex: 7, EventType: EvEFIVariableDriverConfig,
-			EventData: encodeUEFIVariableData(efiGlobalVariableGUID, "PK", []byte{0xaa}),
-		},
+		measuredEntry(7, EvEFIVariableDriverConfig,
+			encodeUEFIVariableData(efiGlobalVariableGUID, "PK", []byte{0xaa})),
 		secureBootEntry([]byte{0x01}),
+		separatorEntry(),
 	}}
 	st, err := ExtractSecureBootState(parsed)
 	if err != nil {
@@ -41,7 +42,9 @@ func TestExtractSecureBootState_Enabled(t *testing.T) {
 func TestExtractSecureBootState_Disabled(t *testing.T) {
 	t.Log("TEST: SecureBoot variable 0x00 reports disabled")
 
-	parsed := &ParsedEventLog{Entries: []EventLogEntry{secureBootEntry([]byte{0x00})}}
+	parsed := &ParsedEventLog{Entries: []EventLogEntry{
+		secureBootEntry([]byte{0x00}), separatorEntry(),
+	}}
 	st, err := ExtractSecureBootState(parsed)
 	if err != nil {
 		t.Fatalf("extract failed: %v", err)
@@ -60,7 +63,7 @@ func TestExtractSecureBootState_Missing(t *testing.T) {
 			PCRIndex: 7, EventType: EvEFIVariableDriverConfig,
 			EventData: encodeUEFIVariableData(otherGUID, "SecureBoot", []byte{0x01}),
 		},
-		{PCRIndex: 7, EventType: EvSeparator, EventData: []byte{0, 0, 0, 0}},
+		separatorEntry(),
 	}}
 	st, err := ExtractSecureBootState(parsed)
 	if err != nil {
@@ -77,6 +80,7 @@ func TestExtractSecureBootState_Conflicting(t *testing.T) {
 	parsed := &ParsedEventLog{Entries: []EventLogEntry{
 		secureBootEntry([]byte{0x01}),
 		secureBootEntry([]byte{0x00}),
+		separatorEntry(),
 	}}
 	if _, err := ExtractSecureBootState(parsed); err == nil {
 		t.Error("conflicting measurements not rejected")
@@ -87,7 +91,8 @@ func TestExtractSecureBootState_MalformedVariable(t *testing.T) {
 	t.Log("TEST: Malformed PCR 7 variable event fails closed")
 
 	parsed := &ParsedEventLog{Entries: []EventLogEntry{
-		{PCRIndex: 7, EventType: EvEFIVariableDriverConfig, EventData: []byte{0x01, 0x02}},
+		measuredEntry(7, EvEFIVariableDriverConfig, []byte{0x01, 0x02}),
+		separatorEntry(),
 	}}
 	if _, err := ExtractSecureBootState(parsed); err == nil {
 		t.Error("malformed variable event not rejected")
@@ -97,7 +102,9 @@ func TestExtractSecureBootState_MalformedVariable(t *testing.T) {
 func TestExtractSecureBootState_OversizeValue(t *testing.T) {
 	t.Log("TEST: SecureBoot variable with unexpected size fails closed")
 
-	parsed := &ParsedEventLog{Entries: []EventLogEntry{secureBootEntry([]byte{0x01, 0x00})}}
+	parsed := &ParsedEventLog{Entries: []EventLogEntry{
+		secureBootEntry([]byte{0x01, 0x00}), separatorEntry(),
+	}}
 	if _, err := ExtractSecureBootState(parsed); err == nil {
 		t.Error("oversize SecureBoot value not rejected")
 	}
@@ -107,16 +114,10 @@ func TestExtractKernelCmdlines_KernelCmdlineEvent(t *testing.T) {
 	t.Log("TEST: kernel_cmdline EV_IPL event yields the parameter string")
 
 	parsed := &ParsedEventLog{Entries: []EventLogEntry{
-		{
-			PCRIndex: 8, EventType: EvIPL,
-			EventData: []byte("grub_cmd: linux (hd1,gpt2)/vmlinuz root=UUID=abc ro quiet\x00"),
-		},
-		{
-			PCRIndex: 8, EventType: EvIPL,
-			EventData: []byte("kernel_cmdline: (hd1,gpt2)/vmlinuz root=UUID=abc ro quiet\x00"),
-		},
+		grubEntry(8, "grub_cmd: linux (hd1,gpt2)/vmlinuz root=UUID=abc ro quiet"),
+		grubEntry(8, "kernel_cmdline: (hd1,gpt2)/vmlinuz root=UUID=abc ro quiet"),
 	}}
-	got := ExtractKernelCmdlines(parsed)
+	got, _ := ExtractKernelCmdlines(parsed)
 	if len(got) != 1 || got[0] != "root=UUID=abc ro quiet" {
 		t.Errorf("unexpected cmdlines: %q", got)
 	}
@@ -126,16 +127,10 @@ func TestExtractKernelCmdlines_GrubCmdFallback(t *testing.T) {
 	t.Log("TEST: grub_cmd linux event is the fallback source")
 
 	parsed := &ParsedEventLog{Entries: []EventLogEntry{
-		{
-			PCRIndex: 8, EventType: EvIPL,
-			EventData: []byte("grub_cmd: set root=hd1\x00"),
-		},
-		{
-			PCRIndex: 8, EventType: EvIPL,
-			EventData: []byte("grub_cmd: linuxefi /vmlinuz root=UUID=abc ro\x00"),
-		},
+		grubEntry(8, "grub_cmd: set root=hd1"),
+		grubEntry(8, "grub_cmd: linuxefi /vmlinuz root=UUID=abc ro"),
 	}}
-	got := ExtractKernelCmdlines(parsed)
+	got, _ := ExtractKernelCmdlines(parsed)
 	if len(got) != 1 || got[0] != "root=UUID=abc ro" {
 		t.Errorf("unexpected cmdlines: %q", got)
 	}
@@ -145,12 +140,9 @@ func TestExtractKernelCmdlines_IgnoresOtherPCRs(t *testing.T) {
 	t.Log("TEST: EV_IPL events outside PCR 8 are ignored")
 
 	parsed := &ParsedEventLog{Entries: []EventLogEntry{
-		{
-			PCRIndex: 9, EventType: EvIPL,
-			EventData: []byte("kernel_cmdline: /vmlinuz init=/bin/sh\x00"),
-		},
+		grubEntry(9, "kernel_cmdline: /vmlinuz init=/bin/sh"),
 	}}
-	if got := ExtractKernelCmdlines(parsed); len(got) != 0 {
+	if got, _ := ExtractKernelCmdlines(parsed); len(got) != 0 {
 		t.Errorf("unexpected cmdlines: %q", got)
 	}
 }
@@ -159,9 +151,9 @@ func TestExtractKernelCmdlines_EmptyParams(t *testing.T) {
 	t.Log("TEST: cmdline with only the image path yields an empty string")
 
 	parsed := &ParsedEventLog{Entries: []EventLogEntry{
-		{PCRIndex: 8, EventType: EvIPL, EventData: []byte("kernel_cmdline: /vmlinuz\x00")},
+		grubEntry(8, "kernel_cmdline: /vmlinuz"),
 	}}
-	got := ExtractKernelCmdlines(parsed)
+	got, _ := ExtractKernelCmdlines(parsed)
 	if len(got) != 1 || got[0] != "" {
 		t.Errorf("unexpected cmdlines: %q", got)
 	}
@@ -171,10 +163,10 @@ func TestExtractKernelCmdlines_MultipleKernelCmdlines(t *testing.T) {
 	t.Log("TEST: every measured kernel_cmdline event is returned")
 
 	parsed := &ParsedEventLog{Entries: []EventLogEntry{
-		{PCRIndex: 8, EventType: EvIPL, EventData: []byte("kernel_cmdline: /vmlinuz ro quiet\x00")},
-		{PCRIndex: 8, EventType: EvIPL, EventData: []byte("kernel_cmdline: /vmlinuz ro init=/bin/sh\x00")},
+		grubEntry(8, "kernel_cmdline: /vmlinuz ro quiet"),
+		grubEntry(8, "kernel_cmdline: /vmlinuz ro init=/bin/sh"),
 	}}
-	got := ExtractKernelCmdlines(parsed)
+	got, _ := ExtractKernelCmdlines(parsed)
 	if len(got) != 2 {
 		t.Fatalf("want 2 cmdlines, got %q", got)
 	}
@@ -296,6 +288,18 @@ func measuredSecureBootEntry(value byte) EventLogEntry {
 		encodeUEFIVariableData(efiGlobalVariableGUID, "SecureBoot", []byte{value}))
 }
 
+// GRUB form: digest over the text after "label: ", without the NUL
+func grubEntry(pcr uint32, text string) EventLogEntry {
+	_, rest, _ := strings.Cut(text, ": ")
+	d := sha256.Sum256([]byte(rest))
+	return EventLogEntry{
+		PCRIndex:  pcr,
+		EventType: EvIPL,
+		Digests:   map[uint16][]byte{AlgSHA256: d[:]},
+		EventData: []byte(text + "\x00"),
+	}
+}
+
 func measuredCmdlineEntry(cmdline string) EventLogEntry {
 	return measuredEntry(8, EvIPL, []byte("kernel_cmdline: /vmlinuz "+cmdline+"\x00"))
 }
@@ -320,13 +324,13 @@ func verifyWithPolicy(t *testing.T, policy *PCRPolicy, report *types.Attestation
 	if err := v.AddPolicy(policy); err != nil {
 		t.Fatalf("AddPolicy failed: %v", err)
 	}
-	return v.VerifyReportWithFacts(report, facts)
+	return v.VerifyReportForTenant(report, "", facts)
 }
 
 func TestSecureBootGate_EnabledPasses(t *testing.T) {
 	t.Log("SECURITY TEST: event-log Secure Boot enabled passes the gate")
 
-	report := reportForEntries(t, []EventLogEntry{measuredSecureBootEntry(0x01)}, 1<<7)
+	report := reportForEntries(t, []EventLogEntry{measuredSecureBootEntry(0x01), separatorEntry()}, 1<<7)
 	if err := verifyWithPolicy(t, secureBootPolicy(), report, false); err != nil {
 		t.Errorf("enabled Secure Boot rejected: %v", err)
 	}
@@ -335,7 +339,7 @@ func TestSecureBootGate_EnabledPasses(t *testing.T) {
 func TestSecureBootGate_DisabledRejected(t *testing.T) {
 	t.Log("SECURITY TEST: event-log Secure Boot disabled is rejected")
 
-	report := reportForEntries(t, []EventLogEntry{measuredSecureBootEntry(0x00)}, 1<<7)
+	report := reportForEntries(t, []EventLogEntry{measuredSecureBootEntry(0x00), separatorEntry()}, 1<<7)
 	if err := verifyWithPolicy(t, secureBootPolicy(), report, false); err == nil {
 		t.Error("disabled Secure Boot not rejected")
 	}
@@ -345,7 +349,7 @@ func TestSecureBootGate_MissingMeasurementRejected(t *testing.T) {
 	t.Log("SECURITY TEST: log without a SecureBoot measurement is rejected")
 
 	report := reportForEntries(t, []EventLogEntry{
-		measuredEntry(7, EvSeparator, []byte{0, 0, 0, 0}),
+		separatorEntry(),
 	}, 1<<7)
 	if err := verifyWithPolicy(t, secureBootPolicy(), report, false); err == nil {
 		t.Error("missing SecureBoot measurement not rejected")
@@ -355,7 +359,7 @@ func TestSecureBootGate_MissingMeasurementRejected(t *testing.T) {
 func TestSecureBootGate_UnquotedPCR7Rejected(t *testing.T) {
 	t.Log("SECURITY TEST: SecureBoot fact without PCR 7 in the quote is untrusted")
 
-	report := reportForEntries(t, []EventLogEntry{measuredSecureBootEntry(0x01)}, 1<<0)
+	report := reportForEntries(t, []EventLogEntry{measuredSecureBootEntry(0x01), separatorEntry()}, 1<<0)
 	if err := verifyWithPolicy(t, secureBootPolicy(), report, false); err == nil {
 		t.Error("unquoted PCR 7 not rejected")
 	}
@@ -365,9 +369,9 @@ func TestSecureBootGate_ForgedEventRejected(t *testing.T) {
 	t.Log("SECURITY TEST: forged SecureBoot event breaks PCR 7 replay")
 
 	// quoted PCRs derived from the honest log (Secure Boot disabled)
-	report := reportForEntries(t, []EventLogEntry{measuredSecureBootEntry(0x00)}, 1<<7)
+	report := reportForEntries(t, []EventLogEntry{measuredSecureBootEntry(0x00), separatorEntry()}, 1<<7)
 	// attacker swaps in a log claiming Secure Boot is enabled
-	report.EventLog = buildTestEventLog([]EventLogEntry{measuredSecureBootEntry(0x01)})
+	report.EventLog = buildTestEventLog([]EventLogEntry{measuredSecureBootEntry(0x01), separatorEntry()})
 
 	if err := verifyWithPolicy(t, secureBootPolicy(), report, false); err == nil {
 		t.Error("forged SecureBoot event not rejected")
@@ -377,7 +381,7 @@ func TestSecureBootGate_ForgedEventRejected(t *testing.T) {
 func TestSecureBootGate_SelfReportedFlagIgnored(t *testing.T) {
 	t.Log("SECURITY TEST: agent-reported FlagSecureBoot cannot satisfy the gate")
 
-	report := reportForEntries(t, []EventLogEntry{measuredSecureBootEntry(0x00)}, 1<<7)
+	report := reportForEntries(t, []EventLogEntry{measuredSecureBootEntry(0x00), separatorEntry()}, 1<<7)
 	report.Header.Flags |= types.FlagSecureBoot
 
 	if err := verifyWithPolicy(t, secureBootPolicy(), report, false); err == nil {
@@ -438,7 +442,7 @@ func TestCmdlineGate_StrippedLogRejected(t *testing.T) {
 	}, 1<<8)
 	// attacker removes every PCR 8 event from the log
 	report.EventLog = buildTestEventLog([]EventLogEntry{
-		measuredEntry(7, EvSeparator, []byte{0, 0, 0, 0}),
+		separatorEntry(),
 	})
 
 	if err := verifyWithPolicy(t, cmdlinePolicy(), report, true); err == nil {
@@ -450,7 +454,7 @@ func TestCmdlineGate_NonGRUBHostSkipped(t *testing.T) {
 	t.Log("TEST: zero quoted PCR 8 with no PCR 8 events skips the cmdline check")
 
 	report := reportForEntries(t, []EventLogEntry{
-		measuredEntry(7, EvSeparator, []byte{0, 0, 0, 0}),
+		separatorEntry(),
 	}, (1<<7)|(1<<8))
 	if err := verifyWithPolicy(t, cmdlinePolicy(), report, true); err != nil {
 		t.Errorf("non-GRUB host rejected: %v", err)
@@ -461,7 +465,7 @@ func TestCmdlineGate_UnquotedPCR8Rejected(t *testing.T) {
 	t.Log("SECURITY TEST: cmdline gate requires PCR 8 in the quote mask")
 
 	report := reportForEntries(t, []EventLogEntry{
-		measuredEntry(7, EvSeparator, []byte{0, 0, 0, 0}),
+		separatorEntry(),
 	}, 1<<7)
 	if err := verifyWithPolicy(t, cmdlinePolicy(), report, true); err == nil {
 		t.Error("missing PCR 8 quote coverage not rejected")
@@ -477,5 +481,108 @@ func TestGetRequiredMask_CmdlinePolicyForcesPCR8(t *testing.T) {
 	plain := &PCRPolicy{Name: "plain"}
 	if mask := plain.GetRequiredMask(); mask&(1<<8) != 0 {
 		t.Errorf("PCR 8 unexpectedly in required mask 0x%08x", mask)
+	}
+}
+
+// replay extends the digest alone, so a log naming SecureBoot=1 over the digest
+// of SecureBoot=0 replays clean and has to be refused on its data
+func TestVerifyEventLog_RejectsVariableDataOffDigest(t *testing.T) {
+	entry := measuredSecureBootEntry(0x00)
+	entry.EventData = encodeUEFIVariableData(efiGlobalVariableGUID, "SecureBoot", []byte{0x01})
+
+	report := reportForEntries(t, []EventLogEntry{entry, separatorEntry()}, 1<<7)
+	if facts, err := VerifyEventLogWithPolicy(report, false); err == nil {
+		t.Fatalf("log with SecureBoot data off its digest accepted: %+v", facts)
+	}
+}
+
+// root can extend PCR 7 after boot and hand over any log that replays to
+// it; the separator closes the firmware's part, whatever the types say
+func TestSecureBootGate_RootExtendsPCR7(t *testing.T) {
+	sbOff := measuredSecureBootEntry(0x00)
+	sbOn := measuredSecureBootEntry(0x01)
+	relabel := func(e EventLogEntry, typ uint32) EventLogEntry {
+		e.EventType = typ
+		return e
+	}
+	hidden := relabel(sbOff, EvEFIAction)
+	hidden.EventData = encodeUEFIVariableData(efiGlobalVariableGUID, "SecureBooX", []byte{0x00})
+	forged := relabel(sbOff, EvEFIAction)
+	forged.EventData = encodeUEFIVariableData(efiGlobalVariableGUID, "SecureBoot", []byte{0x01})
+	fakeOn := relabel(sbOn, EvNoAction)
+
+	tests := []struct {
+		name string
+		log  []EventLogEntry
+	}{
+		{"appended", []EventLogEntry{sbOff, separatorEntry(), sbOn}},
+		{"relabelled and appended",
+			[]EventLogEntry{relabel(sbOff, EvEFIAction), separatorEntry(), sbOn}},
+		{"hidden and appended", []EventLogEntry{hidden, separatorEntry(), sbOn}},
+		{"data off a relabelled digest", []EventLogEntry{forged, separatorEntry(), sbOn}},
+		{"never extended", []EventLogEntry{fakeOn, sbOff, separatorEntry(), sbOn}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			report := reportForEntries(t, tt.log, 1<<7)
+			if err := verifyWithPolicy(t, secureBootPolicy(), report, false); err == nil {
+				t.Error("Secure Boot read on from a host that booted with it off")
+			}
+		})
+	}
+}
+
+func TestExtractSecureBootState_NoSeparator(t *testing.T) {
+	parsed := &ParsedEventLog{Entries: []EventLogEntry{
+		secureBootEntry([]byte{0x01}),
+		measuredEntry(7, EvSeparator, []byte{0xff, 0xff, 0xff, 0xff}),
+	}}
+	st, err := ExtractSecureBootState(parsed)
+	if err != nil || st.Found {
+		t.Errorf("log with no separator: %+v, %v", st, err)
+	}
+}
+
+func TestExtractKernelCmdlines_TextOffDigest(t *testing.T) {
+	forged := grubEntry(8, "kernel_cmdline: /vmlinuz ro init=/bin/sh")
+	forged.EventData = []byte("kernel_cmdline: /vmlinuz ro quiet\x00")
+	parsed := &ParsedEventLog{Entries: []EventLogEntry{forged}}
+
+	got, unbound := ExtractKernelCmdlines(parsed)
+	if len(got) != 0 || unbound != 1 {
+		t.Errorf("forged text read: lines %q, unbound %d", got, unbound)
+	}
+
+	facts := &BootFacts{PCR8Quoted: true, PCR8EventsSeen: true, CmdlineTrusted: true,
+		CmdlineUnbound: unbound}
+	if err := verifyCmdlinePolicy(&PCRPolicy{}, facts); err == nil {
+		t.Error("cmdline policy passed a forged PCR 8 event")
+	}
+}
+
+func TestExtractKernelCmdlines_LabelCannotHide(t *testing.T) {
+	parsed := &ParsedEventLog{Entries: []EventLogEntry{
+		grubEntry(8, "grub_cmd: linux /vmlinuz ro init=/bin/sh"),
+		grubEntry(8, "kernel_cmdline: /vmlinuz ro init=/bin/sh"),
+	}}
+	for i := range parsed.Entries {
+		e := &parsed.Entries[i]
+		_, rest, _ := strings.Cut(string(e.EventData), ": ")
+		e.EventData = []byte("grub_note: " + rest)
+	}
+
+	got, unbound := ExtractKernelCmdlines(parsed)
+	if unbound != 0 || len(got) != 1 || got[0] != "ro init=/bin/sh" {
+		t.Errorf("relabelled lines: %q, unbound %d", got, unbound)
+	}
+}
+
+func TestExtractKernelCmdlines_WholeEventDigest(t *testing.T) {
+	parsed := &ParsedEventLog{Entries: []EventLogEntry{
+		measuredEntry(8, EvIPL, []byte("kernel_cmdline: /vmlinuz ro quiet\x00")),
+	}}
+	got, unbound := ExtractKernelCmdlines(parsed)
+	if unbound != 0 || len(got) != 1 || got[0] != "ro quiet" {
+		t.Errorf("whole-event digest: %q, unbound %d", got, unbound)
 	}
 }

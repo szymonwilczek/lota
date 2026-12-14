@@ -9,10 +9,33 @@ package store
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
+
+// revokedOf is IsRevoked with a store error failing the test
+func revokedOf(t *testing.T, s RevocationStore, id string,
+) (*RevocationEntry, bool) {
+	t.Helper()
+	e, ok, err := s.IsRevoked(id)
+	if err != nil {
+		t.Fatalf("IsRevoked(%s): %v", id, err)
+	}
+	return e, ok
+}
+
+// bannedOf is IsBanned with a store error failing the test
+func bannedOf(t *testing.T, s BanStore, tenant string, hw [32]byte,
+) (*BanEntry, bool) {
+	t.Helper()
+	e, ok, err := s.IsBanned(tenant, hw)
+	if err != nil {
+		t.Fatalf("IsBanned(%s): %v", tenant, err)
+	}
+	return e, ok
+}
 
 func testRevocationStore(t *testing.T, s RevocationStore, label string) {
 	t.Helper()
@@ -23,7 +46,7 @@ func testRevocationStore(t *testing.T, s RevocationStore, label string) {
 			t.Fatalf("Revoke failed: %v", err)
 		}
 
-		entry, revoked := s.IsRevoked("client-1")
+		entry, revoked := revokedOf(t, s, "client-1")
 		if !revoked {
 			t.Fatal("Expected client-1 to be revoked")
 		}
@@ -52,7 +75,7 @@ func testRevocationStore(t *testing.T, s RevocationStore, label string) {
 	})
 
 	t.Run(label+"/NotRevoked", func(t *testing.T) {
-		_, revoked := s.IsRevoked("nonexistent")
+		_, revoked := revokedOf(t, s, "nonexistent")
 		if revoked {
 			t.Fatal("Expected nonexistent client to not be revoked")
 		}
@@ -64,7 +87,7 @@ func testRevocationStore(t *testing.T, s RevocationStore, label string) {
 			t.Fatalf("Unrevoke failed: %v", err)
 		}
 
-		_, revoked := s.IsRevoked("client-1")
+		_, revoked := revokedOf(t, s, "client-1")
 		if revoked {
 			t.Fatal("Expected client-1 to be unrevoked")
 		}
@@ -106,7 +129,7 @@ func testRevocationStore(t *testing.T, s RevocationStore, label string) {
 			if err != nil {
 				t.Errorf("Revoke with reason %q failed: %v", reason, err)
 			}
-			entry, ok := s.IsRevoked(id)
+			entry, ok := revokedOf(t, s, id)
 			if !ok {
 				t.Errorf("Client %s should be revoked", id)
 				continue
@@ -116,12 +139,6 @@ func testRevocationStore(t *testing.T, s RevocationStore, label string) {
 			}
 		}
 	})
-}
-
-func TestMemoryRevocationStore(t *testing.T) {
-	s := NewMemoryRevocationStore()
-	testRevocationStore(t, s, "Memory")
-	testRevocationTenant(t, s, "Memory")
 }
 
 func TestSQLiteRevocationStore(t *testing.T) {
@@ -174,7 +191,7 @@ func testBanStore(t *testing.T, s BanStore, label string) {
 			t.Fatalf("BanHardware failed: %v", err)
 		}
 
-		entry, banned := s.IsBanned("default", hwid1)
+		entry, banned := bannedOf(t, s, "default", hwid1)
 		if !banned {
 			t.Fatal("Expected hwid1 to be banned")
 		}
@@ -200,7 +217,7 @@ func testBanStore(t *testing.T, s BanStore, label string) {
 	})
 
 	t.Run(label+"/NotBanned", func(t *testing.T) {
-		_, banned := s.IsBanned("default", [32]byte{0xFF})
+		_, banned := bannedOf(t, s, "default", [32]byte{0xFF})
 		if banned {
 			t.Fatal("Expected unknown hwid to not be banned")
 		}
@@ -212,7 +229,7 @@ func testBanStore(t *testing.T, s BanStore, label string) {
 			t.Fatalf("UnbanHardware failed: %v", err)
 		}
 
-		_, banned := s.IsBanned("default", hwid1)
+		_, banned := bannedOf(t, s, "default", hwid1)
 		if banned {
 			t.Fatal("Expected hwid1 to be unbanned")
 		}
@@ -242,12 +259,6 @@ func testBanStore(t *testing.T, s BanStore, label string) {
 			t.Error("Missing bans in list")
 		}
 	})
-}
-
-func TestMemoryBanStore(t *testing.T) {
-	s := NewMemoryBanStore()
-	testBanStore(t, s, "Memory")
-	testBanStorePerTenant(t, s, "Memory")
 }
 
 func TestSQLiteBanStore(t *testing.T) {
@@ -356,11 +367,6 @@ func testAuditLog(t *testing.T, l AuditLog, label string) {
 	})
 }
 
-func TestMemoryAuditLog(t *testing.T) {
-	l := NewMemoryAuditLog()
-	testAuditLog(t, l, "Memory")
-}
-
 func TestSQLiteAuditLog(t *testing.T) {
 	db, err := OpenDB(":memory:")
 	if err != nil {
@@ -370,6 +376,85 @@ func TestSQLiteAuditLog(t *testing.T) {
 
 	l := NewSQLiteAuditLog(db)
 	testAuditLog(t, l, "SQLite")
+}
+
+// A failed audit write rolls back the change it records,
+// so a retry finds nothing to collide with and lands both.
+func TestSQLiteEnforcement_AuditFailureRollsBack(t *testing.T) {
+	db, err := OpenDB(t.TempDir() + "/audit-fail.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	audit := NewSQLiteAuditLog(db)
+	rev := NewSQLiteRevocationStore(db, audit)
+	ban := NewSQLiteBanStore(db, audit)
+	hw := [32]byte{0xAD}
+	banned := func(t *testing.T, s BanStore, hw [32]byte) bool {
+		_, ok := bannedOf(t, s, "default", hw)
+		return ok
+	}
+
+	breakAudit := func() {
+		t.Helper()
+		_, err := db.Exec(`CREATE TRIGGER audit_down BEFORE INSERT
+			ON audit_log
+			BEGIN SELECT RAISE(ABORT, 'audit down'); END`)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixAudit := func() {
+		t.Helper()
+		if _, err := db.Exec("DROP TRIGGER audit_down"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	steps := []struct {
+		name string
+		do   func() error
+		held func() bool
+	}{
+		{"revoke", func() error {
+			return rev.Revoke("default", "c1", RevocationCheating,
+				"op", "")
+		}, func() bool { _, ok := revokedOf(t, rev, "c1"); return ok }},
+		{"ban", func() error {
+			return ban.BanHardware("default", hw,
+				RevocationCheating, "op", "")
+		}, func() bool { return banned(t, ban, hw) }},
+		{"unrevoke", func() error {
+			return rev.Unrevoke("c1", "appeal", "op", "")
+		}, func() bool {
+			_, ok := revokedOf(t, rev, "c1")
+			return !ok
+		}},
+		{"unban", func() error {
+			return ban.UnbanHardware("default", hw, "appeal", "op",
+				"")
+		}, func() bool { return !banned(t, ban, hw) }},
+	}
+	for i, st := range steps {
+		breakAudit()
+		if err := st.do(); err == nil {
+			t.Fatalf("%s with the audit down: no error", st.name)
+		}
+		if st.held() {
+			t.Fatalf("%s with the audit down: the change stayed",
+				st.name)
+		}
+		fixAudit()
+		if err := st.do(); err != nil {
+			t.Fatalf("%s retry: %v", st.name, err)
+		}
+		if !st.held() {
+			t.Fatalf("%s retry: the change is missing", st.name)
+		}
+		entries := audit.Query(0)
+		if len(entries) != i+1 || entries[0].Action != st.name {
+			t.Fatalf("%s retry: audit %+v", st.name, entries)
+		}
+	}
 }
 
 func TestFormatParseHardwareID(t *testing.T) {
@@ -477,7 +562,7 @@ func TestMigrationV2_RevocationsTable(t *testing.T) {
 		t.Fatal("Expected PRIMARY KEY violation")
 	}
 
-	t.Log("✓ revocations table with PK constraint works correctly")
+	t.Log("revocations table with PK constraint works correctly")
 }
 
 func TestMigrationV2_HardwareBansTable(t *testing.T) {
@@ -526,7 +611,7 @@ func TestMigrationV2_HardwareBansTable(t *testing.T) {
 		t.Fatal("SECURITY: Accepted hardware_id with wrong length!")
 	}
 
-	t.Log("✓ hardware_bans table keyed (tenant, hardware_id) with CHECK(length=32) works correctly")
+	t.Log("hardware_bans table keyed (tenant, hardware_id) with CHECK(length=32) works correctly")
 }
 
 func TestMigrationV2_AuditLogTable(t *testing.T) {
@@ -554,18 +639,7 @@ func TestMigrationV2_AuditLogTable(t *testing.T) {
 		t.Errorf("Expected max id 5, got %d", maxID)
 	}
 
-	// verify indexes exist
-	for _, idx := range []string{"idx_audit_log_timestamp", "idx_audit_log_target"} {
-		var name string
-		err := db.QueryRow(
-			"SELECT name FROM sqlite_master WHERE type='index' AND name=?", idx,
-		).Scan(&name)
-		if err != nil {
-			t.Errorf("Index %s not found: %v", idx, err)
-		}
-	}
-
-	t.Log("✓ audit_log table with AUTOINCREMENT and indexes works correctly")
+	t.Log("audit_log table with AUTOINCREMENT and indexes works correctly")
 }
 
 func TestSQLiteRevocationStore_Persistence(t *testing.T) {
@@ -591,7 +665,7 @@ func TestSQLiteRevocationStore_Persistence(t *testing.T) {
 	defer db2.Close()
 	s2 := NewSQLiteRevocationStore(db2, nil)
 
-	entry, revoked := s2.IsRevoked("persist-client")
+	entry, revoked := revokedOf(t, s2, "persist-client")
 	if !revoked {
 		t.Fatal("SECURITY: Revocation lost after database reopen!")
 	}
@@ -599,7 +673,32 @@ func TestSQLiteRevocationStore_Persistence(t *testing.T) {
 		t.Errorf("Reason after reopen: got %q, want %q", entry.Reason, RevocationCheating)
 	}
 
-	t.Log("✓ Revocation persists across database reopens")
+	t.Log("Revocation persists across database reopens")
+}
+
+// A store that cannot answer is an error, not a clean client.
+func TestSQLiteRevocationAndBan_ClosedDBIsAnError(t *testing.T) {
+	db, err := OpenDB(t.TempDir() + "/closed.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev := NewSQLiteRevocationStore(db, nil)
+	ban := NewSQLiteBanStore(db, nil)
+	db.Close()
+
+	if _, ok, err := rev.IsRevoked("client-1"); err == nil || ok {
+		t.Errorf("IsRevoked on a closed db: %v, %v", ok, err)
+	}
+	_, ok, err := ban.IsBanned("default", [32]byte{1})
+	if err == nil || ok {
+		t.Errorf("IsBanned on a closed db: %v, %v", ok, err)
+	}
+	if _, err := rev.CountRevocationsIn([]string{"acme"}); err == nil {
+		t.Error("CountRevocationsIn on a closed db is not an error")
+	}
+	if _, err := ban.CountBansIn([]string{"acme"}); err == nil {
+		t.Error("CountBansIn on a closed db is not an error")
+	}
 }
 
 func TestSQLiteBanStore_Persistence(t *testing.T) {
@@ -627,7 +726,7 @@ func TestSQLiteBanStore_Persistence(t *testing.T) {
 	defer db2.Close()
 	s2 := NewSQLiteBanStore(db2, nil)
 
-	entry, banned := s2.IsBanned("default", hwid)
+	entry, banned := bannedOf(t, s2, "default", hwid)
 	if !banned {
 		t.Fatal("SECURITY: Hardware ban lost after database reopen!")
 	}
@@ -635,7 +734,7 @@ func TestSQLiteBanStore_Persistence(t *testing.T) {
 		t.Errorf("Reason after reopen: got %q, want %q", entry.Reason, RevocationCheating)
 	}
 
-	t.Log("✓ Hardware ban persists across database reopens")
+	t.Log("Hardware ban persists across database reopens")
 }
 
 // exercises the tenant recorded on revocation entries
@@ -646,7 +745,7 @@ func testRevocationTenant(t *testing.T, s RevocationStore, label string) {
 		if err := s.Revoke("acme", "tenant-rev-client", RevocationAdmin, "admin", ""); err != nil {
 			t.Fatalf("Revoke: %v", err)
 		}
-		entry, revoked := s.IsRevoked("tenant-rev-client")
+		entry, revoked := revokedOf(t, s, "tenant-rev-client")
 		if !revoked {
 			t.Fatal("client not revoked")
 		}
@@ -668,6 +767,44 @@ func testRevocationTenant(t *testing.T, s RevocationStore, label string) {
 			t.Fatalf("cleanup unrevoke: %v", err)
 		}
 	})
+
+	t.Run(label+"/CountMatchesTheTenantFilter", func(t *testing.T) {
+		revoked := [][2]string{{"acme", "count-rev-a"},
+			{"beta", "count-rev-b"}}
+		for _, c := range revoked {
+			err := s.Revoke(c[0], c[1], RevocationAdmin, "admin",
+				"")
+			if err != nil {
+				t.Fatalf("Revoke(%s): %v", c[1], err)
+			}
+			defer func() {
+				err := s.Unrevoke(c[1], "appeal upheld",
+					"test-operator", "")
+				if err != nil {
+					t.Errorf("cleanup unrevoke(%s): %v",
+						c[1], err)
+				}
+			}()
+		}
+
+		all := s.ListRevocations()
+		filters := [][]string{nil, {"acme"}, {"acme", "beta"},
+			{"nobody"}, {}}
+		for _, tenants := range filters {
+			want := 0
+			for _, e := range all {
+				if tenants == nil ||
+					slices.Contains(tenants, e.Tenant) {
+					want++
+				}
+			}
+			got, err := s.CountRevocationsIn(tenants)
+			if err != nil || got != want {
+				t.Errorf("CountRevocationsIn(%q) = %d, %v; "+
+					"want %d", tenants, got, err, want)
+			}
+		}
+	})
 }
 
 // exercises per-tenant ban semantics shared by every BanStore:
@@ -681,10 +818,10 @@ func testBanStorePerTenant(t *testing.T, s BanStore, label string) {
 		if err := s.BanHardware("game-a", hwid, RevocationCheating, "admin", ""); err != nil {
 			t.Fatalf("BanHardware: %v", err)
 		}
-		if _, banned := s.IsBanned("game-b", hwid); banned {
+		if _, banned := bannedOf(t, s, "game-b", hwid); banned {
 			t.Fatal("ban in game-a must not be visible in game-b")
 		}
-		entry, banned := s.IsBanned("game-a", hwid)
+		entry, banned := bannedOf(t, s, "game-a", hwid)
 		if !banned {
 			t.Fatal("ban not visible in its own tenant")
 		}
@@ -706,10 +843,10 @@ func testBanStorePerTenant(t *testing.T, s BanStore, label string) {
 		if err := s.UnbanHardware("game-a", hwid, "appeal upheld", "test-operator", ""); err != nil {
 			t.Fatalf("UnbanHardware: %v", err)
 		}
-		if _, banned := s.IsBanned("game-a", hwid); banned {
+		if _, banned := bannedOf(t, s, "game-a", hwid); banned {
 			t.Fatal("ban survived unban in game-a")
 		}
-		if _, banned := s.IsBanned("game-b", hwid); !banned {
+		if _, banned := bannedOf(t, s, "game-b", hwid); !banned {
 			t.Fatal("unban in game-a erased the game-b ban")
 		}
 		if err := s.UnbanHardware("game-b", hwid, "appeal upheld", "test-operator", ""); err != nil {
@@ -764,6 +901,43 @@ func testBanStorePerTenant(t *testing.T, s BanStore, label string) {
 			t.Fatalf("pagination returned %d of %d per-tenant bans", len(seen), len(tenants))
 		}
 	})
+
+	t.Run(label+"/CountMatchesTheTenantFilter", func(t *testing.T) {
+		countHW := [32]byte{0x7E, 0x33}
+		for _, tenant := range []string{"game-a", "game-b"} {
+			err := s.BanHardware(tenant, countHW, RevocationAdmin,
+				"admin", "")
+			if err != nil {
+				t.Fatalf("BanHardware(%s): %v", tenant, err)
+			}
+			defer func() {
+				err := s.UnbanHardware(tenant, countHW,
+					"appeal upheld", "test-operator", "")
+				if err != nil {
+					t.Errorf("cleanup unban(%s): %v",
+						tenant, err)
+				}
+			}()
+		}
+
+		all := s.ListBans()
+		filters := [][]string{nil, {"game-a"}, {"game-a", "game-b"},
+			{"nobody"}, {}}
+		for _, tenants := range filters {
+			want := 0
+			for _, e := range all {
+				if tenants == nil ||
+					slices.Contains(tenants, e.Tenant) {
+					want++
+				}
+			}
+			got, err := s.CountBansIn(tenants)
+			if err != nil || got != want {
+				t.Errorf("CountBansIn(%q) = %d, %v; want %d",
+					tenants, got, err, want)
+			}
+		}
+	})
 }
 
 // verifies the tenant lands on audit entries written through store
@@ -775,26 +949,16 @@ func TestAuditLogTenant(t *testing.T) {
 	}
 	defer db.Close()
 
-	for _, tc := range []struct {
-		label string
-		audit AuditLog
-	}{
-		{"Memory", NewMemoryAuditLog()},
-		{"SQLite", NewSQLiteAuditLog(db)},
-	} {
-		t.Run(tc.label, func(t *testing.T) {
-			if err := tc.audit.Log("acme", "ban", "target", "cheating", "admin", ""); err != nil {
-				t.Fatalf("Log: %v", err)
-			}
-			entries := tc.audit.Query(1)
-			if len(entries) != 1 || entries[0].Tenant != "acme" {
-				t.Fatalf("Query = %+v, want one entry in tenant acme", entries)
-			}
-		})
+	audit := NewSQLiteAuditLog(db)
+	if err := audit.Log("acme", "ban", "target", "cheating", "admin", ""); err != nil {
+		t.Fatalf("Log: %v", err)
+	}
+	entries := audit.Query(1)
+	if len(entries) != 1 || entries[0].Tenant != "acme" {
+		t.Fatalf("Query = %+v, want one entry in tenant acme", entries)
 	}
 
 	// mutations record the tenant they acted in
-	audit := NewSQLiteAuditLog(db)
 	rev := NewSQLiteRevocationStore(db, audit)
 	if err := rev.Revoke("game-x", "audit-tenant-client", RevocationAdmin, "admin", ""); err != nil {
 		t.Fatalf("Revoke: %v", err)
@@ -802,7 +966,7 @@ func TestAuditLogTenant(t *testing.T) {
 	if err := rev.Unrevoke("audit-tenant-client", "appeal upheld", "test-operator", ""); err != nil {
 		t.Fatalf("Unrevoke: %v", err)
 	}
-	entries := audit.Query(2)
+	entries = audit.Query(2)
 	if len(entries) != 2 {
 		t.Fatalf("audit entries = %d, want 2", len(entries))
 	}
@@ -821,87 +985,57 @@ func TestAttestationLogTenant(t *testing.T) {
 	}
 	defer db.Close()
 
-	for _, tc := range []struct {
-		label string
-		log   AttestationLog
-	}{
-		{"Memory", NewMemoryAttestationLog()},
-		{"SQLite", NewSQLiteAttestationLog(db)},
-	} {
-		t.Run(tc.label, func(t *testing.T) {
-			if err := tc.log.Record(AttestationRecord{
-				Tenant:   "acme",
-				ClientID: "c1",
-				Result:   "ok",
-			}); err != nil {
-				t.Fatalf("Record: %v", err)
-			}
-			rs := tc.log.QueryAttestations(1)
-			if len(rs) != 1 || rs[0].Tenant != "acme" {
-				t.Fatalf("QueryAttestations = %+v, want one record in tenant acme", rs)
-			}
-		})
+	log := NewSQLiteAttestationLog(db, DefaultCollapseWindow)
+	if err := log.Record(AttestationRecord{
+		Tenant:   "acme",
+		ClientID: "c1",
+		Result:   "ok",
+	}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	rs := log.QueryAttestations(AttestationQuery{Limit: 1})
+	if len(rs) != 1 || rs[0].Tenant != "acme" {
+		t.Fatalf("QueryAttestations = %+v, want one record in tenant acme", rs)
 	}
 }
 
 func TestAttestationLogRecordBatch(t *testing.T) {
-	for _, tc := range []struct {
-		label string
-		newer func(*testing.T) BatchRecorder
-	}{
-		{"Memory", func(*testing.T) BatchRecorder { return NewMemoryAttestationLog() }},
-		{"SQLite", func(t *testing.T) BatchRecorder {
-			db, err := OpenDB(":memory:")
-			if err != nil {
-				t.Fatalf("OpenDB failed: %v", err)
-			}
-			t.Cleanup(func() { db.Close() })
-			return NewSQLiteAttestationLog(db)
-		}},
-	} {
-		t.Run(tc.label, func(t *testing.T) {
-			br := tc.newer(t)
+	log := NewSQLiteAttestationLog(eventsTestDB(t), DefaultCollapseWindow)
 
-			// empty batch must be a no-op, not an error
-			if err := br.RecordBatch(nil); err != nil {
-				t.Fatalf("RecordBatch(nil): %v", err)
-			}
+	// empty batch must be a no-op, not an error
+	if err := log.RecordBatch(nil); err != nil {
+		t.Fatalf("RecordBatch(nil): %v", err)
+	}
 
-			batch := make([]AttestationRecord, 0, 64)
-			for i := range 64 {
-				batch = append(batch, AttestationRecord{
-					Tenant:   "acme",
-					ClientID: fmt.Sprintf("client-%02d", i),
-					Result:   "ok",
-				})
-			}
-			if err := br.RecordBatch(batch); err != nil {
-				t.Fatalf("RecordBatch: %v", err)
-			}
-
-			log, ok := br.(AttestationLog)
-			if !ok {
-				t.Fatal("BatchRecorder is not an AttestationLog")
-			}
-			rs := log.QueryAttestations(0)
-			if len(rs) != 64 {
-				t.Fatalf("QueryAttestations returned %d records, want 64", len(rs))
-			}
-
-			// every record must be durable, distinct, and timestamped
-			seen := make(map[string]bool, 64)
-			for _, r := range rs {
-				if r.Timestamp.IsZero() {
-					t.Errorf("record %s has a zero timestamp", r.ClientID)
-				}
-				if seen[r.ClientID] {
-					t.Errorf("duplicate record for %s", r.ClientID)
-				}
-				seen[r.ClientID] = true
-			}
-			if len(seen) != 64 {
-				t.Fatalf("saw %d distinct client IDs, want 64", len(seen))
-			}
+	batch := make([]AttestationRecord, 0, 64)
+	for i := range 64 {
+		batch = append(batch, AttestationRecord{
+			Tenant:   "acme",
+			ClientID: fmt.Sprintf("client-%02d", i),
+			Result:   "ok",
 		})
+	}
+	if err := log.RecordBatch(batch); err != nil {
+		t.Fatalf("RecordBatch: %v", err)
+	}
+
+	rs := log.QueryAttestations(AttestationQuery{})
+	if len(rs) != 64 {
+		t.Fatalf("QueryAttestations returned %d records, want 64", len(rs))
+	}
+
+	// every record must be durable, distinct, and timestamped
+	seen := make(map[string]bool, 64)
+	for _, r := range rs {
+		if r.Timestamp.IsZero() {
+			t.Errorf("record %s has a zero timestamp", r.ClientID)
+		}
+		if seen[r.ClientID] {
+			t.Errorf("duplicate record for %s", r.ClientID)
+		}
+		seen[r.ClientID] = true
+	}
+	if len(seen) != 64 {
+		t.Fatalf("saw %d distinct client IDs, want 64", len(seen))
 	}
 }

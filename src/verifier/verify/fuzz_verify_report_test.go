@@ -26,15 +26,12 @@ import (
 //   - acceptance yields a validity deadline in the future,
 //   - accept/reject decision is deterministic for a fixed spec
 func FuzzVerifyReport(f *testing.F) {
-	aikStore := newFuzzCertStore(f)
+	aikVerifier := newFuzzCertVerifier(f)
 	cfg := DefaultConfig()
 	cfg.NonceLifetime = time.Hour
-	v := NewVerifier(cfg, aikStore)
+	v := NewVerifier(cfg, aikVerifier)
 	if err := v.AddPolicy(DefaultPolicy()); err != nil {
 		f.Fatalf("AddPolicy: %v", err)
-	}
-	if err := v.SetActivePolicy("default"); err != nil {
-		f.Fatalf("SetActivePolicy: %v", err)
 	}
 
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -58,7 +55,7 @@ func FuzzVerifyReport(f *testing.F) {
 			t.Fatalf("GenerateChallenge: %v", err)
 		}
 		report := buildSignedReport(spec, clientID, ch.Nonce, key)
-		result, err := v.VerifyReport(clientID, report)
+		result, err := v.VerifyReportFrom(clientID, "", report)
 
 		if result == nil {
 			t.Fatalf("VerifyReport returned nil result (err=%v)", err)

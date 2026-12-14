@@ -6,21 +6,28 @@
  */
 
 #include "attest_aggregate.h"
+#include "boot_evidence.h"
 #include "enroll.h"
+#include "hardening.h"
 #include "ipc.h"
 #include "ipc_privilege.h"
 #include "ipc_payload.h"
+#include "measure_report.h"
+#include "standing_answer.h"
 #include "protect_pids.h"
+#include "registry.h"
 #include "status_flags.h"
 #include "terminate_policy.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
 #include <limits.h>
-#include <signal.h>
+#include <poll.h>
 #include <sys/syscall.h>
 #include <openssl/crypto.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +55,11 @@
 #include "../../include/lota_token_quote_nonce.h"
 #include "bpf_loader.h"
 #include "lota_endian.h"
+#include "socket_watch.h"
+
+_Static_assert(MEASURE_REPORT_STATEMENT_MAX >=
+		       MEASURE_REPORT_PREFIX_MAX + LOTA_RT_REASON_MAX,
+	       "a measurement line cuts its reason");
 
 #define MAX_EVENTS 64
 #define MAX_CONNECTED_CLIENTS 2048
@@ -57,20 +69,16 @@
 #define SOCKET_DIR "/run/lota"
 #define LOTA_GROUP_NAME "lota"
 
+#ifndef SO_PEERPIDFD
+#define SO_PEERPIDFD 77
+#endif
+
 /*
- * Events any connected client may subscribe to.
- *
- * STATUS, ATTEST and MODE carry only what GET_STATUS returns to any caller,
- * so pushing them exposes nothing new.
- * PROFILE is left out: it says which titles hold a session with which publisher.
- * Only the attestation loop needs it, and SYNC_ATTEST subscribes it implicitly.
+ * Events any connected client may subscribe to. PROFILE is reserved
+ * to the attestation loop, which SYNC_ATTEST subscribes.
  */
 #define IPC_EVENT_PUBLIC \
 	(LOTA_IPC_EVENT_STATUS | LOTA_IPC_EVENT_ATTEST | LOTA_IPC_EVENT_MODE)
-
-/* Rate limiting: cap privileged PROTECT_PID updates per UID per window */
-#define PROTECT_PID_RATE_LIMIT 60 /* requests */
-#define PROTECT_PID_RATE_WINDOW_SEC 60 /* per minute */
 
 struct uid_rate {
 	uid_t uid;
@@ -79,6 +87,9 @@ struct uid_rate {
 };
 
 #define MAX_RATE_ENTRIES 256
+
+/* how often the status word is refolded while it may move unannounced */
+#define IPC_STATUS_TICK_NS (1000ULL * 1000 * 1000)
 static struct uid_rate token_rate_table[MAX_RATE_ENTRIES];
 static int token_rate_count = 0;
 static uint64_t token_last_table_full_warn_sec = 0;
@@ -88,7 +99,11 @@ static int protect_pid_rate_count = 0;
 static uint64_t protect_pid_last_table_full_warn_sec = 0;
 
 static int u32_cmp(const void *a, const void *b);
-static void runtime_protect_reap_exited(void);
+static void client_attestation_view(const struct ipc_context *ctx,
+				    const struct ipc_client *client,
+				    uint32_t *flags, uint64_t *valid_until);
+static uint32_t runtime_coverage_fold(uint32_t flags);
+static void runtime_protect_catch_up(void);
 static int build_canonical_runtime_pid_list(uint32_t **out_pids,
 					    uint32_t *out_count);
 
@@ -104,8 +119,6 @@ static uint64_t monotonic_now_sec(void)
 	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
 		return (uint64_t)ts.tv_sec;
 
-	/* fallback only if CLOCK_MONOTONIC is unavailable (should not happen)
-	 */
 	return (uint64_t)time(NULL);
 }
 
@@ -124,10 +137,8 @@ static int check_rate_limit(struct uid_rate *table, int *entry_count,
 	    !last_table_full_warn_sec || !name)
 		return -1;
 
-	/* existing entry */
 	for (int i = 0; i < *entry_count; i++) {
 		if (table[i].uid == uid) {
-			/* reset window if expired */
 			if (now < table[i].window_start_sec ||
 			    now - table[i].window_start_sec >=
 				    (uint64_t)window_sec) {
@@ -135,7 +146,6 @@ static int check_rate_limit(struct uid_rate *table, int *entry_count,
 				table[i].window_start_sec = now;
 				return 0;
 			}
-			/* within window: check limit */
 			if (table[i].count >= request_limit)
 				return -1;
 			table[i].count++;
@@ -143,7 +153,6 @@ static int check_rate_limit(struct uid_rate *table, int *entry_count,
 		}
 	}
 
-	/* new entry */
 	if (*entry_count < MAX_RATE_ENTRIES) {
 		table[*entry_count].uid = uid;
 		table[*entry_count].count = 1;
@@ -153,10 +162,9 @@ static int check_rate_limit(struct uid_rate *table, int *entry_count,
 	}
 
 	/*
-	 * Table full: do NOT evict an active UID entry.
-	 * Reuse only an entry whose window has already expired; otherwise
-	 * refuse the request to prevent trivial UID-exhaustion bypass
-	 * (an attacker filling the table to evict legitimate rate state).
+	 * Table full: reuse only an entry whose window has expired.
+	 * Evicting a live one would let a caller fill the table to
+	 * reset a uid's count.
 	 */
 	for (int i = 0; i < *entry_count; i++) {
 		if (now < table[i].window_start_sec ||
@@ -195,17 +203,10 @@ static int check_protect_pid_rate_limit(uid_t uid)
 				"IPC PROTECT_PID");
 }
 
-/*
- * Client connection state
- *
- * recv_buf and send_buf are sized to hold exactly one maximum-size
- * IPC message. The payload_len cap in handle_client_read() ensures
- * untrusted clients cannot trigger allocations beyond these buffers.
- */
+/* recv_buf and send_buf each hold one maximum-size IPC message */
 struct ipc_client {
 	int fd;
 	uid_t peer_uid; /* authenticated peer UID via SO_PEERCRED */
-	gid_t peer_gid; /* authenticated peer GID */
 	pid_t peer_pid; /* authenticated peer PID */
 	uint64_t peer_start_time_ticks; /* /proc/<pid>/stat field 22 */
 	uint8_t recv_buf[LOTA_IPC_REQUEST_SIZE + LOTA_IPC_MAX_PAYLOAD];
@@ -217,41 +218,33 @@ struct ipc_client {
 	uint32_t event_mask; /* LOTA_IPC_EVENT_* subscription mask */
 	bool notify_pending; /* notification queued behind current send */
 	uint32_t pending_events; /* accumulated LOTA_IPC_EVENT_* while busy */
+	uint32_t told_flags; /* status word of the last answer it was pushed */
 	bool shutdown_on_flush; /* trigger graceful daemon stop after reply */
 
-	/*
-	 * Per-session GET_TOKEN budget.
-	 * Fixed window like the per-UID table, but held on the connection,
-	 * so two titles from one user cannot throttle each other.
-	 * It dies with the connection.
-	 */
+	/* per-connection GET_TOKEN budget, a fixed window like the uid table */
 	int token_count;
 	uint64_t token_window_start_sec;
 
 	/*
-	 * The publisher this connection speaks for, set by SET_PROFILE.
-	 * Borrowed from ctx->profiles, which the attestation loop rebuilds
-	 * under a running connection whenever the list is reloaded.
-	 * Not const: binding and unbinding maintain that publisher's session count.
+	 * The publisher set by SET_PROFILE, borrowed from ctx->profiles, which
+	 * a reload replaces. Not const: unbinding maintains its session count.
 	 */
 	struct attest_target *profile;
 
 	/*
-	 * The same publisher, named.
-	 * A title sends SET_PROFILE once, at connect time, so the pointer above
-	 * is the only thing a reload could restore it from -- and that pointer
-	 * is into the list being replaced. The identity outlives the list.
-	 * Empty when this connection named no publisher.
+	 * Its id, from which ipc_set_profiles() binds again when the list is
+	 * replaced. Empty when this connection named no publisher.
 	 */
 	char profile_id[LOTA_PROFILE_ID_LEN];
 
-	/*
-	 * This connection is the agent's own attestation loop, established by
-	 * SYNC_ATTEST it was allowed to send.
-	 * It is subscribed to publisher events so it learns about a session
-	 * the moment one opens, rather than on its next scheduled sync.
-	 */
+	/* an accepted SYNC_ATTEST: this is the agent's attestation loop */
 	bool attest_peer;
+
+	/*
+	 * Last token answer journalled; an unchanged one is not written again.
+	 * Per connection, so a reconnect's refusal is news.
+	 */
+	struct standing_answer token_answer;
 
 	struct ipc_client *next;
 };
@@ -260,11 +253,8 @@ struct ipc_client {
  * Per-session fixed-window budget for GET_TOKEN.
  * Returns 0 if allowed, -1 if rate limited.
  *
- * No table and no eviction, unlike the per-UID limiter:
- * the state lives on the connection, so there is nothing for caller to exhaust
- * and nothing to reclaim.
- * Opening more connections to get more budget is what the per-UID ceiling
- * is there to stop.
+ * The state lives on the connection, so there is no table to exhaust.
+ * The per-UID ceiling bounds a caller that opens more connections.
  */
 static int check_session_token_rate_limit(struct ipc_client *client)
 {
@@ -273,11 +263,7 @@ static int check_session_token_rate_limit(struct ipc_client *client)
 	if (!client)
 		return -1;
 
-	/*
-	 * Backwards clock is treated as new window, matching the per-UID limiter.
-	 * CLOCK_MONOTONIC does not go backwards, so this only covers the fallback
-	 * path in monotonic_now_sec()
-	 */
+	/* CLOCK_MONOTONIC does not go back: covers the fallback clock */
 	if (now < client->token_window_start_sec ||
 	    now - client->token_window_start_sec >=
 		    (uint64_t)TOKEN_RATE_WINDOW_SEC) {
@@ -362,7 +348,6 @@ static int read_pid_exe_path(pid_t pid, char *out, size_t out_len)
 
 	out[n] = '\0';
 
-	/* refuse inaccessible/deleted executable targets */
 	if (strstr(out, " (deleted)") != NULL)
 		return -ENOENT;
 
@@ -508,9 +493,8 @@ _Static_assert(LOTA_IPC_TOKEN_MAX_SIZE <= LOTA_IPC_MAX_PAYLOAD,
 	       "maximum GET_TOKEN payload must fit the IPC parser buffer");
 
 /*
- * Two agent units trade one state entry per configured publisher,
- * and the public IPC header sizes that frame without seeing the configuration
- * parser.
+ * LOTA_IPC_MAX_PROFILES sizes the SYNC_ATTEST frame in the public IPC header,
+ * which does not see the configuration parser.
  */
 _Static_assert(LOTA_IPC_MAX_PROFILES == LOTA_CONFIG_MAX_PROFILES,
 	       "the IPC profile cap must match the configurable profile count");
@@ -520,22 +504,20 @@ _Static_assert(LOTA_IPC_ATTEST_SYNC_RESPONSE_MAX_SIZE <= LOTA_IPC_MAX_PAYLOAD,
 	       "maximum SYNC_ATTEST response must fit the IPC parser buffer");
 
 /*
- * Whether a process is still answering on @path.
+ * Whether a process still answers on @path. A socket file survives an unclean
+ * stop, so only connect() can tell.
  *
- * Stale socket file survives an unclean stop, so its presence says nothing;
- * a connect() that is accepted or queued does.
- * ECONNREFUSED is the leftover, ENOENT is a clean slate, and anything else is
- * treated as occupied because failing to take a socket costs a restart while
- * taking somebody else's costs a title the half of the answer they hold.
+ * Returns 1 when something answers, 0 for a leftover (ECONNREFUSED) or a clean
+ * slate (ENOENT), and -errno when socket() or connect() fails otherwise.
  */
-static bool socket_has_live_listener(const char *path)
+static int socket_has_live_listener(const char *path)
 {
 	struct sockaddr_un addr;
 	int fd, ret;
 
 	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (fd < 0)
-		return false;
+		return -errno;
 
 	memset(&addr, 0, sizeof(addr));
 	addr.sun_family = AF_UNIX;
@@ -544,13 +526,33 @@ static bool socket_has_live_listener(const char *path)
 	ret = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
 	if (ret == 0) {
 		close(fd);
-		return true;
+		return 1;
 	}
 
 	ret = errno;
 	close(fd);
 
-	return ret != ECONNREFUSED && ret != ENOENT;
+	if (ret == ECONNREFUSED || ret == ENOENT)
+		return 0;
+	return -ret;
+}
+
+/*
+ * 0 when @path may be taken; otherwise the reason it is refused.
+ */
+static int socket_path_free(const char *path)
+{
+	int ret = socket_has_live_listener(path);
+
+	if (ret > 0) {
+		lota_err("%s already has a listener; refusing to take it over",
+			 path);
+		return -EADDRINUSE;
+	}
+	if (ret < 0)
+		lota_err("cannot probe %s (%s); refusing to take it over", path,
+			 strerror(-ret));
+	return ret;
 }
 
 static int set_nonblocking(int fd)
@@ -564,9 +566,8 @@ static int set_nonblocking(int fd)
 }
 
 /*
- * Bind a fresh listener at the primary socket path, at startup and again when
- * the file is replaced. The caller decides whether taking the path over is
- * legitimate.
+ * Bind a listener at the primary path, replacing the file there.
+ * The caller decides whether taking the path over is legitimate.
  */
 static int open_primary_listener(int *out_fd)
 {
@@ -630,7 +631,7 @@ err_close:
 
 /*
  * Record the (device, inode) at the socket path. The fd outlives an unlink,
- * so only a changed pair shows that clients now connect somewhere else.
+ * so a changed pair shows that clients connect somewhere else.
  */
 static void record_listen_identity(struct ipc_context *ctx)
 {
@@ -706,7 +707,7 @@ static int ensure_socket_dir(void)
 }
 
 static struct ipc_client *client_create(struct ipc_context *ctx, int fd,
-					uid_t uid, gid_t gid, pid_t pid)
+					uid_t uid, pid_t pid)
 {
 	struct ipc_client *client;
 
@@ -722,7 +723,6 @@ static struct ipc_client *client_create(struct ipc_context *ctx, int fd,
 
 	client->fd = fd;
 	client->peer_uid = uid;
-	client->peer_gid = gid;
 	client->peer_pid = pid;
 
 	if (client_map_insert(ctx, fd, client) < 0) {
@@ -748,11 +748,7 @@ static void client_destroy(struct ipc_context *ctx, struct ipc_client *client)
 
 	client_map_remove(ctx, client->fd);
 
-	/*
-	 * session ends when its connection does -- which is the right lifetime
-	 * whether the title exited cleanly or was killed, and is why session-gated
-	 * reporting needs nothing from the title to stop
-	 */
+	/* a session lasts as long as its connection */
 	if (client->profile) {
 		if (client->profile->sessions > 0)
 			client->profile->sessions--;
@@ -816,11 +812,7 @@ static int ipc_client_is_privileged(struct ipc_context *ctx,
 						    &current_ticks) >= 0 &&
 			  current_ticks == client->peer_start_time_ticks;
 
-	/*
-	 * Settle the cheap checks before measuring the peer's executable:
-	 * that reads /proc and hashes a file, and a caller the uid check
-	 * already refused must not be able to make the agent do it.
-	 */
+	/* cheap checks first: a refused caller must not cost a file hash */
 	if (!ipc_privilege_granted(client->peer_uid == geteuid(),
 				   pid_identity_ok, 0, true))
 		return 0;
@@ -833,30 +825,11 @@ static int ipc_client_is_privileged(struct ipc_context *ctx,
 }
 
 /*
- * SYNC_ATTEST comes from the agent's other unit, not from a title.
+ * SYNC_ATTEST writes the verdicts titles read, and group lota reaches this
+ * socket. The peer needs the agent's uid, from SO_PEERCRED, and the start time
+ * it connected with.
  *
- * The boundary this holds is the socket's own:
- * /run/lota/lota.sock is opened to group `lota` so titles can reach it,
- * and no member of that group may write a publisher's verdict into the answer
- * other titles read.
- *
- * Peer uid, authenticated by the kernel through SO_PEERCRED, is what says that,
- * and the live PID identity is re-checked so a recycled PID cannot inherit
- * the answer.
- *
- * It does not hold against uid 0, and nothing this process can ask would.
- * Comparing the peer's executable to our own is the natural check and is not
- * available: the peer runs with dumpable cleared by its own hardening,
- * so /proc/<pid>/exe is refused to anything without CAP_SYS_PTRACE,
- * and the enforcement daemon deliberately does not carry that capability.
- *
- * Root already owns enforcement here: it can stop this unit, load its own BPF,
- * or run its own loop, so check that pretends otherwise would be decoration.
- *
- * ipc_client_is_privileged() is not the gate either:
- * it asks whether the peer's executable is on the operator's verity allowlist,
- * which is empty on default install, so it would refuse the attestation loop
- * on every stock host.
+ * Under the unit that uid is 0, so any root process passes.
  */
 static int ipc_client_is_agent_peer(const struct ipc_client *client)
 {
@@ -878,13 +851,9 @@ static int ipc_client_is_agent_peer(const struct ipc_client *client)
 }
 
 /*
- * Ask the event loop to write what this client now has queued.
- *
- * Nothing leaves the daemon without EPOLLOUT, and a client's interest is EPOLLIN
- * alone between frames. A response is armed by the pass that built it;
- * a notification is built outside that pass -- by another connection opening
- * a session. The attestation loop, which sleeps on exactly that frame,
- * read the silence as an interval with nothing to do.
+ * Ask the event loop to write what this client has queued. Between frames a
+ * client's interest is EPOLLIN alone, and a notification can be built while
+ * another connection is being served.
  */
 static void client_arm_send(struct ipc_context *ctx, struct ipc_client *client)
 {
@@ -903,6 +872,12 @@ static void build_notification(struct ipc_context *ctx,
 {
 	struct lota_ipc_response *resp = (void *)client->send_buf;
 	struct lota_ipc_notify *notify;
+	uint64_t valid_until;
+	uint32_t flags;
+
+	client_attestation_view(ctx, client, &flags, &valid_until);
+	flags = runtime_coverage_fold(flags);
+	client->told_flags = flags;
 
 	resp->magic = LOTA_IPC_MAGIC;
 	resp->version = LOTA_IPC_VERSION;
@@ -911,9 +886,9 @@ static void build_notification(struct ipc_context *ctx,
 
 	notify = (void *)(client->send_buf + LOTA_IPC_RESPONSE_SIZE);
 	notify->events = events;
-	notify->flags = ctx->status_flags;
+	notify->flags = flags;
 	notify->last_attest_time = ctx->last_attest_time;
-	notify->valid_until = ctx->valid_until;
+	notify->valid_until = valid_until;
 	notify->attest_count = ctx->attest_count;
 	notify->fail_count = ctx->fail_count;
 	notify->mode = ctx->mode;
@@ -977,13 +952,10 @@ static void handle_ping(struct ipc_context *ctx, struct ipc_client *client)
 }
 
 /*
- * The attestation answer this connection gets.
- *
- * Host-wide unless the connection named a publisher, in which case only that
- * publisher's verdict decides: title must not read NOT ATTESTED because verifier
- * it never talks to is down.
- * Everything else in the status -- TPM health, lockout, mode -- is property
- * of the machine and stays as it is.
+ * The attestation answer this connection gets: the host's, unless it named a
+ * publisher. Then that publisher decides ATTESTED, REENROLLING,
+ * PROTECTED_TERMINATED and valid_until, and one without a verifier also
+ * sets TOKEN_ONLY. The other bits stay the host's.
  */
 static void client_attestation_view(const struct ipc_context *ctx,
 				    const struct ipc_client *client,
@@ -995,13 +967,17 @@ static void client_attestation_view(const struct ipc_context *ctx,
 	if (!client->profile)
 		return;
 
-	/*
-	 * A publisher who runs no verifier is never reported to,
-	 * so this host holds no verdict of theirs and ATTESTED would be claim
-	 * about nothing.
-	 * Say which case it is instead: the title's own backend verifies
-	 * the token it fetches.
-	 */
+	if (client->profile->reenrolling)
+		*flags |= LOTA_STATUS_REENROLLING;
+	else
+		*flags &= ~(uint32_t)LOTA_STATUS_REENROLLING;
+
+	if (client->profile->protected_terminated)
+		*flags |= LOTA_STATUS_PROTECTED_TERMINATED;
+	else
+		*flags &= ~(uint32_t)LOTA_STATUS_PROTECTED_TERMINATED;
+
+	/* never reported to, so this host holds no verdict of theirs */
 	if (client->profile->token_only) {
 		*flags |= LOTA_STATUS_TOKEN_ONLY;
 		*flags &= ~(uint32_t)LOTA_STATUS_ATTESTED;
@@ -1018,45 +994,184 @@ static void client_attestation_view(const struct ipc_context *ctx,
 	}
 }
 
-/*
- * Whether the runtime measurement would cover every object of every protected
- * process right now.
- *
- * Status word and the token have to agree on this bit:
- * the anti-cheat heartbeat binds the flags it read from the status into the nonce
- * the token is then quoted over, so a bit that appears in one and not the other
- * breaks that binding.
- * The coverage walk is the same enumeration the measurement performs, without
- * the fold, and the digests it reads come from the cache the measurement fills.
- */
-static bool runtime_coverage_is_full(void)
+/* Cached coverage verdict, dropped on an epoch change or on forget */
+static struct {
+	uint64_t epoch; /* protected-set mutation id it was taken under */
+	uint64_t forgets; /* ipc_runtime_coverage_forget() calls */
+	bool full;
+	bool content_hashed; /* a content hash answered for one of them */
+	bool valid;
+} g_coverage;
+
+void ipc_runtime_coverage_forget(void)
 {
+	g_coverage.valid = false;
+	g_coverage.forgets++;
+}
+
+/* Last answer reported per protected PID; an unchanged round stays quiet */
+static struct measure_report_table g_measure_reports;
+
+/* what the last token round found mapped; IPC thread only */
+static struct registry g_registry;
+
+/*
+ * Who each process of the set is protected for; IPC thread only. An entry
+ * outlives a catch-up only in the set or as the root of one in it, and each
+ * PROTECT_PID catches up before it adds one.
+ */
+static struct protect_owner g_protect_owner_v[2 * LOTA_MAX_PROTECTED_PIDS + 1];
+static struct protect_owners g_protect_owners = {
+	.v = g_protect_owner_v,
+	.cap = sizeof(g_protect_owner_v) / sizeof(g_protect_owner_v[0]),
+};
+
+#define REGISTRY_OBJECTS_MAX LOTA_IPC_REGISTRY_MAX_OBJECTS
+_Static_assert(REGISTRY_OBJECTS_MAX >= LOTA_RUNTIME_IMAGE_MAX_MODULES,
+	       "the registry must hold every object a process is measured with");
+
+static int exec_history_alive(uint32_t tgid, uint64_t start_ticks)
+{
+	uint64_t ticks = 0;
+
+	return read_pid_start_time_ticks((pid_t)tgid, &ticks) == 0 &&
+	       ticks == start_ticks;
+}
+
+/*
+ * The exec history of every live process.
+ * False when it is missing or a kernel record was lost: every list of the
+ * round may then lack an object.
+ */
+static bool exec_history_read(struct lota_exec_history_key **keys,
+			      struct lota_exec_history_val **vals, size_t *n)
+{
+	struct bpf_extended_stats stats;
+	int ret;
+
+	ret = bpf_loader_exec_history(&g_agent.bpf_ctx, exec_history_alive,
+				      keys, vals, n);
+	if (ret < 0) {
+		lota_warn("exec history unavailable: %s", strerror(-ret));
+		return false;
+	}
+	if (bpf_loader_get_extended_stats(&g_agent.bpf_ctx, &stats) < 0)
+		return false;
+	return stats.exec_history_lost == 0;
+}
+
+/*
+ * Every process outside an instance that reached one of its unix sockets.
+ * False when the record is missing or one was lost.
+ */
+static bool instance_actors_read(struct lota_instance_actor_key **keys,
+				 struct lota_instance_actor_val **vals,
+				 size_t *n)
+{
+	struct bpf_extended_stats stats;
+	int ret;
+
+	ret = bpf_loader_instance_actors(&g_agent.bpf_ctx, exec_history_alive,
+					 keys, vals, n);
+	if (ret < 0) {
+		lota_warn("instance actors unavailable: %s", strerror(-ret));
+		return false;
+	}
+	if (bpf_loader_get_extended_stats(&g_agent.bpf_ctx, &stats) < 0)
+		return false;
+	return stats.instance_actors_lost == 0;
+}
+
+static int read_pid_real_uid(pid_t pid, uint32_t *out_uid);
+
+/* Token rounds that repeated a journalled answer; reported at shutdown */
+static uint64_t g_token_answer_repeats;
+
+void ipc_runtime_measure_stats(uint64_t *repeated, uint64_t *unremembered)
+{
+	if (repeated)
+		*repeated = g_measure_reports.suppressed;
+	if (unremembered)
+		*unremembered = g_measure_reports.unremembered;
+}
+
+void ipc_token_answer_stats(uint64_t *repeated)
+{
+	if (repeated)
+		*repeated = g_token_answer_repeats;
+}
+
+/*
+ * Coverage and content-hash use in one walk, so both describe one host state:
+ * the token nonce binds the status flags.
+ */
+static void runtime_coverage_take(bool *full_out, bool *content_hashed_out)
+{
+	uint64_t epoch;
+	bool content_hashed = false;
+	bool full;
 	int count;
 
 	/*
-	 * Reap here, not in each caller. An exited PID is unmeasurable,
-	 * so a stale entry would report partial coverage.
-	 * Reaping in one place keeps the status word and the token in agreement.
+	 * An exited PID is unmeasurable, so a stale entry would report partial
+	 * coverage. Before the cache check: a dropped PID bumps the epoch.
 	 */
-	runtime_protect_reap_exited();
+	runtime_protect_catch_up();
 
 	agent_globals_lock(&g_agent);
 	count = g_agent.policy_protect_pid_count;
+	epoch = g_agent.policy_protect_epoch;
 	agent_globals_unlock(&g_agent);
 
-	if (count <= 0 || !g_agent.policy_protect_pids)
-		return lota_coverage_is_full(0, true);
-
-	for (int i = 0; i < count; i++) {
-		struct lota_runtime_measure_coverage cov;
-
-		if (lota_runtime_coverage_pid(
-			    (pid_t)g_agent.policy_protect_pids[i], &cov) != 0)
-			return lota_coverage_is_full((size_t)count, false);
-		if (cov.unmeasurable > 0)
-			return lota_coverage_is_full((size_t)count, false);
+	if (g_coverage.valid && g_coverage.epoch == epoch) {
+		*full_out = g_coverage.full;
+		*content_hashed_out = g_coverage.content_hashed;
+		return;
 	}
-	return lota_coverage_is_full((size_t)count, true);
+
+	full = true;
+	if (count <= 0 || !g_agent.policy_protect_pids) {
+		count = 0;
+	} else {
+		for (int i = 0; i < count; i++) {
+			struct lota_runtime_measure_coverage cov;
+
+			if (lota_runtime_coverage_pid(
+				    (pid_t)g_agent.policy_protect_pids[i],
+				    &cov) != 0) {
+				full = false;
+				break;
+			}
+			if (cov.content_hashed > 0)
+				content_hashed = true;
+			if (cov.unmeasurable > 0) {
+				full = false;
+				break;
+			}
+		}
+	}
+
+	full = lota_coverage_is_full((size_t)count, full);
+
+	g_coverage.epoch = epoch;
+	g_coverage.full = full;
+	g_coverage.content_hashed = content_hashed;
+	g_coverage.valid = true;
+
+	*full_out = full;
+	*content_hashed_out = content_hashed;
+}
+
+/* Coverage and content-hash bits, folded alike for status and token */
+static uint32_t runtime_coverage_fold(uint32_t flags)
+{
+	bool content_hashed = false;
+	bool full = false;
+
+	runtime_coverage_take(&full, &content_hashed);
+
+	return lota_status_fold_content_hash(
+		lota_status_fold_coverage(flags, full), content_hashed);
 }
 
 uint32_t ipc_host_status_flags(const struct ipc_context *ctx)
@@ -1064,8 +1179,82 @@ uint32_t ipc_host_status_flags(const struct ipc_context *ctx)
 	if (!ctx)
 		return 0;
 
-	return lota_status_fold_coverage(ctx->status_flags,
-					 runtime_coverage_is_full());
+	return runtime_coverage_fold(ctx->status_flags);
+}
+
+/* The word @client reads now, as GET_STATUS answers it */
+static uint32_t client_status_word(const struct ipc_context *ctx,
+				   const struct ipc_client *client)
+{
+	uint64_t valid_until;
+	uint32_t flags;
+
+	client_attestation_view(ctx, client, &flags, &valid_until);
+	return runtime_coverage_fold(flags);
+}
+
+/*
+ * Push STATUS to each subscriber whose word moved since its last push,
+ * and announce the host word on the bus when it moved.
+ */
+static void publish_status(struct ipc_context *ctx)
+{
+	uint32_t flags = ipc_host_status_flags(ctx);
+
+	agent_globals_lock(&g_agent);
+	ctx->published_epoch = g_agent.policy_protect_epoch;
+	agent_globals_unlock(&g_agent);
+	ctx->published_forgets = g_coverage.forgets;
+
+	for (struct ipc_client *c = ctx->client_list; c; c = c->next) {
+		if (c->subscribed &&
+		    client_status_word(ctx, c) != c->told_flags)
+			push_notify(ctx, c, LOTA_IPC_EVENT_STATUS);
+	}
+
+	if (flags == ctx->published_flags)
+		return;
+
+	ctx->published_flags = flags;
+	dbus_emit_status_changed(ctx->dbus);
+}
+
+/*
+ * The coverage bits may have moved since the last announcement,
+ * or a protected PID may exit, which only a fold notices.
+ */
+static bool status_needs_tick(const struct ipc_context *ctx)
+{
+	uint64_t epoch;
+	int count;
+
+	agent_globals_lock(&g_agent);
+	epoch = g_agent.policy_protect_epoch;
+	count = g_agent.policy_protect_pid_count;
+	agent_globals_unlock(&g_agent);
+
+	return count > 0 || epoch != ctx->published_epoch ||
+	       g_coverage.forgets != ctx->published_forgets;
+}
+
+int ipc_status_timeout_ms(const struct ipc_context *ctx, uint64_t now_ns)
+{
+	if (!ctx->running || !status_needs_tick(ctx))
+		return -1;
+	if (now_ns >= ctx->status_due_ns)
+		return 0;
+
+	return (int)((ctx->status_due_ns - now_ns + 999999) / 1000000);
+}
+
+void ipc_status_tick(struct ipc_context *ctx, uint64_t now_ns)
+{
+	if (!ctx->running || now_ns < ctx->status_due_ns ||
+	    !status_needs_tick(ctx))
+		return;
+
+	ctx->status_due_ns = now_ns + IPC_STATUS_TICK_NS;
+	publish_status(ctx);
 }
 
 static void handle_get_status(struct ipc_context *ctx,
@@ -1082,7 +1271,7 @@ static void handle_get_status(struct ipc_context *ctx,
 	resp->payload_len = sizeof(*status);
 
 	client_attestation_view(ctx, client, &flags, &valid_until);
-	flags = lota_status_fold_coverage(flags, runtime_coverage_is_full());
+	flags = runtime_coverage_fold(flags);
 
 	status = (void *)(client->send_buf + LOTA_IPC_RESPONSE_SIZE);
 	status->flags = flags;
@@ -1099,15 +1288,145 @@ static void handle_get_status(struct ipc_context *ctx,
 }
 
 /*
- * Handle GET_TOKEN command
- *
- * Generates a signed attestation token using TPM Quote.
- * The TPM signs over the token quote nonce:
- *   SHA256(valid_until_LE || flags_LE || pcr_mask_LE || client_nonce ||
- *          policy_digest || runtime_protect_digest ||
- *          runtime_protect_epoch_LE)
- * binding the signature to both the token metadata and the client's challenge.
+ * The PCR values a token quotes and the PCR 7 events behind them.
+ * Charged to the GET_TOKEN uid ceiling: each answer reads the TPM and the log.
  */
+static void handle_get_boot_evidence(struct ipc_context *ctx,
+				     struct ipc_client *client)
+{
+	struct lota_ipc_response *resp = (void *)client->send_buf;
+	size_t len = 0;
+	int ret;
+
+	if (check_get_token_rate_limit(client->peer_uid) < 0) {
+		build_error_response(client, LOTA_IPC_ERR_RATE_LIMITED);
+		return;
+	}
+	if (!ipc_can_issue_tokens(ctx)) {
+		build_error_response(client, LOTA_IPC_ERR_NO_TPM);
+		return;
+	}
+
+	ret = boot_evidence_collect(ctx->tpm, ctx->quote_pcr_mask,
+				    client->send_buf + LOTA_IPC_RESPONSE_SIZE,
+				    LOTA_IPC_MAX_PAYLOAD, &len);
+	if (ret < 0) {
+		lota_err("cannot build boot evidence: %s", strerror(-ret));
+		build_error_response(client, LOTA_IPC_ERR_INTERNAL);
+		return;
+	}
+
+	resp->magic = LOTA_IPC_MAGIC;
+	resp->version = LOTA_IPC_VERSION;
+	resp->result = LOTA_IPC_OK;
+	resp->payload_len = (uint32_t)len;
+	client->send_len = LOTA_IPC_RESPONSE_SIZE + len;
+	client->send_offset = 0;
+}
+
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+
+static bool pidfd_exited(int pidfd)
+{
+	struct pollfd pfd = { .fd = pidfd, .events = POLLIN };
+
+	return poll(&pfd, 1, 0) > 0;
+}
+
+/*
+ * The PID of the process @pidfd names, in the agent's PID namespace, from the
+ * "Pid:" line of its fdinfo. The kernel prints -1 there once that process is
+ * reaped and 0 when it runs in a PID namespace outside the agent's.
+ * @nested, when set, says whether "NSpid:" lists more than that PID,
+ * i.e. the process runs in a PID namespace below the agent's.
+ */
+static int pidfd_own_pid(int pidfd, uint32_t *out, bool *nested)
+{
+	char path[64];
+	char line[128];
+	FILE *fp;
+	long v = 0;
+	bool found = false;
+
+	if (nested)
+		*nested = false;
+
+	snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", pidfd);
+	fp = fopen(path, "r");
+	if (!fp)
+		return -errno;
+	while (fgets(line, sizeof(line), fp)) {
+		char *end = NULL;
+
+		if (nested && strncmp(line, "NSpid:\t", 7) == 0) {
+			*nested = strchr(line + 7, '\t') != NULL;
+			continue;
+		}
+		if (strncmp(line, "Pid:\t", 5) != 0)
+			continue;
+		errno = 0;
+		v = strtol(line + 5, &end, 10);
+		found = errno == 0 && end != line + 5;
+	}
+	fclose(fp);
+
+	if (!found)
+		return -EINVAL;
+	if (v <= 0 || v > INT_MAX)
+		return -ESRCH;
+	*out = (uint32_t)v;
+	return 0;
+}
+
+/* The instance a process belongs to, by the root the LSM keys it on */
+struct proc_instance {
+	uint32_t root_tgid;
+	uint64_t root_start_ticks;
+};
+
+static bool pidfd_instance(int pidfd, uint32_t pid, struct proc_instance *out)
+{
+	return bpf_loader_task_instance(&g_agent.bpf_ctx, pidfd, pid,
+					&out->root_tgid,
+					&out->root_start_ticks) == 1;
+}
+
+/* The instance of the process that connected; false when it has none */
+static bool peer_instance(const struct ipc_client *client,
+			  struct proc_instance *out)
+{
+	socklen_t len = sizeof(int);
+	uint32_t pid = 0;
+	int pidfd = -1;
+	bool ok;
+
+	if (getsockopt(client->fd, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &len) < 0)
+		return false;
+	ok = pidfd_own_pid(pidfd, &pid, NULL) == 0 &&
+	     pidfd_instance(pidfd, pid, out);
+	close(pidfd);
+	return ok;
+}
+
+/* @pid runs in the instance @caller names */
+static bool pid_in_instance(const struct proc_instance *caller, uint32_t pid)
+{
+	struct proc_instance id;
+	bool ok;
+	int pidfd;
+
+	pidfd = (int)syscall(SYS_pidfd_open, (pid_t)pid, 0);
+	if (pidfd < 0)
+		return false;
+	ok = pidfd_instance(pidfd, pid, &id) &&
+	     id.root_tgid == caller->root_tgid &&
+	     id.root_start_ticks == caller->root_start_ticks;
+	close(pidfd);
+	return ok;
+}
+
 static void handle_get_token(struct ipc_context *ctx, struct ipc_client *client,
 			     const uint8_t *payload, uint32_t payload_len)
 {
@@ -1121,30 +1440,45 @@ static void handle_get_token(struct ipc_context *ctx, struct ipc_client *client,
 	uint8_t *data_ptr;
 	uint32_t *runtime_pids = NULL;
 	uint32_t runtime_pid_count = 0;
+	uint8_t *in_token = NULL;
+	uint32_t token_pid_count = 0;
+	uint64_t stopped_ms = 0;
 	uint16_t pid_list_size = 0;
-	uint8_t (*image_digests)[32] = NULL;
-	size_t image_list_size = 0;
+	uint8_t (*registry_digests)[32] = NULL;
+	size_t registry_list_size = 0;
+	struct lota_rt_object_record *objs = NULL;
+	struct registry next_registry = { 0 };
+	struct lota_exec_history_key *hist_keys = NULL;
+	struct lota_exec_history_val *hist_vals = NULL;
+	size_t n_hist = 0;
+	bool hist_lost = false;
+	struct lota_instance_actor_key *actor_keys = NULL;
+	struct lota_instance_actor_val *actor_vals = NULL;
+	struct lota_ipc_registry_actor *actors = NULL;
+	size_t n_actor_hist = 0;
+	bool actors_lost = false;
 	size_t total_size;
 	uint64_t view_valid_until;
 	uint32_t view_flags;
+	struct proc_instance instance;
+	bool has_instance;
 	int ret;
 	bool fail = false;
 	bool rebound = false;
 	bool image_fully_measured = true;
+	bool image_content_hashed = false;
 	uint32_t fail_code = LOTA_IPC_ERR_INTERNAL;
+	/* compared as text: one code with two reasons is two answers */
+	char refusal[STANDING_ANSWER_STATEMENT_MAX] = "";
+	int refusal_level = -1;
 
 	memset(&quote, 0, sizeof(quote));
 
 	client_attestation_view(ctx, client, &view_flags, &view_valid_until);
 
 	/*
-	 * Refuse to issue tokens while the TPM is in DA lockout: a Quote
-	 * attempt would either hang the IPC thread on retry or surface a
-	 * second-class error to the client. Fail closed with a dedicated
-	 * status code so SDK consumers can back off coherently.
-	 *
-	 * Checked before the verdict: a lockout is why the verdict lapsed,
-	 * and NOT_ATTESTED would invite a retry that cannot succeed.
+	 * Before the verdict: a lockout is why the verdict lapsed,
+	 * and NOT_ATTESTED would invite a retry.
 	 */
 	if ((ctx->tpm && tpm_is_locked_out(ctx->tpm)) ||
 	    (ctx->status_flags & LOTA_STATUS_TPM_LOCKOUT)) {
@@ -1160,37 +1494,35 @@ static void handle_get_token(struct ipc_context *ctx, struct ipc_client *client,
 		goto out;
 	}
 
-	/*
-	 * Session budget first:
-	 * it is the one a well-behaved title can hit by asking too fast,
-	 * and charging the uid ceiling for request the session was never going
-	 * to be allowed would let one title spend another title's allowance
-	 */
+	/* session budget first: its refusal does not charge the uid ceiling */
 	if (check_session_token_rate_limit(client) < 0) {
-		lota_warn("rate limited GET_TOKEN for session pid=%d uid=%d",
-			  client->peer_pid, client->peer_uid);
+		refusal_level = LOG_WARNING;
+		snprintf(refusal, sizeof(refusal),
+			 "rate limited GET_TOKEN for session pid=%d uid=%d",
+			 client->peer_pid, client->peer_uid);
 		fail = true;
 		fail_code = LOTA_IPC_ERR_RATE_LIMITED;
 		goto out;
 	}
 
-	/* uid ceiling: the bound on how much TPM one user can consume */
 	if (check_get_token_rate_limit(client->peer_uid) < 0) {
-		lota_warn("rate limited GET_TOKEN for uid=%d pid=%d",
-			  client->peer_uid, client->peer_pid);
+		refusal_level = LOG_WARNING;
+		snprintf(refusal, sizeof(refusal),
+			 "rate limited GET_TOKEN for uid=%d pid=%d",
+			 client->peer_uid, client->peer_pid);
 		fail = true;
 		fail_code = LOTA_IPC_ERR_RATE_LIMITED;
 		goto out;
 	}
 
 	/*
-	 * Nothing below picks a publisher: the quote would be signed by
-	 * whichever AIK the TPM is bound to. One publisher is no guess,
-	 * a title there names nobody. Before the TPM check, because the
-	 * omission is the caller's and no TPM would change the answer.
+	 * The quote would be signed by whichever AIK the TPM is bound to.
+	 * With one publisher that is no guess, and a title there names nobody.
 	 */
 	if (!client->profile && ctx->profile_count > 1) {
-		lota_err(
+		refusal_level = LOG_ERR;
+		snprintf(
+			refusal, sizeof(refusal),
 			"Refusing GET_TOKEN for pid=%d: this agent answers for %zu publishers and the connection named none. Send SET_PROFILE first",
 			client->peer_pid, ctx->profile_count);
 		fail = true;
@@ -1199,17 +1531,13 @@ static void handle_get_token(struct ipc_context *ctx, struct ipc_client *client,
 	}
 
 	/*
-	 * Signing is the whole of a token, so a server with no TPM has nothing
-	 * to give: an unsigned token is not evidence and is never issued.
-	 * Said here, before the protected set is reaped and every protected
-	 * process measured, because none of that work can change the answer.
-	 * It is reported as its own code and not as a TPM failure: nothing
-	 * failed, and no retry will help.
-	 *
-	 * After the rate limiters, so a caller that asks in a loop is throttled.
+	 * After the rate limiters, and before the protected set is reaped and
+	 * measured, which cannot change this answer.
 	 */
 	if (!ipc_can_issue_tokens(ctx)) {
-		lota_err(
+		refusal_level = LOG_ERR;
+		snprintf(
+			refusal, sizeof(refusal),
 			"Refusing GET_TOKEN for pid=%d: no TPM on this agent, and an unsigned token is not evidence",
 			client->peer_pid);
 		fail = true;
@@ -1224,16 +1552,12 @@ static void handle_get_token(struct ipc_context *ctx, struct ipc_client *client,
 
 	token = (void *)(client->send_buf + LOTA_IPC_RESPONSE_SIZE);
 
-	/* token states this publisher's verdict and window,
-	 * not the host's aggregate,
-	 * so a relying party reads its own answer */
+	/* this publisher's window, not the host's aggregate */
 	token->valid_until = view_valid_until;
 
 	/*
-	 * A publisher who runs no verifier has no round to take a window from,
-	 * and a zero one reads as expired to every relying party.
-	 * The agent bounds its own freshness instead; the status word still
-	 * answers zero, because that is a verdict window and there is no verdict.
+	 * No verifier, so no round to take a window from: the agent bounds the
+	 * token itself. The status keeps a zero valid_until: there is no verdict.
 	 */
 	if (view_flags & LOTA_STATUS_TOKEN_ONLY)
 		token->valid_until =
@@ -1242,12 +1566,8 @@ static void handle_get_token(struct ipc_context *ctx, struct ipc_client *client,
 	token->pcr_mask = ctx->quote_pcr_mask;
 
 	/*
-	 * Quote with the publisher's own AIK.
-	 * Attestation loop leaves the TPM bound to the first profile between
-	 * rounds, so connection that named different one rebinds here and puts
-	 * it back afterwards -- token has to verify against the certificate
-	 * that publisher's verifier holds, and the loop's next round expects
-	 * the binding it left
+	 * Quote with this publisher's own AIK. The first profile's binding is
+	 * restored at out.
 	 */
 	if (client->profile && ctx->tpm) {
 		ret = tpm_bind_profile(ctx->tpm, &client->profile->paths);
@@ -1283,13 +1603,8 @@ static void handle_get_token(struct ipc_context *ctx, struct ipc_client *client,
 	memcpy(token->policy_digest, g_agent.policy_digest,
 	       sizeof(token->policy_digest));
 
-	/*
-	 * Protected process that has exited leaves PID nothing can measure,
-	 * and the measurement below fails closed -- for every title, not just
-	 * the one that protected itself.
-	 * Catch the set up with the kernel's before reading it
-	 */
-	runtime_protect_reap_exited();
+	/* an exited PID left in the set would report partial coverage */
+	runtime_protect_catch_up();
 
 	ret = build_canonical_runtime_pid_list(&runtime_pids,
 					       &runtime_pid_count);
@@ -1301,10 +1616,29 @@ static void handle_get_token(struct ipc_context *ctx, struct ipc_client *client,
 		goto out;
 	}
 
-	if (runtime_pid_count > LOTA_IPC_TOKEN_MAX_PROTECT_PIDS) {
+	/* forget unprotected PIDs before a reuse can match them */
+	measure_report_retain(&g_measure_reports, runtime_pids,
+			      runtime_pid_count);
+
+	in_token = calloc(runtime_pid_count ? runtime_pid_count : 1,
+			  sizeof(*in_token));
+	if (!in_token) {
+		fail = true;
+		fail_code = LOTA_IPC_ERR_INTERNAL;
+		goto out;
+	}
+	/* a token carries the processes of the caller's own instance */
+	has_instance = peer_instance(client, &instance);
+	for (uint32_t i = 0; has_instance && i < runtime_pid_count; i++) {
+		in_token[i] = pid_in_instance(&instance, runtime_pids[i]);
+		if (in_token[i])
+			token_pid_count++;
+	}
+
+	if (token_pid_count > LOTA_IPC_TOKEN_MAX_PROTECT_PIDS) {
 		lota_err("runtime protected PID count %u exceeds the per-token "
 			 "limit of %u",
-			 runtime_pid_count,
+			 token_pid_count,
 			 (unsigned)LOTA_IPC_TOKEN_MAX_PROTECT_PIDS);
 		fail = true;
 		fail_code = LOTA_IPC_ERR_TOO_MANY_PROTECTED_PIDS;
@@ -1312,7 +1646,7 @@ static void handle_get_token(struct ipc_context *ctx, struct ipc_client *client,
 	}
 
 	{
-		size_t pid_bytes = (size_t)runtime_pid_count * sizeof(uint32_t);
+		size_t pid_bytes = (size_t)token_pid_count * sizeof(uint32_t);
 		if (pid_bytes > UINT16_MAX) {
 			fail = true;
 			fail_code = LOTA_IPC_ERR_INTERNAL;
@@ -1321,101 +1655,231 @@ static void handle_get_token(struct ipc_context *ctx, struct ipc_client *client,
 		pid_list_size = (uint16_t)pid_bytes;
 	}
 
+	/* opened even when empty, so the last exit unpins everything */
+	lota_rt_measure_round_begin();
+
 	/*
-	 * Measure each protected process's live code from the kernel side and
-	 * fold the per-PID image digest into the protect digest. The
-	 * measurement is taken by the agent across the IPC boundary, never by
-	 * the measured process, so a process cannot forge its own measurement.
-	 *
-	 * Object the kernel holds no fs-verity digest for is absent from the fold
-	 * and counted instead, and the token says so through
-	 * LOTA_STATUS_IMAGE_FULLY_MEASURED:
-	 * missing measurement is never issued as a complete one, and how much
-	 * coverage a publisher requires is theirs to decide.
-	 * The round still fails closed when nothing could be measured or when
-	 * protected process's own executable could not be, which is the part
-	 * its publisher controls.
+	 * Each process of the token joins the protect digest with its registry
+	 * digest. One that cannot be measured stays a zero digest and clears
+	 * LOTA_STATUS_IMAGE_FULLY_MEASURED; only the caller's own refuses.
 	 */
 	if (runtime_pid_count > 0) {
-		image_list_size = (size_t)runtime_pid_count *
-				  LOTA_IPC_TOKEN_IMAGE_DIGEST_SIZE;
-		image_digests =
-			calloc(runtime_pid_count, sizeof(*image_digests));
-		if (!image_digests) {
+		registry_list_size = (size_t)runtime_pid_count *
+				     LOTA_IPC_TOKEN_REGISTRY_DIGEST_SIZE;
+		registry_digests =
+			calloc(runtime_pid_count, sizeof(*registry_digests));
+		objs = calloc(REGISTRY_OBJECTS_MAX, sizeof(*objs));
+		actors = calloc(LOTA_IPC_REGISTRY_MAX_ACTORS, sizeof(*actors));
+		if (!registry_digests || !objs || !actors) {
 			fail = true;
 			fail_code = LOTA_IPC_ERR_INTERNAL;
 			goto out;
 		}
+		hist_lost = !exec_history_read(&hist_keys, &hist_vals, &n_hist);
+		actors_lost = !instance_actors_read(&actor_keys, &actor_vals,
+						    &n_actor_hist);
 		for (uint32_t i = 0; i < runtime_pid_count; i++) {
 			struct lota_runtime_measure_failure mfail;
-			struct lota_runtime_measure_coverage cov;
-			char reason[320];
+			struct lota_runtime_measure_coverage cov = { 0 };
+			uint8_t image_digest[LOTA_RUNTIME_IMAGE_DIGEST_SIZE];
+			char statement[MEASURE_REPORT_STATEMENT_MAX];
+			char held_clause[80];
+			uint64_t held = 0;
+			char reason[LOTA_RT_REASON_MAX];
+			uint32_t owner = UINT32_MAX;
+			uint64_t start_ticks = 0;
+			uint16_t rflags = 0;
+			int lost = 0;
+			int actor_overflow = 0;
+			size_t n_objs = 0;
+			size_t n_actors;
+			int rec;
 
-			ret = lota_runtime_measure_pid((pid_t)runtime_pids[i],
-						       image_digests[i], &cov,
-						       &mfail);
+			/* unreadable owner: only root reads the entry */
+			(void)read_pid_real_uid((pid_t)runtime_pids[i], &owner);
+			ret = lota_runtime_measure_pid_objects(
+				(pid_t)runtime_pids[i], image_digest, &cov,
+				&mfail, objs, &n_objs);
+
+			/* what the maps no longer show, from the history */
+			if (read_pid_start_time_ticks((pid_t)runtime_pids[i],
+						      &start_ticks) < 0)
+				lost = 1;
+			n_objs = registry_merge_history(objs, n_objs,
+							REGISTRY_OBJECTS_MAX,
+							hist_keys, hist_vals,
+							n_hist, runtime_pids[i],
+							start_ticks, &lost);
+			if (hist_lost || lost)
+				rflags |= LOTA_IPC_REGISTRY_HISTORY_LOST;
+			if (cov.past_limit > 0)
+				rflags |= LOTA_IPC_REGISTRY_TRUNCATED;
+
+			n_actors = registry_collect_actors(
+				actors, LOTA_IPC_REGISTRY_MAX_ACTORS,
+				actor_keys, actor_vals, n_actor_hist,
+				runtime_pids[i], start_ticks, &actor_overflow);
+			if (actors_lost || lost || actor_overflow)
+				rflags |= LOTA_IPC_REGISTRY_ACTORS_LOST;
+			if (bpf_loader_born_protected(&g_agent.bpf_ctx,
+						      runtime_pids[i],
+						      start_ticks) > 0)
+				rflags |= LOTA_IPC_REGISTRY_FROM_EXEC;
+
+			/* the token's entry binds the whole list */
+			if (ret >= 0) {
+				rec = registry_digest(
+					rflags | LOTA_IPC_REGISTRY_MEASURED,
+					objs, n_objs, actors, n_actors,
+					registry_digests[i]);
+				if (rec == 0)
+					rec = registry_add(
+						&next_registry, runtime_pids[i],
+						start_ticks, owner, rflags,
+						registry_digests[i], objs,
+						n_objs, actors, n_actors);
+			} else {
+				rec = registry_add(&next_registry,
+						   runtime_pids[i], start_ticks,
+						   owner, rflags, NULL, objs,
+						   n_objs, actors, n_actors);
+			}
+
+			/* a digest the registry cannot back is not sent */
+			if (rec < 0) {
+				lota_err("registry of pid=%u not kept: %s",
+					 runtime_pids[i], strerror(-rec));
+				fail = true;
+				fail_code = LOTA_IPC_ERR_INTERNAL;
+				goto out;
+			}
 			if (ret < 0) {
 				lota_rt_failure_reason(&mfail, ret, reason,
 						       sizeof(reason));
 
-				/*
-				 * Only the caller's own executable decides
-				 * the caller's token.
-				 * Any local program may protect itself,
-				 * so folding somebody else's unmeasurable
-				 * binary into this refusal stops every title
-				 * on the machine until that program exits.
-				 */
 				if (token_gate_failure_is_fatal(
 					    (pid_t)runtime_pids[i],
 					    client->peer_pid)) {
-					lota_err(
-						"runtime image measurement failed for "
-						"the requesting pid=%u: %s",
-						runtime_pids[i], reason);
+					measure_report_line(
+						statement, sizeof(statement),
+						MEASURE_ANSWER_REFUSED,
+						runtime_pids[i],
+						(uint32_t)client->peer_pid, 0,
+						0, reason);
+					if (measure_report_note(
+						    &g_measure_reports,
+						    runtime_pids[i],
+						    MEASURE_ANSWER_REFUSED,
+						    statement, &held)) {
+						measure_report_held_clause(
+							held_clause,
+							sizeof(held_clause),
+							held);
+						lota_err("%s%s", statement,
+							 held_clause);
+					}
 					fail = true;
 					fail_code =
-						LOTA_IPC_ERR_UNMEASURABLE_SELF;
+						lota_rt_err_is_agent_failure(
+							ret) ?
+							LOTA_IPC_ERR_INTERNAL :
+							LOTA_IPC_ERR_UNMEASURABLE_SELF;
 					goto out;
 				}
 
-				/*
-				 * Absent from the fold:
-				 * the digest stays a zero for that process,
-				 * the coverage flag carries the gap,
-				 * and a publisher who requires full coverage
-				 * refuses the token on that flag.
-				 */
-				memset(image_digests[i], 0,
-				       sizeof(image_digests[i]));
-				lota_warn(
-					"runtime image measurement failed for pid=%u, "
-					"which is not the caller (pid=%d): the token "
-					"reports partial coverage rather than "
-					"refusing every title on this host: %s",
-					runtime_pids[i], client->peer_pid,
-					reason);
-				image_fully_measured = false;
+				measure_report_line(statement,
+						    sizeof(statement),
+						    MEASURE_ANSWER_ABSENT,
+						    runtime_pids[i],
+						    (uint32_t)client->peer_pid,
+						    0, 0, reason);
+				if (measure_report_note(&g_measure_reports,
+							runtime_pids[i],
+							MEASURE_ANSWER_ABSENT,
+							statement, &held)) {
+					measure_report_held_clause(
+						held_clause,
+						sizeof(held_clause), held);
+					lota_warn("%s%s", statement,
+						  held_clause);
+				}
+				if (in_token[i])
+					image_fully_measured = false;
 				continue;
 			}
+			if (cov.content_hashed > 0 && in_token[i])
+				image_content_hashed = true;
+
 			if (cov.unmeasurable > 0) {
 				lota_rt_failure_reason(&mfail, mfail.err,
 						       reason, sizeof(reason));
-				lota_warn(
-					"runtime image measurement for pid=%u covers "
-					"%u object%s and misses %u: %s",
-					runtime_pids[i], cov.measured,
-					cov.measured == 1 ? "" : "s",
-					cov.unmeasurable, reason);
-				image_fully_measured = false;
+				measure_report_line(
+					statement, sizeof(statement),
+					MEASURE_ANSWER_PARTIAL, runtime_pids[i],
+					(uint32_t)client->peer_pid,
+					cov.measured, cov.unmeasurable, reason);
+				if (measure_report_note(&g_measure_reports,
+							runtime_pids[i],
+							MEASURE_ANSWER_PARTIAL,
+							statement, &held)) {
+					measure_report_held_clause(
+						held_clause,
+						sizeof(held_clause), held);
+					lota_warn("%s%s", statement,
+						  held_clause);
+				}
+				if (in_token[i])
+					image_fully_measured = false;
+				continue;
+			}
+
+			/* stated only when coverage recovers */
+			measure_report_line(statement, sizeof(statement),
+					    MEASURE_ANSWER_MEASURED,
+					    runtime_pids[i],
+					    (uint32_t)client->peer_pid,
+					    cov.measured, 0, NULL);
+			if (measure_report_note(&g_measure_reports,
+						runtime_pids[i],
+						MEASURE_ANSWER_MEASURED,
+						statement, &held)) {
+				measure_report_held_clause(
+					held_clause, sizeof(held_clause), held);
+				lota_info("%s%s", statement, held_clause);
 			}
 		}
 	}
 
-	ret = lota_compute_runtime_protect_digest_v2(runtime_pids,
-						     image_digests,
-						     runtime_pid_count,
-						     runtime_protect_digest);
+	/* unpin what this round did not reach */
+	{
+		size_t released = 0;
+		int sweep = lota_rt_measure_round_end(&released);
+
+		if (sweep < 0)
+			lota_warn("failed to release write guards of objects "
+				  "no longer measured: %s",
+				  strerror(-sweep));
+		else if (released > 0)
+			lota_dbg("released %zu write guard%s", released,
+				 released == 1 ? "" : "s");
+	}
+
+	registry_replace(&g_registry, &next_registry);
+
+	/* the round measured the whole set; the token keeps its own part */
+	for (uint32_t i = 0, n = 0; i < runtime_pid_count; i++) {
+		if (!in_token[i])
+			continue;
+		runtime_pids[n] = runtime_pids[i];
+		memmove(registry_digests[n], registry_digests[i],
+			sizeof(registry_digests[n]));
+		n++;
+	}
+
+	ret = lota_compute_runtime_protect_digest(runtime_pids,
+						  registry_digests,
+						  token_pid_count,
+						  runtime_protect_digest);
 	if (ret < 0) {
 		lota_err("runtime protected PID digest computation failed: %s",
 			 strerror(-ret));
@@ -1424,31 +1888,41 @@ static void handle_get_token(struct ipc_context *ctx, struct ipc_client *client,
 		goto out;
 	}
 
-	/*
-	 * Same rule as the status word: a round with no protected process
-	 * measured nothing, so it is not full coverage.
-	 */
-	token->flags = lota_status_fold_coverage(
-		token->flags,
-		lota_coverage_is_full(runtime_pid_count, image_fully_measured));
+	token->flags = lota_status_fold_content_hash(
+		lota_status_fold_coverage(
+			token->flags,
+			lota_coverage_is_full(token_pid_count,
+					      image_fully_measured)),
+		image_content_hashed);
 
 	memcpy(token->runtime_protect_digest, runtime_protect_digest,
 	       sizeof(token->runtime_protect_digest));
-	token->runtime_protect_epoch = g_agent.policy_protect_epoch;
-	token->protect_pid_count = runtime_pid_count;
+	token->protect_pid_count = token_pid_count;
 	token->pid_list_size = pid_list_size;
-	token->runtime_protect_version = LOTA_IPC_RUNTIME_PROTECT_V2;
+	token->runtime_protect_version = LOTA_IPC_RUNTIME_PROTECT_V1;
 
 	if (has_req)
 		memcpy(token->client_nonce, req_local.nonce, 32);
 	else
 		memset(token->client_nonce, 0, 32);
 
-	ret = lota_compute_token_quote_nonce(
-		token->valid_until, token->flags, token->pcr_mask,
-		token->client_nonce, token->policy_digest,
-		token->runtime_protect_digest, token->runtime_protect_epoch,
-		binding_nonce);
+	ret = bpf_loader_instance_stopped_ms(
+		&g_agent.bpf_ctx, (uint32_t)client->peer_pid, &stopped_ms);
+	if (ret < 0) {
+		lota_err("stopped time of PID %d unreadable: %s",
+			 client->peer_pid, strerror(-ret));
+		fail = true;
+		fail_code = LOTA_IPC_ERR_INTERNAL;
+		goto out;
+	}
+	token->stopped_ms = stopped_ms;
+
+	ret = lota_compute_token_quote_nonce(token->valid_until, token->flags,
+					     token->pcr_mask,
+					     token->client_nonce,
+					     token->policy_digest,
+					     token->runtime_protect_digest,
+					     token->stopped_ms, binding_nonce);
 	if (ret < 0) {
 		lota_err("token quote nonce computation failed: %s",
 			 strerror(-ret));
@@ -1462,14 +1936,8 @@ static void handle_get_token(struct ipc_context *ctx, struct ipc_client *client,
 		lota_err("tpm_quote failed: %s", tpm_strerror(ret));
 		fail = true;
 		/*
-		 * tpm_quote() latches lockout_active on the tpm_context the
-		 * first time TPM2_RC_LOCKOUT is observed. The continuous
-		 * attestation loop folds that bit into ctx->status_flags on
-		 * its next round, but GET_TOKEN may be the path that triggered
-		 * the transition. Surface LOTA_IPC_ERR_TPM_LOCKOUT directly
-		 * and seed the IPC status so the next request short-circuits
-		 * at the early-reject branch above instead of repeating the
-		 * doomed quote.
+		 * GET_TOKEN may see the lockout first: seed the status so the
+		 * next request stops at the early refusal.
 		 */
 		if (tpm_is_locked_out(ctx->tpm)) {
 			fail_code = LOTA_IPC_ERR_TPM_LOCKOUT;
@@ -1483,9 +1951,10 @@ static void handle_get_token(struct ipc_context *ctx, struct ipc_client *client,
 		goto out;
 	}
 
-	/* check buffer space */
-	total_size = LOTA_IPC_TOKEN_HEADER_SIZE + pid_list_size +
-		     image_list_size + quote.attest_size + quote.signature_size;
+	total_size =
+		LOTA_IPC_TOKEN_HEADER_SIZE + pid_list_size +
+		(size_t)token_pid_count * LOTA_IPC_TOKEN_REGISTRY_DIGEST_SIZE +
+		quote.attest_size + quote.signature_size;
 	if (total_size > LOTA_IPC_MAX_PAYLOAD) {
 		lota_err("token too large (%zu bytes): too many protected PIDs",
 			 total_size);
@@ -1509,15 +1978,18 @@ static void handle_get_token(struct ipc_context *ctx, struct ipc_client *client,
 
 	data_ptr = client->send_buf + LOTA_IPC_RESPONSE_SIZE +
 		   LOTA_IPC_TOKEN_HEADER_SIZE;
-	for (uint32_t i = 0; i < runtime_pid_count; i++) {
+	for (uint32_t i = 0; i < token_pid_count; i++) {
 		uint8_t pid_le[4];
 		lota__write_le32(pid_le, runtime_pids[i]);
 		memcpy(data_ptr, pid_le, sizeof(pid_le));
 		data_ptr += sizeof(pid_le);
 	}
-	if (image_list_size > 0 && image_digests) {
-		memcpy(data_ptr, image_digests, image_list_size);
-		data_ptr += image_list_size;
+	if (token_pid_count > 0) {
+		size_t len = (size_t)token_pid_count *
+			     LOTA_IPC_TOKEN_REGISTRY_DIGEST_SIZE;
+
+		memcpy(data_ptr, registry_digests, len);
+		data_ptr += len;
 	}
 	memcpy(data_ptr, quote.attest_data, quote.attest_size);
 	data_ptr += quote.attest_size;
@@ -1532,7 +2004,7 @@ static void handle_get_token(struct ipc_context *ctx, struct ipc_client *client,
 	client->send_offset = 0;
 
 out:
-	/* leave the TPM where the attestation loop expects to find it */
+	/* back to the first profile */
 	if (rebound) {
 		int rb = tpm_bind_profile(ctx->tpm, &ctx->profiles[0].paths);
 
@@ -1549,26 +2021,59 @@ out:
 				(size_t)runtime_pid_count * sizeof(uint32_t));
 		free(runtime_pids);
 	}
-	if (image_digests) {
-		OPENSSL_cleanse(image_digests, image_list_size);
-		free(image_digests);
+	if (registry_digests) {
+		OPENSSL_cleanse(registry_digests, registry_list_size);
+		free(registry_digests);
 	}
+	free(in_token);
+	free(objs);
+	free(hist_keys);
+	free(hist_vals);
+	free(actor_keys);
+	free(actor_vals);
+	free(actors);
+	registry_clear(&next_registry);
 	ipc_secure_bzero(&quote, sizeof(quote));
+
+	/* journal only news; the client is answered every round */
+	{
+		int answer = fail ? (int)fail_code :
+				    STANDING_ANSWER_NOTHING_WRONG;
+		uint64_t held = 0;
+		char held_clause[80];
+
+		if (standing_answer_note(&client->token_answer, answer, refusal,
+					 &held)) {
+			standing_answer_held_clause(held_clause,
+						    sizeof(held_clause), held);
+
+			if (refusal_level == LOG_ERR)
+				lota_err("%s%s", refusal, held_clause);
+			else if (refusal_level == LOG_WARNING)
+				lota_warn("%s%s", refusal, held_clause);
+			else if (!fail && held > 0)
+				lota_info(
+					"GET_TOKEN for pid=%d is answered again%s",
+					client->peer_pid, held_clause);
+
+			/* silent refusal: nothing withheld, nothing counted */
+			if (refusal_level < 0 && fail)
+				client->token_answer.stated = false;
+		} else if (client->token_answer.stated) {
+			g_token_answer_repeats++;
+		}
+	}
+
 	if (fail)
 		build_error_response(client, fail_code);
 }
 
 /*
- * Handle SET_PROFILE command
+ * Bind this connection to one publisher, named by the SHA-256 of its CA trust
+ * anchor SubjectPublicKeyInfo.
  *
- * Binds this connection to one publisher, named by the SHA-256 of that publisher's
- * CA trust anchor SubjectPublicKeyInfo.
- * From here on the connection's token is signed by that publisher's AIK
- * and its status is that publisher's verdict.
- *
- * An id the host has no profile for is refused rather than ignored:
- * title that asked for publisher B and silently got publisher A's answers would
- * be told its machine is trusted on evidence B never sees.
+ * An id without a profile is refused: a title that asked for one publisher must
+ * not read another's answers.
  */
 static void handle_set_profile(struct ipc_context *ctx,
 			       struct ipc_client *client,
@@ -1602,10 +2107,9 @@ static void handle_set_profile(struct ipc_context *ctx,
 			continue;
 
 		/*
-		 * Answering to publisher hands them stable handle on this machine,
-		 * so somebody here has to have agreed to it.
-		 * The title is told which case it is, because "nobody agreed yet"
-		 * is a screen to show, not a failure to report
+		 * Answering to a publisher hands them a stable handle on this
+		 * machine, so somebody here has to have agreed. The own code
+		 * lets the title show a screen.
 		 */
 		if (profile_consent_time(&ctx->profiles[i].paths, &agreed) ==
 		    -ENOENT) {
@@ -1618,8 +2122,8 @@ static void handle_set_profile(struct ipc_context *ctx,
 		}
 
 		/*
-		 * A publisher with no key yet needs a free handle; refuse here
-		 * rather than let the session fail at the first GET_TOKEN.
+		 * A publisher with no key yet needs a free handle: refused here
+		 * so the session does not fail at its first GET_TOKEN.
 		 */
 		if (ctx->tpm &&
 		    profile_aik_handle_load(&ctx->profiles[i].paths,
@@ -1654,13 +2158,10 @@ static void handle_set_profile(struct ipc_context *ctx,
 			ctx->profiles[i].sessions == 1 ? "" : "s");
 
 		/*
-		 * Title asking for a publisher this host has never enrolled with
-		 * is the trigger the runtime enrollment exists for.
-		 * Ask the attestation loop to run it -- the ceremony is TLS round
-		 * trip and TPM credential activation, which is not something
-		 * to do inside an IPC reply -- and answer now.
-		 * The connection reads not-attested until it completes,
-		 * which is the truth.
+		 * Never enrolled with this publisher: the attestation loop runs
+		 * the enrollment, a TLS round trip and TPM credential
+		 * activation. The connection reads not attested until it
+		 * completes.
 		 */
 		{
 			struct enroll_state st;
@@ -1723,8 +2224,7 @@ static void profile_id_to_hex(const uint8_t id[32], char *out, size_t out_len)
 		snprintf(out + i * 2, 3, "%02x", id[i]);
 }
 
-/* Reverse of the above;
- * malformed stored id yields zeros, which match no publisher a peer can name */
+/* Reverse of the above; a malformed stored id yields zeros */
 static void profile_id_from_hex(const char *hex, uint8_t out[32])
 {
 	memset(out, 0, 32);
@@ -1744,26 +2244,9 @@ static void profile_id_from_hex(const char *hex, uint8_t out[32])
 }
 
 /*
- * Returns true when the agent binary on disk is no longer the one this process
- * is running, ie a package update has landed and its effect is waiting on cold boot.
- *
- * The distinction matters to whoever is looking at a screen.
- * Attestation keeps succeeding here, and correctly so:
- * PCR 14 commits to the running build and the report carries that build's hash,
- * so the machine is exactly what it claims to be.
- *
- * What has changed is that the *next* boot will present a different one,
- * and PCR 14 cannot be re-extended without a hardware reset.
- *
- * Saying so while everything still works is the difference between player
- * rebooting when it suits them and a player discovering it when a game refuses
- * to start.
- *
- * /proc/self/exe still resolves to the replaced inode, which is the whole reason
- * the running hash stays valid, so the readlink target carries " (deleted)" suffix
- * once the package manager has swapped the file.
- * That suffix is the cheapest reliable signal available: hashing the path again
- * would re-read the same unlinked inode.
+ * True when /proc/self/exe ends in " (deleted)": the file of the running binary
+ * was replaced or removed. PCR 14 commits to the running build and resets on
+ * every boot, so an update takes effect after a reboot.
  */
 static bool agent_binary_replaced_on_disk(void)
 {
@@ -1781,8 +2264,7 @@ static bool agent_binary_replaced_on_disk(void)
 		      suffix_len) == 0;
 }
 
-/* Fold every publisher's verdict into the one answer title
- * that named no publisher reads */
+/* Fold every publisher's verdict into the answer of a title naming nobody */
 static void recompute_host_attestation(struct ipc_context *ctx)
 {
 	struct attest_aggregate agg;
@@ -1796,21 +2278,20 @@ static void recompute_host_attestation(struct ipc_context *ctx)
 		flags &= ~(uint32_t)LOTA_STATUS_ATTESTED;
 
 	/*
-	 * host whose every publisher runs light never reports at all,
-	 * so the host-wide answer says which case it is:
-	 * title that names nobody would otherwise read a bare NOT ATTESTED
-	 * and conclude the machine failed something
+	 * Nothing reports: TOKEN_ONLY tells a title naming nobody why it is not
+	 * attested.
 	 */
 	if (ctx->profile_count > 0 && agg.reporting == 0)
 		flags |= LOTA_STATUS_TOKEN_ONLY;
 	else
 		flags &= ~(uint32_t)LOTA_STATUS_TOKEN_ONLY;
 
-	/*
-	 * Re-checked on every fold rather than once at startup:
-	 * the update lands while this process runs,
-	 * and the point is to say so from the moment it does.
-	 */
+	if (agg.reenrolling)
+		flags |= LOTA_STATUS_REENROLLING;
+	else
+		flags &= ~(uint32_t)LOTA_STATUS_REENROLLING;
+
+	/* the update lands while this process runs */
 	if (agent_binary_replaced_on_disk())
 		flags |= LOTA_STATUS_UPDATE_PENDING;
 	else
@@ -1822,7 +2303,6 @@ static void recompute_host_attestation(struct ipc_context *ctx)
 /*
  * Set LOTA_STATUS_TPM_LOCKOUT while the loop or this process sees a lockout,
  * clear it when neither does, so clearing the chip needs no restart.
- * Transitions are logged here: this is the journal an operator reads.
  */
 static void adopt_loop_observations(struct ipc_context *ctx,
 				    const struct lota_ipc_attest_sync *hdr)
@@ -1833,8 +2313,8 @@ static void adopt_loop_observations(struct ipc_context *ctx,
 	bool locked;
 
 	/*
-	 * Our latch clears only on a successful call, which the gate never
-	 * makes; a round the loop completed proves the chip works again.
+	 * The early refusal makes no TPM call that could clear our latch;
+	 * a round the loop completed shows the chip works.
 	 */
 	if (mine && !reported && hdr->attest_count > ctx->attest_count) {
 		tpm_reset_lockout_state(ctx->tpm);
@@ -1859,11 +2339,10 @@ static void adopt_loop_observations(struct ipc_context *ctx,
 /*
  * Adopt the attestation loop's counters and announce any round they show.
  *
- * The loop sends running totals, not events, so a round is seen as a counter
- * going up. That raises the ATTEST event for subscribers and the AttestationResult
- * D-Bus signal. Both counters can rise in one sync when the loop reports several
- * publishers, so pass and fail are signalled separately.
- * A counter that drops, as after a loop restart, is adopted silently.
+ * The loop sends running totals, so a round shows as a counter going up.
+ * Both can rise in one sync when it reports several publishers, so pass and fail
+ * are signalled separately. A counter that drops, as after a loop restart,
+ * is adopted silently.
  */
 static void adopt_attest_counters(struct ipc_context *ctx,
 				  const struct lota_ipc_attest_sync *hdr)
@@ -1888,17 +2367,12 @@ static void adopt_attest_counters(struct ipc_context *ctx,
 }
 
 /*
- * Handle SYNC_ATTEST -- the state exchange with the agent's attestation loop.
+ * The state exchange with the attestation loop: it hands over the verdict it
+ * holds for each publisher and reads back the sessions and enrollment requests.
  *
- * One round trip, both directions:
- * the loop hands over the verdict it holds for each publisher, and reads back
- * the sessions and the enrollment request that only the socket owner sees.
- * Neither process can answer a title on its own, and only one of them can own
- * the socket.
- *
- * enroll_pending is cleared as it is handed over:
- * it is a request, not a state, and the loop carries its own backoff for ceremony
- * that fails. A later SET_PROFILE raises it again.
+ * enroll_pending is cleared as it is handed over: the loop keeps its own
+ * backoff for an enrollment that fails, and a later SET_PROFILE raises it
+ * again.
  */
 static void handle_sync_attest(struct ipc_context *ctx,
 			       struct ipc_client *client,
@@ -1912,8 +2386,8 @@ static void handle_sync_attest(struct ipc_context *ctx,
 	uint32_t emitted = 0;
 
 	if (!ipc_client_is_agent_peer(client)) {
-		lota_warn("SYNC_ATTEST denied for uid=%d pid=%d: not this "
-			  "agent binary",
+		lota_warn("SYNC_ATTEST denied for uid=%d pid=%d: other uid or "
+			  "stale pid",
 			  client->peer_uid, client->peer_pid);
 		build_error_response(client, LOTA_IPC_ERR_ACCESS_DENIED);
 		return;
@@ -1946,16 +2420,12 @@ static void handle_sync_attest(struct ipc_context *ctx,
 				continue;
 
 			ctx->profiles[j].attested = v.attested != 0;
+			ctx->profiles[j].reenrolling = v.reenrolling != 0;
 			ctx->profiles[j].valid_until = v.valid_until;
 			break;
 		}
 	}
 
-	/*
-	 * Loop is the process that attests, so its tallies are the host's.
-	 * Assigned after the response is built and the status recomputed,
-	 * because ipc_update_status() stamps last_attest_time with now
-	 */
 	resp->magic = LOTA_IPC_MAGIC;
 	resp->version = LOTA_IPC_VERSION;
 	resp->result = LOTA_IPC_OK;
@@ -1987,11 +2457,7 @@ static void handle_sync_attest(struct ipc_context *ctx,
 	client->send_len = LOTA_IPC_RESPONSE_SIZE + resp->payload_len;
 	client->send_offset = 0;
 
-	/*
-	 * Loop is subscribed by the act of syncing, to publisher events only:
-	 * session opening is what it must not sleep through,
-	 * and it has no use for the status changes it is itself the source of
-	 */
+	/* publisher events only: a session opening must wake the loop */
 	client->attest_peer = true;
 	client->subscribed = true;
 	client->event_mask = LOTA_IPC_EVENT_PROFILE;
@@ -1999,27 +2465,17 @@ static void handle_sync_attest(struct ipc_context *ctx,
 	adopt_loop_observations(ctx, &hdr);
 	recompute_host_attestation(ctx);
 	adopt_attest_counters(ctx, &hdr);
-
-	if (ctx->on_attest_sync)
-		ctx->on_attest_sync(ctx->on_attest_sync_user);
 }
 
 /*
- * Handle SUBSCRIBE command
- *
- * Registers or cancels per-connection push notifications.
- * event_mask = 0 cancels any existing subscription.
- *
- * Any connected client may subscribe. Bits the caller may not have are dropped,
- * so a title asking for everything gets what is meant for it;
- * the request fails only if nothing is left.
+ * event_mask = 0 cancels the subscription. Bits the caller may not have are
+ * dropped; the request fails only if nothing is left.
  */
 static void handle_subscribe(struct ipc_context *ctx, struct ipc_client *client,
 			     const uint8_t *payload, uint32_t payload_len)
 {
 	struct lota_ipc_response *resp = (void *)client->send_buf;
 	struct lota_ipc_subscribe_request sub;
-	(void)ctx;
 
 	if (payload_len < sizeof(sub)) {
 		build_error_response(client, LOTA_IPC_ERR_BAD_REQUEST);
@@ -2046,6 +2502,7 @@ static void handle_subscribe(struct ipc_context *ctx, struct ipc_client *client,
 
 		client->subscribed = true;
 		client->event_mask = mask;
+		client->told_flags = client_status_word(ctx, client);
 	}
 
 	resp->magic = LOTA_IPC_MAGIC;
@@ -2080,9 +2537,8 @@ static int u32_cmp(const void *a, const void *b)
 }
 
 /*
- * Production liveness predicate: pid whose /proc/<pid>/stat cannot be read is
- * process that has gone. That file is world-readable and is not gated by
- * the dumpable flag, so this works against hardened peer.
+ * A pid whose /proc/<pid>/stat cannot be read counts as gone. That file is
+ * world-readable, so this works on a process with dumpable cleared.
  */
 static bool protect_pid_is_alive(uint32_t pid, void *ctx)
 {
@@ -2093,19 +2549,8 @@ static bool protect_pid_is_alive(uint32_t pid, void *ctx)
 }
 
 /*
- * Drop every protected PID whose process has exited.
- *
- * Kernel already did this to its own map through lota_task_free;
- * this is the agent's copy catching up.
- *
- * Run before every read of the set rather than on timer, because the read is
- * the only place stale entry does harm -- and it does it to every title at once,
- * since PID that no longer resolves cannot be measured and the measurement fails
- * closed. The coverage answer runs it itself, which is what keeps a read path
- * that folds coverage from forgetting.
- *
- * The mutation epoch moves whenever the set does, so relying party comparing epochs
- * never sees the same one with different set.
+ * Drop every protected PID whose process has exited; lota_task_free drops it
+ * from the kernel's map. A changed set moves the epoch.
  */
 static void runtime_protect_reap_exited(void)
 {
@@ -2138,12 +2583,7 @@ static void runtime_protect_reap_exited(void)
 		return;
 	}
 
-	/*
-	 * map entry is already gone -- the kernel dropped it on exit --
-	 * so this is best-effort tidy of a PID the map may have recycled
-	 * to nobody.
-	 * Failure here changes nothing the token says.
-	 */
+	/* lota_task_free drops the map entry: best effort */
 	for (int i = 0; i < count; i++) {
 		uint32_t pid = g_agent.policy_protect_pids[i];
 		bool still_kept = false;
@@ -2171,6 +2611,139 @@ static void runtime_protect_reap_exited(void)
 	g_agent.policy_protect_pid_count = kept_count;
 	g_agent.policy_protect_epoch += 1;
 	agent_globals_unlock(&g_agent);
+}
+
+static int protect_pid_adopt(uint32_t pid, void *ctx)
+{
+	struct bpf_instance_member m;
+	int ret;
+
+	(void)ctx;
+	ret = bpf_loader_adopt_instance_member(&g_agent.bpf_ctx, pid, &m);
+	if (ret > 0 &&
+	    protect_owner_note(&g_protect_owners, pid, m.start_ticks,
+			       m.root_tgid, m.root_start_ticks, NULL) < 0)
+		lota_warn("PID %u joins the runtime set for no publisher: "
+			  "owner table full",
+			  pid);
+	return ret;
+}
+
+/* Every running process but the agent, from /proc */
+static int list_running_pids(uint32_t **out, int *out_count)
+{
+	uint32_t self = (uint32_t)getpid();
+	uint32_t *pids = NULL;
+	struct dirent *de;
+	int count = 0;
+	int cap = 0;
+	DIR *dir;
+
+	*out = NULL;
+	*out_count = 0;
+
+	dir = opendir("/proc");
+	if (!dir)
+		return -errno;
+
+	while ((de = readdir(dir)) != NULL) {
+		unsigned long val;
+		char *end;
+
+		if (de->d_name[0] < '1' || de->d_name[0] > '9')
+			continue;
+		errno = 0;
+		val = strtoul(de->d_name, &end, 10);
+		if (errno || *end || val > UINT32_MAX || val == self)
+			continue;
+
+		if (count == cap) {
+			int next_cap = cap ? cap * 2 : 256;
+			uint32_t *next;
+
+			next = realloc(pids, (size_t)next_cap * sizeof(*pids));
+			if (!next) {
+				free(pids);
+				closedir(dir);
+				return -ENOMEM;
+			}
+			pids = next;
+			cap = next_cap;
+		}
+		pids[count++] = (uint32_t)val;
+	}
+	closedir(dir);
+
+	*out = pids;
+	*out_count = count;
+	return 0;
+}
+
+/*
+ * Add the processes a protected one created: the kernel protects them from
+ * their first instruction, and only the root of the tree was named here.
+ */
+static void runtime_protect_adopt_members(void)
+{
+	uint32_t *cands = NULL;
+	uint32_t *next = NULL;
+	int cand_count = 0;
+	int next_count = 0;
+	int count;
+	int ret;
+
+	if (g_agent.bpf_ctx.instance_fd < 0)
+		return;
+
+	count = g_agent.policy_protect_pid_count;
+	if (count < 0 || (count > 0 && !g_agent.policy_protect_pids))
+		return;
+
+	if (g_agent.policy_protect_epoch == UINT64_MAX)
+		return;
+
+	if (list_running_pids(&cands, &cand_count) < 0)
+		return;
+
+	next = calloc(LOTA_MAX_PROTECTED_PIDS, sizeof(*next));
+	if (!next)
+		goto out;
+
+	ret = protect_pids_adopt(g_agent.policy_protect_pids, count, cands,
+				 cand_count, protect_pid_adopt, NULL,
+				 LOTA_MAX_PROTECTED_PIDS, next, &next_count);
+	if (ret <= 0)
+		goto out;
+
+	for (int i = count; i < next_count; i++)
+		lota_info("PID %u runs in a protected instance; adding it to "
+			  "the runtime set",
+			  next[i]);
+
+	agent_globals_lock(&g_agent);
+	if (g_agent.policy_protect_pids) {
+		OPENSSL_cleanse(g_agent.policy_protect_pids,
+				(size_t)count * sizeof(uint32_t));
+		free(g_agent.policy_protect_pids);
+	}
+	g_agent.policy_protect_pids = next;
+	g_agent.policy_protect_pid_count = next_count;
+	g_agent.policy_protect_epoch += 1;
+	agent_globals_unlock(&g_agent);
+	next = NULL;
+
+out:
+	free(next);
+	free(cands);
+}
+
+/* Bring the set in step with the kernel: exited processes out, members in */
+static void runtime_protect_catch_up(void)
+{
+	runtime_protect_reap_exited();
+	runtime_protect_adopt_members();
+	protect_owners_retain(&g_protect_owners, g_agent.policy_protect_pids,
+			      g_agent.policy_protect_pid_count);
 }
 
 static int build_canonical_runtime_pid_list(uint32_t **out_pids,
@@ -2245,184 +2818,125 @@ static int pid_set_add(const uint32_t *pids, int count, uint32_t pid,
 		memcpy(new_pids, pids, (size_t)count * sizeof(uint32_t));
 	new_pids[count] = pid;
 
-	/* keep sorted invariant */
-	for (int i = count; i > 0; i--) {
-		if (new_pids[i - 1] <= new_pids[i])
-			break;
-		uint32_t tmp = new_pids[i - 1];
-		new_pids[i - 1] = new_pids[i];
-		new_pids[i] = tmp;
-	}
-
 	*out = new_pids;
 	*out_count = count + 1;
 	return 0;
 }
 
-static int pid_set_remove(const uint32_t *pids, int count, uint32_t pid,
-			  uint32_t **out, int *out_count)
+/*
+ * 0 when @pid has no tracer. A process under one is refused protection:
+ * the LSM stops new attaches, not the one already there.
+ */
+static int protect_target_untraced(uint32_t pid)
 {
-	if (!out || !out_count)
-		return -EINVAL;
-	*out = NULL;
-	*out_count = 0;
-	if (count < 0)
-		return -EINVAL;
-	if (pid == 0)
-		return -EINVAL;
+	long tracer = 0;
+	int ret;
 
-	if (!pid_set_contains(pids, count, pid)) {
-		uint32_t *copy = NULL;
-		if (count > 0) {
-			copy = calloc((size_t)count, sizeof(uint32_t));
-			if (!copy)
-				return -ENOMEM;
-			memcpy(copy, pids, (size_t)count * sizeof(uint32_t));
-		}
-		*out = copy;
-		*out_count = count;
-		return 0;
+	ret = hardening_read_tracer_pid((pid_t)pid, &tracer);
+	if (ret == -EPERM)
+		lota_warn("Refusing PROTECT_PID %u: traced by pid %ld, "
+			  "which protection does not detach",
+			  pid, tracer);
+	else if (ret < 0)
+		lota_warn("Refusing PROTECT_PID %u: cannot read its tracer: %s",
+			  pid, strerror(-ret));
+	return ret;
+}
+
+/* @pid is protected for the publisher @client named */
+static void protect_owner_note_add(const struct ipc_client *client,
+				   uint32_t pid, uint64_t ticks)
+{
+	const char *publisher = client->profile ? client->profile->paths.id :
+						  NULL;
+
+	if (protect_owner_note(&g_protect_owners, pid, ticks, pid, ticks,
+			       publisher) < 0)
+		lota_warn("PID %u is protected for no publisher: owner table "
+			  "full",
+			  pid);
+}
+
+static void protect_pid_reply(struct ipc_client *client)
+{
+	struct lota_ipc_response *resp = (void *)client->send_buf;
+	struct lota_ipc_policy_update *out;
+
+	resp->magic = LOTA_IPC_MAGIC;
+	resp->version = LOTA_IPC_VERSION;
+	resp->result = LOTA_IPC_OK;
+	resp->payload_len = sizeof(*out);
+	out = (void *)(client->send_buf + LOTA_IPC_RESPONSE_SIZE);
+	memcpy(out->policy_digest, g_agent.policy_digest,
+	       sizeof(out->policy_digest));
+	out->_reserved1 = 0;
+	client->send_len = LOTA_IPC_RESPONSE_SIZE + sizeof(*out);
+	client->send_offset = 0;
+}
+
+/*
+ * 0 when @pid still names the process @pidfd holds, with @ticks its start
+ * time. Asked after the map holds @pid: a process alive then keeps its PID.
+ */
+static int protect_target_live(int pidfd, uint32_t pid, uint64_t *ticks)
+{
+	if (read_pid_start_time_ticks((pid_t)pid, ticks) < 0 ||
+	    pidfd_exited(pidfd)) {
+		lota_warn("Refusing PROTECT_PID %u: the process exited", pid);
+		return -ESRCH;
 	}
-
-	uint32_t *new_pids = NULL;
-	if (count - 1 > 0) {
-		new_pids = calloc((size_t)count - 1, sizeof(uint32_t));
-		if (!new_pids)
-			return -ENOMEM;
-	}
-
-	int w = 0;
-	for (int i = 0; i < count; i++) {
-		if (pids[i] == pid)
-			continue;
-		if (new_pids)
-			new_pids[w] = pids[i];
-		w++;
-	}
-
-	*out = new_pids;
-	*out_count = count - 1;
 	return 0;
 }
 
-static void handle_protect_pid_update(struct ipc_context *ctx,
-				      struct ipc_client *client,
-				      const uint8_t *payload,
-				      uint32_t payload_len, bool add)
+static void protect_peer(struct ipc_client *client, int pidfd, uint32_t pid)
 {
-	struct lota_ipc_response *resp = (void *)client->send_buf;
-	struct lota_ipc_pid_request req;
-	struct lota_ipc_policy_update *out;
-	uint32_t pid;
 	uint32_t *new_pids = NULL;
 	int new_count = 0;
+	uint64_t ticks = 0;
 	int ret;
-	int had;
-	bool mutated = false;
-	bool self_target;
 
-	(void)ctx;
-
-	if (payload_len < sizeof(req)) {
-		build_error_response(client, LOTA_IPC_ERR_BAD_REQUEST);
-		return;
-	}
-	memcpy(&req, payload, sizeof(req));
-	pid = req.pid;
-	if (pid == 0) {
-		build_error_response(client, LOTA_IPC_ERR_BAD_REQUEST);
-		return;
-	}
-
-	/*
-	 * Privilege model:
-	 * - Registering a third-party PID still requires
-	 *   ipc_client_is_privileged (same UID + trusted executable).
-	 * - A process registering its own PID is allowed without the
-	 *   trusted-executable gate because opting yourself in to
-	 *   stricter LSM enforcement is not a privilege escalation.
-	 *   PID identity is still verified against the live
-	 *   start_time_ticks so a PID-recycle attacker cannot use the
-	 *   shortcut.
-	 * - UNPROTECT_PID is privileged-only regardless of target: a
-	 *   process unprotecting itself would loosen the gate against
-	 *   its own task and break the threat model.
-	 */
-	self_target = add && (req.pid == (uint32_t)client->peer_pid);
-
-	if (self_target) {
-		uint64_t current_ticks = 0;
-
-		if (client->peer_start_time_ticks == 0 ||
-		    read_pid_start_time_ticks(client->peer_pid,
-					      &current_ticks) < 0 ||
-		    current_ticks != client->peer_start_time_ticks) {
-			lota_warn("PROTECT_SELF denied for uid=%d pid=%d "
-				  "(stale PID identity)",
-				  client->peer_uid, client->peer_pid);
-			build_error_response(client,
-					     LOTA_IPC_ERR_ACCESS_DENIED);
-			return;
-		}
-	} else if (!ipc_client_is_privileged(ctx, client)) {
-		lota_warn("%s denied for uid=%d pid=%d target=%u",
-			  add ? "PROTECT_PID" : "UNPROTECT_PID",
-			  client->peer_uid, client->peer_pid, pid);
-		build_error_response(client, LOTA_IPC_ERR_ACCESS_DENIED);
-		return;
-	}
-
-	if (add && check_protect_pid_rate_limit(client->peer_uid) < 0) {
-		lota_warn(
-			"rate limited PROTECT_PID for uid=%d pid=%d target=%u",
-			client->peer_uid, client->peer_pid, pid);
+	if (check_protect_pid_rate_limit(client->peer_uid) < 0) {
+		lota_warn("rate limited PROTECT_PID for uid=%d pid=%u",
+			  client->peer_uid, pid);
 		build_error_response(client, LOTA_IPC_ERR_RATE_LIMITED);
 		return;
 	}
 
 	/*
-	 * Runtime PID policy is a change to what the enforcement object holds,
-	 * and it is judged against the snapshot the startup policy left behind.
-	 * An agent that applied none has nothing to change and nothing to judge
-	 * against, which is its ordinary state and not a broken daemon.
+	 * Runtime PID policy changes what the startup policy left behind.
+	 * An agent that applied none has nothing to change.
 	 */
 	if (!g_agent.policy_snapshot_set) {
-		lota_warn(
-			"Refusing PROTECT_PID for uid=%d pid=%d target=%u: this agent applied no startup policy, so it enforces nothing and has no runtime PID policy to change",
-			client->peer_uid, client->peer_pid, pid);
+		lota_warn("Refusing PROTECT_PID for uid=%d pid=%u: this agent "
+			  "applied no startup policy, so it enforces nothing "
+			  "and has no runtime PID policy to change",
+			  client->peer_uid, pid);
 		build_error_response(client, LOTA_IPC_ERR_NO_ENFORCEMENT);
 		return;
 	}
 
 	if (!g_agent.policy_digest_set) {
-		lota_err(
-			"Refusing PROTECT_PID for uid=%d pid=%d target=%u: the startup policy is applied but its digest is unset, which nothing should be able to produce",
-			client->peer_uid, client->peer_pid, pid);
+		lota_err("Refusing PROTECT_PID for uid=%d pid=%u: the startup "
+			 "policy is applied but its digest is unset, which "
+			 "nothing should be able to produce",
+			 client->peer_uid, pid);
 		build_error_response(client, LOTA_IPC_ERR_INTERNAL);
 		return;
 	}
 
-	/* same catch-up, so idempotent no-op is judged against the processes
-	 * that are actually running */
-	runtime_protect_reap_exited();
-
-	had = pid_set_contains(g_agent.policy_protect_pids,
-			       g_agent.policy_protect_pid_count, pid);
+	/* judge the no-op against the running processes */
+	runtime_protect_catch_up();
 
 	/* idempotent no-op: return current digest */
-	if ((add && had) || (!add && !had)) {
-		resp->magic = LOTA_IPC_MAGIC;
-		resp->version = LOTA_IPC_VERSION;
-		resp->result = LOTA_IPC_OK;
-		resp->payload_len = sizeof(*out);
-		out = (void *)(client->send_buf + LOTA_IPC_RESPONSE_SIZE);
-		memcpy(out->policy_digest, g_agent.policy_digest,
-		       sizeof(out->policy_digest));
-		out->protect_pid_count =
-			(uint32_t)g_agent.policy_protect_pid_count;
-		out->_reserved1 = 0;
-		client->send_len = LOTA_IPC_RESPONSE_SIZE + sizeof(*out);
-		client->send_offset = 0;
+	if (pid_set_contains(g_agent.policy_protect_pids,
+			     g_agent.policy_protect_pid_count, pid)) {
+		if (protect_target_live(pidfd, pid, &ticks) < 0) {
+			build_error_response(client,
+					     LOTA_IPC_ERR_ACCESS_DENIED);
+			return;
+		}
+		protect_owner_note_add(client, pid, ticks);
+		protect_pid_reply(client);
 		return;
 	}
 
@@ -2433,112 +2947,105 @@ static void handle_protect_pid_update(struct ipc_context *ctx,
 		return;
 	}
 
-	if (add) {
-		uint32_t required_slots =
-			(uint32_t)g_agent.policy_protect_pid_count +
-			(had ? 0u : 1u);
-
-		if (required_slots > LOTA_MAX_PROTECTED_PIDS) {
-			lota_warn("Refusing PROTECT_PID %u: protected PID map "
-				  "capacity reached "
-				  "(%d)",
-				  pid, LOTA_MAX_PROTECTED_PIDS);
-			build_error_response(client, LOTA_IPC_ERR_BAD_REQUEST);
-			return;
-		}
+	if ((uint32_t)g_agent.policy_protect_pid_count + 1u >
+	    LOTA_MAX_PROTECTED_PIDS) {
+		lota_warn("Refusing PROTECT_PID %u: protected PID map "
+			  "capacity reached "
+			  "(%d)",
+			  pid, LOTA_MAX_PROTECTED_PIDS);
+		build_error_response(client, LOTA_IPC_ERR_BAD_REQUEST);
+		return;
 	}
 
-	/* attempt BPF update */
-	if (add) {
-		ret = bpf_loader_protect_pid(&g_agent.bpf_ctx, pid);
-		if (ret < 0) {
-			lota_err("Failed to protect PID %u (IPC): %s", pid,
-				 strerror(-ret));
-			build_error_response(client, LOTA_IPC_ERR_INTERNAL);
-			return;
-		}
-		mutated = true;
-	} else {
-		ret = bpf_loader_unprotect_pid(&g_agent.bpf_ctx, pid);
-		if (ret < 0) {
-			lota_err("Failed to unprotect PID %u (IPC): %s", pid,
-				 strerror(-ret));
-			build_error_response(client, LOTA_IPC_ERR_INTERNAL);
-			return;
-		}
-		mutated = true;
+	ret = bpf_loader_protect_pid(&g_agent.bpf_ctx, pid);
+	if (ret < 0) {
+		lota_err("Failed to protect PID %u (IPC): %s", pid,
+			 strerror(-ret));
+		build_error_response(client, LOTA_IPC_ERR_INTERNAL);
+		return;
 	}
 
-	/* update runtime PID set (does not affect startup policy digest) */
-	if (add) {
-		ret = pid_set_add(g_agent.policy_protect_pids,
-				  g_agent.policy_protect_pid_count, pid,
-				  &new_pids, &new_count);
-	} else {
-		ret = pid_set_remove(g_agent.policy_protect_pids,
-				     g_agent.policy_protect_pid_count, pid,
-				     &new_pids, &new_count);
+	/*
+	 * Read after the map holds the process, so no attach lands
+	 * between the check and the protection: a tracer seen now
+	 * was attached before it, and stays.
+	 */
+	if (protect_target_untraced(pid) < 0 ||
+	    protect_target_live(pidfd, pid, &ticks) < 0) {
+		if (bpf_loader_unprotect_pid(&g_agent.bpf_ctx, pid) < 0)
+			lota_err("Failed to withdraw protection from "
+				 "PID %u",
+				 pid);
+		build_error_response(client, LOTA_IPC_ERR_ACCESS_DENIED);
+		return;
 	}
+
+	ret = pid_set_add(g_agent.policy_protect_pids,
+			  g_agent.policy_protect_pid_count, pid, &new_pids,
+			  &new_count);
 	if (ret < 0) {
 		lota_err("PID set update failed: %s", strerror(-ret));
-		goto rollback_bpf;
+		(void)bpf_loader_unprotect_pid(&g_agent.bpf_ctx, pid);
+		build_error_response(client, LOTA_IPC_ERR_INTERNAL);
+		return;
 	}
 
-	/* commit runtime PID set while preserving startup-only policy_digest */
-	{
-		agent_globals_lock(&g_agent);
-		if (g_agent.policy_protect_pids) {
-			OPENSSL_cleanse(
-				g_agent.policy_protect_pids,
+	agent_globals_lock(&g_agent);
+	if (g_agent.policy_protect_pids) {
+		OPENSSL_cleanse(g_agent.policy_protect_pids,
 				(size_t)g_agent.policy_protect_pid_count *
 					sizeof(uint32_t));
-			free(g_agent.policy_protect_pids);
-		}
-		g_agent.policy_protect_pids = new_pids;
-		g_agent.policy_protect_pid_count = new_count;
-		g_agent.policy_protect_epoch += 1;
-		agent_globals_unlock(&g_agent);
-		new_pids = NULL;
-		new_count = 0;
+		free(g_agent.policy_protect_pids);
 	}
+	g_agent.policy_protect_pids = new_pids;
+	g_agent.policy_protect_pid_count = new_count;
+	g_agent.policy_protect_epoch += 1;
+	agent_globals_unlock(&g_agent);
 
-	/* success response */
-	resp->magic = LOTA_IPC_MAGIC;
-	resp->version = LOTA_IPC_VERSION;
-	resp->result = LOTA_IPC_OK;
-	resp->payload_len = sizeof(*out);
-	out = (void *)(client->send_buf + LOTA_IPC_RESPONSE_SIZE);
-	memcpy(out->policy_digest, g_agent.policy_digest,
-	       sizeof(out->policy_digest));
-	out->protect_pid_count = (uint32_t)g_agent.policy_protect_pid_count;
-	out->_reserved1 = 0;
-	client->send_len = LOTA_IPC_RESPONSE_SIZE + sizeof(*out);
-	client->send_offset = 0;
-
-	return;
-
-rollback_bpf:
-	if (mutated) {
-		if (add) {
-			(void)bpf_loader_unprotect_pid(&g_agent.bpf_ctx, pid);
-		} else {
-			(void)bpf_loader_protect_pid(&g_agent.bpf_ctx, pid);
-		}
-	}
-	if (new_pids) {
-		OPENSSL_cleanse(new_pids, (size_t)new_count * sizeof(uint32_t));
-		free(new_pids);
-	}
-	build_error_response(client, LOTA_IPC_ERR_INTERNAL);
+	protect_owner_note_add(client, pid, ticks);
+	protect_pid_reply(client);
 }
 
 /*
- * The real uid of @pid, from /proc/<pid>/status.
- *
- * Caller holds a pidfd on the same process, which pins the PID number against
- * reuse, so the line read here belongs to the process that will be signalled
- * and not to a successor wearing its number.
+ * The process that connected protects itself. Its PID comes from the socket,
+ * in the agent's namespace; a PID in the request is refused.
  */
+static void handle_protect_pid(struct ipc_client *client,
+			       const uint8_t *payload, uint32_t payload_len)
+{
+	struct lota_ipc_pid_request req;
+	socklen_t len = sizeof(int);
+	uint32_t pid = 0;
+	int pidfd = -1;
+
+	if (payload_len < sizeof(req)) {
+		build_error_response(client, LOTA_IPC_ERR_BAD_REQUEST);
+		return;
+	}
+	memcpy(&req, payload, sizeof(req));
+	if (req.pid != 0) {
+		build_error_response(client, LOTA_IPC_ERR_BAD_REQUEST);
+		return;
+	}
+
+	if (getsockopt(client->fd, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &len) <
+		    0 ||
+	    pidfd_own_pid(pidfd, &pid, NULL) < 0) {
+		lota_warn("PROTECT_PID denied for uid=%d pid=%d: the process "
+			  "is gone or runs in a PID namespace outside the "
+			  "agent's",
+			  client->peer_uid, client->peer_pid);
+		if (pidfd >= 0)
+			close(pidfd);
+		build_error_response(client, LOTA_IPC_ERR_ACCESS_DENIED);
+		return;
+	}
+
+	protect_peer(client, pidfd, pid);
+	close(pidfd);
+}
+
+/* The real uid of @pid, from /proc/<pid>/status */
 static int read_pid_real_uid(pid_t pid, uint32_t *out_uid)
 {
 	char path[64];
@@ -2571,23 +3078,118 @@ static int read_pid_real_uid(pid_t pid, uint32_t *out_uid)
 }
 
 /*
- * End a protected process on behalf of its owner.
+ * One page of the objects the last token round found mapped in a process,
+ * for its owner calling from the same instance. A PID absent from that
+ * round, or now naming another process, is answered NOT_PROTECTED.
+ */
+static void handle_get_registry(struct ipc_client *client,
+				const uint8_t *payload, uint32_t payload_len)
+{
+	struct lota_ipc_response *resp = (void *)client->send_buf;
+	struct lota_ipc_registry_request req;
+	const struct registry_process *p = NULL;
+	struct proc_instance instance;
+	uint64_t ticks = 0;
+	size_t len = 0;
+	int ret;
+
+	if (payload_len < sizeof(req)) {
+		build_error_response(client, LOTA_IPC_ERR_BAD_REQUEST);
+		return;
+	}
+	memcpy(&req, payload, sizeof(req));
+
+	if (read_pid_start_time_ticks((pid_t)req.pid, &ticks) == 0)
+		p = registry_find(&g_registry, req.pid, ticks);
+	if (!p) {
+		build_error_response(client, LOTA_IPC_ERR_NOT_PROTECTED);
+		return;
+	}
+	if ((uint32_t)client->peer_uid != p->uid ||
+	    !peer_instance(client, &instance) ||
+	    !pid_in_instance(&instance, req.pid)) {
+		build_error_response(client, LOTA_IPC_ERR_ACCESS_DENIED);
+		return;
+	}
+
+	ret = registry_encode_page(p, g_registry.round, req.start,
+				   client->send_buf + LOTA_IPC_RESPONSE_SIZE,
+				   LOTA_IPC_MAX_PAYLOAD, &len);
+	if (ret < 0) {
+		build_error_response(client, ret == -ERANGE ?
+						     LOTA_IPC_ERR_BAD_REQUEST :
+						     LOTA_IPC_ERR_INTERNAL);
+		return;
+	}
+
+	resp->magic = LOTA_IPC_MAGIC;
+	resp->version = LOTA_IPC_VERSION;
+	resp->result = LOTA_IPC_OK;
+	resp->payload_len = (uint32_t)len;
+	client->send_len = LOTA_IPC_RESPONSE_SIZE + len;
+	client->send_offset = 0;
+}
+
+/*
+ * The caller's own last refused file, all zero when none is kept.
+ * The pidfd names the process that connected, not one that took its PID later.
+ */
+static void handle_get_refusal(struct ipc_client *client)
+{
+	struct lota_ipc_response *resp = (void *)client->send_buf;
+	struct lota_ipc_refusal out = { 0 };
+	socklen_t len = sizeof(int);
+	uint64_t at_ns = 0;
+	int pidfd = -1;
+
+	if (getsockopt(client->fd, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &len) ==
+	    0) {
+		if (bpf_loader_get_refusal(&g_agent.bpf_ctx, pidfd, &at_ns,
+					   out.object, sizeof(out.object)) == 0)
+			out.at_ns = at_ns;
+		close(pidfd);
+	}
+
+	memcpy(client->send_buf + LOTA_IPC_RESPONSE_SIZE, &out, sizeof(out));
+	resp->magic = LOTA_IPC_MAGIC;
+	resp->version = LOTA_IPC_VERSION;
+	resp->result = LOTA_IPC_OK;
+	resp->payload_len = sizeof(out);
+	client->send_len = LOTA_IPC_RESPONSE_SIZE + sizeof(out);
+	client->send_offset = 0;
+}
+
+/* The protected processes of @inst other than @target */
+static uint32_t instance_others_protected(const struct proc_instance *inst,
+					  uint32_t target)
+{
+	uint32_t *pids = NULL;
+	uint32_t others = 0;
+	int count;
+
+	agent_globals_lock(&g_agent);
+	count = g_agent.policy_protect_pid_count;
+	if (count > 0)
+		pids = calloc((size_t)count, sizeof(*pids));
+	if (pids)
+		memcpy(pids, g_agent.policy_protect_pids,
+		       (size_t)count * sizeof(*pids));
+	agent_globals_unlock(&g_agent);
+
+	for (int i = 0; pids && i < count; i++) {
+		if (pids[i] != target && pid_in_instance(inst, pids[i]))
+			others++;
+	}
+	free(pids);
+	return others;
+}
+
+/*
+ * End a protected process for its owner or root; terminate_policy_decide()
+ * holds the rule.
  *
- * Protected task takes no signal from anything but itself, the agent
- * or the kernel, which is what stops a cheat from killing the process being
- * measured and also what leaves a player with a hung title and no way out but
- * a reboot.
- *
- * The agent holds the identity the LSM accepts, so it delivers the signal for
- * caller kill(2) would already have allowed -- the owner of the process,
- * or root -- and refuses everything past that.
- *
- * There is no operator privilege gate here on purpose.
- * Requiring a verity-allowlisted caller, as UNPROTECT_PID does, would reproduce
- * the dead end on the machines this exists for: that list is empty on a default
- * install.
- * What keeps the widening honest is that the request cannot be made anywhere but
- * here, so nothing ends a protected process without the agent recording it.
+ * No privilege gate: the LSM lets the caller send these signals itself.
+ * This adds the journal line and the status bit.
  */
 static void handle_terminate_protected(struct ipc_context *ctx,
 				       struct ipc_client *client,
@@ -2599,7 +3201,15 @@ static void handle_terminate_protected(struct ipc_context *ctx,
 	struct lota_ipc_terminate_response *out;
 	struct terminate_request decision_input = { 0 };
 	enum terminate_decision decision;
+	char owner[LOTA_PROFILE_ID_LEN];
+	struct proc_instance instance;
+	bool has_instance;
+	socklen_t len = sizeof(int);
 	uint32_t target_uid = 0;
+	uint64_t ticks = 0;
+	uint32_t caller = 0;
+	bool nested = true;
+	int caller_fd = -1;
 	int pidfd;
 	int uid_ret;
 
@@ -2614,15 +3224,20 @@ static void handle_terminate_protected(struct ipc_context *ctx,
 		return;
 	}
 
-	/*
-	 * Hold the process open before anything is read or decided.
-	 * pidfd pins the PID number for as long as it is open,
-	 * so the /proc entry consulted below and the kill() issued after it
-	 * address one process, even if that process exits in between.
-	 */
-#ifndef SYS_pidfd_open
-#define SYS_pidfd_open 434
-#endif
+	/* @req.pid is read in the agent's PID namespace */
+	if (getsockopt(client->fd, SOL_SOCKET, SO_PEERPIDFD, &caller_fd, &len) <
+		    0 ||
+	    pidfd_own_pid(caller_fd, &caller, &nested) < 0 || nested) {
+		if (caller_fd >= 0)
+			close(caller_fd);
+		lota_warn("TERMINATE_PROTECTED denied for uid=%d pid=%d: send "
+			  "it from the host's PID namespace",
+			  client->peer_uid, client->peer_pid);
+		build_error_response(client, LOTA_IPC_ERR_ACCESS_DENIED);
+		return;
+	}
+	close(caller_fd);
+
 	pidfd = (int)syscall(SYS_pidfd_open, (pid_t)req.pid, 0);
 	if (pidfd < 0) {
 		lota_warn("TERMINATE_PROTECTED for pid=%u from uid=%d: %s",
@@ -2632,6 +3247,10 @@ static void handle_terminate_protected(struct ipc_context *ctx,
 	}
 
 	uid_ret = read_pid_real_uid((pid_t)req.pid, &target_uid);
+	if (uid_ret == 0)
+		uid_ret = read_pid_start_time_ticks((pid_t)req.pid, &ticks);
+	if (uid_ret == 0 && pidfd_exited(pidfd))
+		uid_ret = -ESRCH;
 	if (uid_ret < 0) {
 		close(pidfd);
 		lota_warn("TERMINATE_PROTECTED for pid=%u from uid=%d: cannot "
@@ -2641,8 +3260,7 @@ static void handle_terminate_protected(struct ipc_context *ctx,
 		return;
 	}
 
-	/* judge membership against the processes that are actually running */
-	runtime_protect_reap_exited();
+	runtime_protect_catch_up();
 
 	agent_globals_lock(&g_agent);
 	decision_input.target_is_protected =
@@ -2654,7 +3272,6 @@ static void handle_terminate_protected(struct ipc_context *ctx,
 	decision_input.target_pid = req.pid;
 	decision_input.target_uid = target_uid;
 	decision_input.caller_uid = (uint32_t)client->peer_uid;
-	decision_input.caller_pid = (uint32_t)client->peer_pid;
 	decision_input.agent_pid = (uint32_t)getpid();
 	decision_input.signal = (int)req.signal;
 
@@ -2670,46 +3287,42 @@ static void handle_terminate_protected(struct ipc_context *ctx,
 		return;
 	}
 
-	if (kill((pid_t)req.pid, (int)req.signal) < 0) {
+	snprintf(owner, sizeof(owner), "%s",
+		 protect_owner_publisher(&g_protect_owners, req.pid, ticks));
+	has_instance = pidfd_instance(pidfd, req.pid, &instance);
+
+	if (syscall(SYS_pidfd_send_signal, pidfd, (int)req.signal, NULL, 0) <
+	    0) {
 		int err = errno;
 
 		close(pidfd);
 		lota_err("TERMINATE_PROTECTED failed for pid=%u sig=%u: %s",
 			 req.pid, req.signal, strerror(err));
-		build_error_response(client, LOTA_IPC_ERR_INTERNAL);
+		build_error_response(client, err == ESRCH ?
+						     LOTA_IPC_ERR_BAD_REQUEST :
+						     LOTA_IPC_ERR_INTERNAL);
 		return;
 	}
 	close(pidfd);
 
-	/*
-	 * Recorded at notice level rather than info:
-	 * this is the one path on the machine that ends a measured process,
-	 * and the operator reading back a session wants it beside
-	 * the attestation rounds.
-	 */
 	lota_notice("Protected pid=%u (uid=%u) terminated with signal %u at "
 		    "the request of uid=%d pid=%d",
 		    req.pid, target_uid, req.signal, client->peer_uid,
 		    client->peer_pid);
 
 	/*
-	 * What the publisher gets in exchange for what the player got back:
-	 * the host says for the rest of the boot that a protected process was
-	 * ended here, so session closed locally is not the same silence as process
-	 * that vanished.
-	 * Published through the status word, which the token is built from,
-	 * so both readings agree -- the anti-cheat heartbeat binds the flags it
-	 * read from the status into the nonce the token is quoted over.
-	 *
-	 * Set here rather than through ipc_update_status, which stamps
-	 * the last attestation time: nothing was attested by ending a process.
+	 * The status word says until the agent ends that a protected process
+	 * was ended here: a session closed locally differs from one that
+	 * vanished. A publisher's titles see it for that publisher's processes.
 	 */
 	ctx->protected_terminated = true;
-	if (!(ctx->status_flags & LOTA_STATUS_PROTECTED_TERMINATED)) {
-		ctx->status_flags |= LOTA_STATUS_PROTECTED_TERMINATED;
-		notify_subscribers(ctx, LOTA_IPC_EVENT_STATUS);
-		dbus_emit_status_changed(ctx->dbus, ctx->status_flags);
+	ctx->status_flags |= LOTA_STATUS_PROTECTED_TERMINATED;
+	for (size_t i = 0; owner[0] && i < ctx->profile_count; i++) {
+		if (ctx->profiles[i].has_profile &&
+		    strcmp(ctx->profiles[i].paths.id, owner) == 0)
+			ctx->profiles[i].protected_terminated = true;
 	}
+	publish_status(ctx);
 
 	resp->magic = LOTA_IPC_MAGIC;
 	resp->version = LOTA_IPC_VERSION;
@@ -2718,9 +3331,9 @@ static void handle_terminate_protected(struct ipc_context *ctx,
 	out = (void *)(client->send_buf + LOTA_IPC_RESPONSE_SIZE);
 	out->pid = req.pid;
 	out->signal = req.signal;
-	agent_globals_lock(&g_agent);
-	out->protect_pid_count = (uint32_t)g_agent.policy_protect_pid_count;
-	agent_globals_unlock(&g_agent);
+	out->other_protect_pid_count =
+		has_instance ? instance_others_protected(&instance, req.pid) :
+			       0;
 	out->_reserved1 = 0;
 	client->send_len = LOTA_IPC_RESPONSE_SIZE + sizeof(*out);
 	client->send_offset = 0;
@@ -2797,6 +3410,10 @@ static void process_request(struct ipc_context *ctx, struct ipc_client *client)
 		handle_get_token(ctx, client, payload, payload_len);
 		break;
 
+	case LOTA_IPC_CMD_GET_BOOT_EVIDENCE:
+		handle_get_boot_evidence(ctx, client);
+		break;
+
 	case LOTA_IPC_CMD_SET_PROFILE:
 		handle_set_profile(ctx, client, payload, payload_len);
 		break;
@@ -2806,13 +3423,7 @@ static void process_request(struct ipc_context *ctx, struct ipc_client *client)
 		break;
 
 	case LOTA_IPC_CMD_PROTECT_PID:
-		handle_protect_pid_update(ctx, client, payload, payload_len,
-					  true);
-		break;
-
-	case LOTA_IPC_CMD_UNPROTECT_PID:
-		handle_protect_pid_update(ctx, client, payload, payload_len,
-					  false);
+		handle_protect_pid(client, payload, payload_len);
 		break;
 
 	case LOTA_IPC_CMD_SYNC_ATTEST:
@@ -2821,6 +3432,14 @@ static void process_request(struct ipc_context *ctx, struct ipc_client *client)
 
 	case LOTA_IPC_CMD_TERMINATE_PROTECTED:
 		handle_terminate_protected(ctx, client, payload, payload_len);
+		break;
+
+	case LOTA_IPC_CMD_GET_REGISTRY:
+		handle_get_registry(client, payload, payload_len);
+		break;
+
+	case LOTA_IPC_CMD_GET_REFUSAL:
+		handle_get_refusal(client);
 		break;
 
 	case LOTA_IPC_CMD_SHUTDOWN:
@@ -2840,10 +3459,7 @@ static int handle_client_read(struct ipc_context *ctx,
 	size_t need;
 	struct lota_ipc_request req;
 
-	/*
-	 * Check if the buffer already contains a complete request from a
-	 * previous read (pipelined leftover)
-	 */
+	/* the buffer may already hold a complete pipelined request */
 	if (client->recv_len < LOTA_IPC_REQUEST_SIZE)
 		goto do_recv;
 
@@ -2895,10 +3511,8 @@ have_request:
 		return 0;
 	process_request(ctx, client);
 
-	/* arm EPOLLOUT so the event loop will drive the send */
 	client_arm_send(ctx, client);
 
-	/* preserve any leftover bytes from the next pipelined request */
 	{
 		size_t consumed = LOTA_IPC_REQUEST_SIZE + req.payload_len;
 		if (client->recv_len > consumed) {
@@ -2940,15 +3554,10 @@ static int handle_client_write(struct ipc_context *ctx,
 	}
 
 	if (client->send_offset >= client->send_len) {
-		/* response complete, reset */
 		ipc_secure_bzero(client->send_buf, client->send_len);
 		client->send_len = 0;
 		client->send_offset = 0;
 
-		/*
-		 * deliver pending notification that accumulated
-		 * while the previous send was in progress
-		 */
 		if (client->subscribed && client->notify_pending) {
 			uint32_t pending = client->pending_events;
 			client->notify_pending = false;
@@ -2957,22 +3566,14 @@ static int handle_client_write(struct ipc_context *ctx,
 		}
 
 		/*
-		 * A request that arrived while the previous frame was going out.
-		 *
-		 * handle_client_read() defers it, and this is the only place
-		 * that can take it up again: the bytes are already in the receive
-		 * buffer, so no further EPOLLIN is coming to announce them.
-		 * Left there, the peer waits for an answer to a request this
-		 * process has already read -- which is what made the attestation
-		 * loop time out and drop a connection the daemon still
-		 * considered live.
+		 * A request deferred by handle_client_read(): its bytes are
+		 * already in recv_buf, so no EPOLLIN announces them.
 		 */
 		if (client->send_len == 0 &&
 		    client->recv_len >= LOTA_IPC_REQUEST_SIZE &&
 		    handle_client_read(ctx, client) < 0)
 			return -1;
 
-		/* disarm EPOLLOUT if nothing left to send */
 		if (client->send_len == 0) {
 			struct epoll_event ev;
 			ev.events = EPOLLIN;
@@ -3027,7 +3628,7 @@ static int accept_client(struct ipc_context *ctx, int listen_fd)
 		return ret;
 	}
 
-	client = client_create(ctx, fd, cred.uid, cred.gid, cred.pid);
+	client = client_create(ctx, fd, cred.uid, cred.pid);
 	if (!client) {
 		close(fd);
 		return -ENOMEM;
@@ -3075,19 +3676,12 @@ int ipc_init(struct ipc_context *ctx)
 	}
 
 	/*
-	 * Unlink below is what makes a second server silently replace the first,
-	 * and a title reaching the replacement gets whichever half of the answer
-	 * that process happens to hold.
-	 * So the path is probed first: socket somebody is still answering on is
-	 * not ours to take.
-	 * One that refuses the connection is a leftover, and unlinking that is
-	 * what lets a host recover from an unclean stop.
+	 * A socket somebody still answers on is not ours to take. One that
+	 * refuses the connection is a leftover of an unclean stop.
 	 */
-	if (socket_has_live_listener(LOTA_IPC_SOCKET_PATH)) {
-		lota_err("%s already has a listener; refusing to take it over",
-			 LOTA_IPC_SOCKET_PATH);
-		return -EADDRINUSE;
-	}
+	ret = socket_path_free(LOTA_IPC_SOCKET_PATH);
+	if (ret < 0)
+		return ret;
 
 	ret = open_primary_listener(&ctx->listen_fd);
 	if (ret < 0)
@@ -3125,16 +3719,6 @@ err_listener:
 	return ret;
 }
 
-/*
- * Watch the directory the primary socket lives in.
- *
- * Restarting a socket unit with RemoveOnStop=yes binds a new inode at the path,
- * and titles connect to it while this daemon keeps accepting on the old one.
- * Its LSM refuses PID 1's signals, so unnoticed the host stays enforcing
- * and unreachable until reboot.
- *
- * Failing to watch is not fatal; the daemon just cannot rebind on its own.
- */
 int ipc_watch_socket_path(struct ipc_context *ctx)
 {
 	int fd, ret;
@@ -3166,11 +3750,8 @@ int ipc_socket_watch_fd(const struct ipc_context *ctx)
 }
 
 /*
- * Take the socket path back after something replaced the file.
- *
- * Unlike ipc_init, which refuses a path with a live listener, this takes
- * the path over: the name belongs to this running daemon, and refusing leaves
- * a host only a reboot fixes.
+ * Take the socket path back after something replaced the file,
+ * whatever answers on it: the name belongs to this running daemon.
  */
 static int ipc_rebind_primary(struct ipc_context *ctx)
 {
@@ -3202,7 +3783,7 @@ static int ipc_rebind_primary(struct ipc_context *ctx)
 	}
 
 	ctx->listen_fd = fd;
-	/* The socket is this process's own from here */
+	/* ipc_cleanup() unlinks it from here on */
 	ctx->activated = false;
 	record_listen_identity(ctx);
 
@@ -3219,10 +3800,6 @@ int ipc_socket_was_replaced(const char *path, dev_t dev, ino_t ino)
 	if (!path)
 		return 0;
 
-	/*
-	 * Zero: the path was gone when the listener was armed.
-	 * Nothing to compare against.
-	 */
 	if (ino == 0)
 		return 0;
 
@@ -3242,11 +3819,19 @@ int ipc_recheck_socket(struct ipc_context *ctx)
 		return -EINVAL;
 
 	if (ctx->sock_watch_fd >= 0) {
+		bool named = false;
+
 		while ((len = read(ctx->sock_watch_fd, buf, sizeof(buf))) > 0)
-			;
-		if (len < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+			named |= socket_events_name(buf, (size_t)len,
+						    LOTA_IPC_SOCKET_NAME);
+		if (len < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
 			lota_warn("socket watch read failed: %s",
 				  strerror(errno));
+			named = true;
+		}
+		/* the directory holds other files, such as --bench's */
+		if (!named)
+			return 0;
 	}
 
 	if (!ipc_socket_was_replaced(LOTA_IPC_SOCKET_PATH, ctx->listen_dev,
@@ -3254,6 +3839,20 @@ int ipc_recheck_socket(struct ipc_context *ctx)
 		return 0;
 
 	return ipc_rebind_primary(ctx);
+}
+
+static bool fd_bound_to_primary(int fd)
+{
+	struct sockaddr_un addr = { 0 };
+	socklen_t len = sizeof(addr);
+
+	if (getsockname(fd, (struct sockaddr *)&addr, &len) < 0 ||
+	    addr.sun_family != AF_UNIX ||
+	    len <= offsetof(struct sockaddr_un, sun_path))
+		return false;
+
+	return strncmp(addr.sun_path, LOTA_IPC_SOCKET_PATH,
+		       sizeof(addr.sun_path)) == 0;
 }
 
 int ipc_init_activated(struct ipc_context *ctx, int fd)
@@ -3281,6 +3880,16 @@ int ipc_init_activated(struct ipc_context *ctx, int fd)
 		lota_err("set_nonblocking(activated fd) failed: %s",
 			 strerror(-ret));
 		return ret;
+	}
+
+	/* the initramfs lock may have created the directory first */
+	if (fd_bound_to_primary(fd)) {
+		ret = ensure_socket_dir();
+		if (ret < 0) {
+			lota_err("cannot secure %s: %s", SOCKET_DIR,
+				 strerror(-ret));
+			return ret;
+		}
 	}
 
 	ctx->listen_fd = fd;
@@ -3385,11 +3994,9 @@ int ipc_process(struct ipc_context *ctx, int timeout_ms)
 		}
 
 		if (fd == ctx->listen_fd || ipc_is_listener(ctx, fd)) {
-			/* new connection on primary or extra listener */
 			accept_client(ctx, fd);
 			processed++;
 		} else {
-			/* client event */
 			struct ipc_client *client = client_find(ctx, fd);
 			if (!client)
 				continue;
@@ -3417,14 +4024,8 @@ int ipc_process(struct ipc_context *ctx, int timeout_ms)
 	}
 
 	/*
-	 * Session opened or closed during the pass above.
-	 * Both change which publishers hold a live verdict, and both are what
-	 * the attestation loop must not sleep through -- title that has just
-	 * launched wants its first report now, not one interval from now.
-	 *
-	 * Done here rather than at the point of change:
-	 * those run with a client being created or destroyed underneath them,
-	 * and this walks the client list.
+	 * A session opening wakes the attestation loop: a title that has just
+	 * launched wants its first report.
 	 */
 	if (ctx->profiles_changed) {
 		ctx->profiles_changed = false;
@@ -3446,57 +4047,64 @@ void ipc_update_status(struct ipc_context *ctx, uint32_t flags,
 	if (!ctx->running)
 		return;
 
-	uint32_t old_flags = ctx->status_flags;
-
-	/*
-	 * termination that happened cannot be un-happened by the next attestation
-	 * round, which publishes this word from scratch.
-	 */
+	/* a round publishes this word from scratch */
 	if (ctx->protected_terminated)
 		flags |= LOTA_STATUS_PROTECTED_TERMINATED;
+	if (ctx->agent_restarted)
+		flags |= LOTA_STATUS_AGENT_RESTARTED;
+	if (ctx->events_lost)
+		flags |= LOTA_STATUS_EVENTS_LOST;
+
+	/* a round knows nothing of the policy, the daemon does */
+	flags = lota_status_fold_policy(flags, ctx->mode, ctx->policy_keys);
 
 	ctx->status_flags = flags;
 	ctx->valid_until = valid_until;
-	ctx->last_attest_time = (uint64_t)time(NULL);
+	publish_status(ctx);
+}
 
-	if (old_flags != flags) {
-		notify_subscribers(ctx, LOTA_IPC_EVENT_STATUS);
-		dbus_emit_status_changed(ctx->dbus, flags);
-	}
+/* Refold the policy bits after the mode or a key changed */
+static void refold_policy(struct ipc_context *ctx)
+{
+	if (!ctx->running)
+		return;
+
+	ctx->status_flags = lota_status_fold_policy(
+		ctx->status_flags, ctx->mode, ctx->policy_keys);
+	publish_status(ctx);
+}
+
+void ipc_set_policy(struct ipc_context *ctx, uint32_t keys)
+{
+	ctx->policy_keys = keys & LOTA_STATUS_POLICY_KEYS;
+	refold_policy(ctx);
 }
 
 void ipc_record_attestation(struct ipc_context *ctx, bool success)
 {
-	if (success)
+	if (success) {
 		ctx->attest_count++;
-	else
+		ctx->last_attest_time = (uint64_t)time(NULL);
+	} else {
 		ctx->fail_count++;
+	}
 
 	notify_subscribers(ctx, LOTA_IPC_EVENT_ATTEST);
 	dbus_emit_attestation_result(ctx->dbus, success);
 }
 
-void ipc_update_rotation(struct ipc_context *ctx, uint64_t generation,
-			 uint64_t provisioned_at, uint64_t last_rotated_at,
-			 uint64_t rotation_deadline, uint64_t grace_deadline,
-			 bool reenroll_required)
+void ipc_set_agent_restarted(struct ipc_context *ctx)
 {
-	bool changed = ctx->aik_generation != generation ||
-		       ctx->aik_provisioned_at != provisioned_at ||
-		       ctx->aik_last_rotated_at != last_rotated_at ||
-		       ctx->aik_rotation_deadline != rotation_deadline ||
-		       ctx->aik_grace_deadline != grace_deadline ||
-		       ctx->aik_reenroll_required != reenroll_required;
+	ctx->agent_restarted = true;
+	ctx->status_flags |= LOTA_STATUS_AGENT_RESTARTED;
+	publish_status(ctx);
+}
 
-	ctx->aik_generation = generation;
-	ctx->aik_provisioned_at = provisioned_at;
-	ctx->aik_last_rotated_at = last_rotated_at;
-	ctx->aik_rotation_deadline = rotation_deadline;
-	ctx->aik_grace_deadline = grace_deadline;
-	ctx->aik_reenroll_required = reenroll_required;
-
-	if (changed)
-		dbus_emit_rotation_changed(ctx->dbus);
+void ipc_set_events_lost(struct ipc_context *ctx)
+{
+	ctx->events_lost = true;
+	ctx->status_flags |= LOTA_STATUS_EVENTS_LOST;
+	publish_status(ctx);
 }
 
 void ipc_set_mode(struct ipc_context *ctx, uint8_t mode)
@@ -3509,6 +4117,7 @@ void ipc_set_mode(struct ipc_context *ctx, uint8_t mode)
 		notify_subscribers(ctx, LOTA_IPC_EVENT_MODE);
 		dbus_emit_mode_changed(ctx->dbus, mode);
 	}
+	refold_policy(ctx);
 }
 
 void ipc_set_tpm(struct ipc_context *ctx, struct tpm_context *tpm,
@@ -3531,16 +4140,6 @@ const char *ipc_token_capability_str(const struct ipc_context *ctx)
 	return "GET_TOKEN is refused: signing needs a TPM, and an unsigned token is never issued. Use --test-signed for tokens.";
 }
 
-void ipc_set_attest_sync_hook(struct ipc_context *ctx, void (*fn)(void *),
-			      void *user)
-{
-	if (!ctx)
-		return;
-
-	ctx->on_attest_sync = fn;
-	ctx->on_attest_sync_user = user;
-}
-
 void ipc_set_profiles(struct ipc_context *ctx, struct attest_target *profiles,
 		      size_t count)
 {
@@ -3551,10 +4150,8 @@ void ipc_set_profiles(struct ipc_context *ctx, struct attest_target *profiles,
 	ctx->profile_count = profiles ? count : 0;
 
 	/*
-	 * Every binding points into the list being replaced, so all of them
-	 * are dropped first: keeping one would be a use-after-free the moment
-	 * the caller frees what it rebuilt. Session counts go with them,
-	 * and are rebuilt below from the connections that survive.
+	 * Every binding points into the list being replaced. Session counts are
+	 * rebuilt below from the connections that survive.
 	 */
 	for (struct ipc_client *c = ctx->client_list; c; c = c->next)
 		c->profile = NULL;
@@ -3562,11 +4159,8 @@ void ipc_set_profiles(struct ipc_context *ctx, struct attest_target *profiles,
 		ctx->profiles[i].sessions = 0;
 
 	/*
-	 * A title sends SET_PROFILE once and is playing by the time the list is
-	 * reloaded, so nothing re-binds it: the connection is re-resolved here
-	 * by the publisher it named, or it is left unbound because that
-	 * publisher is no longer configured -- which is a change somebody made
-	 * on this machine, and is said out loud.
+	 * A title sends SET_PROFILE once: bind it again by the publisher it
+	 * named, or leave it unbound when that publisher is gone.
 	 */
 	for (struct ipc_client *c = ctx->client_list; c; c = c->next) {
 		if (!c->profile_id[0])
@@ -3594,23 +4188,12 @@ void ipc_set_profiles(struct ipc_context *ctx, struct attest_target *profiles,
 		}
 	}
 
-	/*
-	 * The loop learns the session counts on its next sync,
-	 * and the counts it is holding are the ones from before the rebuild.
-	 */
+	/* the loop learns the rebuilt counts on its next sync */
 	for (size_t i = 0; i < ctx->profile_count; i++)
 		ctx->profiles[i].session_changed = true;
 	ctx->profiles_changed = true;
 }
 
-/*
- * Add extra listener socket.
- *
- * Creates a new Unix stream socket at the given path, registers it
- * with epoll, and stores it in the extra[] array for cleanup on
- * shutdown. Connections accepted on this socket are handled
- * identically to the primary listener.
- */
 int ipc_add_listener(struct ipc_context *ctx, const char *socket_path)
 {
 	struct sockaddr_un addr;
@@ -3637,16 +4220,12 @@ int ipc_add_listener(struct ipc_context *ctx, const char *socket_path)
 		return -ENOSPC;
 
 	/*
-	 * Same check as the primary socket: a path another agent still serves
-	 * is not ours to take.
-	 * One nothing answers on is a leftover from an unclean stop and is safe
-	 * to unlink.
+	 * As for the primary socket: a path somebody still answers on is
+	 * refused, and a leftover of an unclean stop is unlinked.
 	 */
-	if (socket_has_live_listener(socket_path)) {
-		lota_err("%s already has a listener; refusing to take it over",
-			 socket_path);
-		return -EADDRINUSE;
-	}
+	ret = socket_path_free(socket_path);
+	if (ret < 0)
+		return ret;
 
 	unlink(socket_path);
 
@@ -3673,20 +4252,17 @@ int ipc_add_listener(struct ipc_context *ctx, const char *socket_path)
 		umask(old_umask);
 	}
 
+	/*
+	 * logind's tmpfs can replace a login's runtime directory under the bind
+	 * or the chown; the caller retries or reports.
+	 */
 	if (ret < 0) {
 		ret = -errno;
-		lota_err("bind(%s) failed: %s", socket_path, strerror(-ret));
 		close(fd);
 		return ret;
 	}
 
-	/*
-	 * The socket is bound 0660, so its group is what lets a title connect
-	 * at all. A socket nobody but root can open is not a listener a caller
-	 * can use, so a failure here refuses.
-	 * The daemon needs CAP_CHOWN for this; without it the chown returns
-	 * EPERM and the message says so.
-	 */
+	/* bound 0660: only the group lets a title connect, failure refuses */
 	{
 		struct group *grp = getgrnam(LOTA_GROUP_NAME);
 
@@ -3701,9 +4277,6 @@ int ipc_add_listener(struct ipc_context *ctx, const char *socket_path)
 
 		if (chown(socket_path, 0, grp->gr_gid) < 0) {
 			ret = -errno;
-			lota_err(
-				"chown(%s) failed: %s -- the socket would be reachable by root alone",
-				socket_path, strerror(-ret));
 			close(fd);
 			unlink(socket_path);
 			return ret;

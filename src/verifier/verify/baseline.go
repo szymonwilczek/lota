@@ -1,38 +1,30 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Szymon Wilczek
-// LOTA Verifier - PCR Baseline Store (TOFU)
-//
-// Implements Trust On First Use (TOFU) for PCR values.
-// On first attestation, PCR 14 (agent self-measurement) is stored as "Known Good".
-// Subsequent attestations must match this baseline or fail with INTEGRITY_MISMATCH.
+// LOTA Verifier - per-client baselines pinned on first use
 
 package verify
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/szymonwilczek/lota/verifier/types"
 )
 
-// bootCommitmentTag is the domain-separation prefix used by the agent
-// when extending PCR14 with the boot commitment. It MUST match the
-// LOTA-PCR14-BOOT-COMMITMENT-v2 string in src/agent/tpm.c.
-//
-// v2 commits to the agent hash alone.
-// An agent still extending v1 produces a register this code does not derive,
-// and is refused.
-const bootCommitmentTag = "LOTA-PCR14-BOOT-COMMITMENT-v2"
+// bootCommitmentTag is the domain-separation prefix of the agent's PCR 14
+// boot commitment. It must match TPM_BOOT_COMMITMENT_TAG in src/agent/tpm.c.
+const bootCommitmentTag = "LOTA-PCR14-BOOT-COMMITMENT-v1"
 
-// initramfsLockTag is the domain-separation prefix used by the
-// initramfs lock helper (src/initramfs/lota-pcr14-lock.c) when it
-// extends PCR14 before any userspace daemon runs. The verifier
-// rederives the same digest whenever FlagInitramfsLockV1 is set on a
-// report.
+// initramfsLockTag is the domain-separation prefix of the PCR 14 extend by
+// the initramfs lock helper (src/initramfs/lota-pcr14-lock.c).
 const initramfsLockTag = "LOTA-PCR14-INITRAMFS-LOCK-v1"
 
 // DeriveInitramfsLockPCR14 reproduces the post-extend PCR14 value the
@@ -41,12 +33,9 @@ const initramfsLockTag = "LOTA-PCR14-INITRAMFS-LOCK-v1"
 //	commit = SHA256(initramfsLockTag)
 //	pcr14  = SHA256(baseline || commit)
 //
-// baseline is the PCR14 content present when the lock helper runs:
-// shim MOK measurement (MokList, SbatLevel, MokListRT) on a shim-booted host,
-// or 0^32 on a UEFI host that boots without shim, since nothing else measures
-// PCR14 before userspace.
-//
-// Verifier reconstructs baseline from the TPM event log.
+// baseline is PCR14 when the lock helper runs, as the event log replays it:
+// the shim MOK events on a shim-booted host, 0^32 where nothing measured
+// PCR14.
 func DeriveInitramfsLockPCR14(baseline [types.HashSize]byte) [types.HashSize]byte {
 	commit := sha256.New()
 	commit.Write([]byte(initramfsLockTag))
@@ -68,16 +57,6 @@ func DeriveInitramfsLockPCR14(baseline [types.HashSize]byte) [types.HashSize]byt
 //	lock_value  = DeriveInitramfsLockPCR14()
 //	boot_commit = SHA256(bootCommitmentTag || agentHash)
 //	pcr14_final = SHA256(lock_value || boot_commit)
-//
-// The value depends on the platform baseline and the agent binary,
-// and on nothing the signing key can change, so every publisher's verifier
-// derives the same register for the same host.  It is also stable across
-// a suspend and across reboots of the same build, which is why neither
-// side scans candidates.
-//
-// This is the only PCR14 derivation the verifier validates;
-// report that does not carry both FlagInitramfsLockV1 and FlagBootCommitment
-// is rejected before the chain is rederived.
 func DeriveLockedBootCommitmentPCR14(baseline, agentHash [types.HashSize]byte) [types.HashSize]byte {
 	lockValue := DeriveInitramfsLockPCR14(baseline)
 
@@ -99,21 +78,12 @@ func DeriveLockedBootCommitmentPCR14(baseline, agentHash [types.HashSize]byte) [
 // It is also the PCR shim measures the MOK state into on UEFI Secure Boot.
 const pcr14Index = 14
 
-// PCR14BaselineFromEventLog reconstructs the PCR14 content present before
-// any LOTA extend by replaying the firmware TCG event log.
-// On UEFI Secure Boot shim measures the MOK state (MokList, SbatLevel, MokListRT)
-// into PCR14 before ExitBootServices;
-// LOTA's initramfs-lock and agent extends run afterwards and never enter the
-// firmware log, so the replayed PCR14 is exactly the baseline the lock chain
-// anchors on.
+// PCR14BaselineFromEventLog replays the firmware event log and returns PCR14
+// as it stood before any LOTA extend: LOTA's extends never enter that log.
+// A nil log, a replay error or a log with no PCR14 events yields 0^32.
 //
-// nil log, replay error, or no PCR14 events yields 0^32 - UEFI host whose boot
-// chain never measured PCR14 (no shim).
-// The log is proven to be a UEFI one before this runs, see UEFIAnchored.
-//
-// baseline needs no separate trust:
-// it is authenticated by the quote, since forged event log makes Derive*(baseline, ...)
-// diverge from the signed PCR14 and the match fails closed
+// The quote authenticates the result: a forged log makes the derived PCR14
+// diverge from the signed one.
 func PCR14BaselineFromEventLog(parsed *ParsedEventLog) [types.HashSize]byte {
 	var zero [types.HashSize]byte
 	if parsed == nil || pcr14Index >= types.PCRCount {
@@ -126,21 +96,8 @@ func PCR14BaselineFromEventLog(parsed *ParsedEventLog) [types.HashSize]byte {
 	return replay.PCRValues[pcr14Index]
 }
 
-// MatchLockedBootCommitmentPCR14 rederives PCR14 for the agent_hash the report
-// carries and compares it against the register the quote signed.
-//
-// There is nothing to scan and nothing to tolerate. The derivation binds the
-// platform baseline and the agent binary, so the value a host presents is the
-// same before and after a suspend, and the same for every publisher that
-// verifies it.
-//
-// The signature parameters are kept as named returns so callers keep reading
-// one shape: restartDrift is always zero and exists so a caller that logs it
-// does not have to special-case this derivation.
-//
-// The integrity binding is the agent hash: a party who does not know the hash
-// the register commits to cannot produce a matching PCR 14, and the register
-// cannot be reset from userspace within a boot.
+// MatchLockedBootCommitmentPCR14 derives PCR14 for baseline and agentHash
+// and compares it with target, the register the quote signed.
 func MatchLockedBootCommitmentPCR14(baseline, agentHash [types.HashSize]byte,
 	target [types.HashSize]byte,
 ) (expected [types.HashSize]byte, matched bool) {
@@ -148,147 +105,177 @@ func MatchLockedBootCommitmentPCR14(baseline, agentHash [types.HashSize]byte,
 	return expected, expected == target
 }
 
-// ErrBaselineNotFound is returned by baseline-mutating helpers when the
-// target client has no PCR14 baseline row yet.
-var ErrBaselineNotFound = errors.New("baseline not found for client")
-
-// defines the interface for PCR baseline stores
+// BaselineStorer is a store of per-client baselines.
 type BaselineStorer interface {
-	// performs TOFU validation for PCR 14
+	// CheckAndUpdate pins pcr14 for a client with no baseline,
+	// else compares it with the pinned PCR14 and counts a match.
 	CheckAndUpdate(clientID string, pcr14 [types.HashSize]byte) (TOFUResult, *ClientBaseline)
 
-	// returns the stored baseline for a client (nil if not found)
-	GetBaseline(clientID string) *ClientBaseline
+	// GetBaseline returns the client's baseline, nil when it has none.
+	// A store failure is an error, never a missing baseline.
+	GetBaseline(clientID string) (*ClientBaseline, error)
 
-	// removes all stored baseline state for client:
-	// the PCR14 baseline, the PCR0/1/7 boot baseline and the re-anchor bookkeeping.
-	// Next attestation re-establishes trust per the active TOFU/policy configuration.
+	// ClearBaseline removes the client's baseline. Archived baselines stay.
 	ClearBaseline(clientID string) error
 
-	// returns all known client IDs
 	ListClients() []string
 
-	// returns baseline store statistics
+	// ListClientsAfter returns up to limit clients with a baseline whose ID
+	// sorts after after, in ID order. A non-nil tenants keeps the clients
+	// of those tenants only.
+	ListClientsAfter(tenants []string, after string, limit int) ([]string,
+		error)
+
+	// CountClients counts the clients with a baseline,
+	// of tenants only when tenants is non-nil.
+	CountClients(tenants []string) (int, error)
+
 	Stats() BaselineStats
 }
 
-// PagedClientLister is implemented by baseline stores that can page
-// the client listing in one query.
-type PagedClientLister interface {
-	ListClientsPage(limit, offset int) ([]string, error)
+// tenantMatches reports whether tenant is in tenants; nil matches every
+// tenant and an empty tenant is DefaultTenant.
+func tenantMatches(tenant string, tenants []string) bool {
+	if tenants == nil {
+		return true
+	}
+	if tenant == "" {
+		tenant = DefaultTenant
+	}
+	return slices.Contains(tenants, tenant)
 }
 
-// stores known-good measurements for a client
+// baselineTenantFilter appends to q the predicate keeping the baselines of
+// tenants, with tenantMatches semantics;
+// ph returns the placeholder of the n-th argument.
+func baselineTenantFilter(q string, args []any, tenants []string,
+	ph func(n int) string,
+) (query string, queryArgs []any) {
+	if tenants == nil {
+		return q, args
+	}
+	set := make([]string, 0, len(tenants)+1)
+	for _, t := range tenants {
+		args = append(args, t)
+		set = append(set, ph(len(args)))
+		if t == DefaultTenant {
+			args = append(args, "")
+			set = append(set, ph(len(args)))
+		}
+	}
+	if len(set) == 0 {
+		return q + " AND 0 = 1", args
+	}
+	return q + " AND tenant IN (" + strings.Join(set, ", ") + ")", args
+}
+
+// clientsAfterQuery builds the SQL of ListClientsAfter;
+// ph returns the placeholder of the n-th argument.
+func clientsAfterQuery(tenants []string, after string, limit int,
+	ph func(n int) string,
+) (q string, args []any) {
+	q, args = baselineTenantFilter(
+		"SELECT client_id FROM baselines WHERE client_id > "+ph(1),
+		[]any{after}, tenants, ph)
+	args = append(args, limit)
+	q += " ORDER BY client_id LIMIT " + ph(len(args))
+	return q, args
+}
+
+// countClientsQuery builds the SQL of CountClients.
+func countClientsQuery(tenants []string, ph func(n int) string,
+) (q string, args []any) {
+	return baselineTenantFilter(
+		"SELECT COUNT(*) FROM baselines WHERE 1 = 1", nil, tenants, ph)
+}
+
+// scanClientIDs reads the client_id column of rows.
+func scanClientIDs(rows *sql.Rows) ([]string, error) {
+	defer rows.Close()
+	clients := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		clients = append(clients, id)
+	}
+	return clients, rows.Err()
+}
+
+// ClientBaseline is the pinned PCR14 and agent hash of a client.
 type ClientBaseline struct {
-	// agent self-measurement hash
 	PCR14 [types.HashSize]byte
 
-	// SHA-256 of the agent binary; pinned independently of PCR14
-	// so a report that carries a register the pinned hash cannot produce is
-	// rejected, and so an allow-listed agent update can move both pins in
-	// one statement.
-	// Zero means out-of-band PCR 14 pin; refused, never filled from a report.
+	// SHA-256 of the agent binary. Zero is a row from an out-of-band
+	// PCR14 pin: the verifier refuses it and never fills it from a report.
 	AgentHash [types.HashSize]byte
 
-	// when baseline was established
 	FirstSeen time.Time
 
-	// last successful attestation
 	LastSeen time.Time
 
-	// number of successful attestations
 	AttestCount uint64
 
-	// how many times the pinned agent hash has moved to a build the policy
-	// allow-list names, and when it last moved.
-	// Together they are the rate limit on ArchiveAndRepinAgentHash;
-	// Zero LastAgentHashRepinAt means the client has never re-pinned,
-	// so its first update is never rate limited.
+	// Moves of the pinned agent hash and the time of the last one, the rate
+	// limit of ArchiveAndRepinAgentHash. A zero LastAgentHashRepinAt leaves
+	// the first move unlimited.
 	AgentHashRepinCount  int
 	LastAgentHashRepinAt time.Time
 }
 
-// boot-chain PCR values that must remain stable across reboots.
-//
-// PCR0  - SRTM, CRTM, BIOS / UEFI firmware code
-// PCR1  - host platform configuration: SMBIOS, BIOS settings, boot order
-// PCR7  - Secure Boot policy and authority chain
-//
-// Pinned via TOFU on first attestation; any deviation surfaces a
-// firmware / SecureBoot / cmdline change to the operator instead of
-// silently accepting the new measurements as if they were genuine.
+// BootBaseline is the pinned PCR0 (firmware code), PCR1 (platform
+// configuration) and PCR7 (Secure Boot policy) of a client.
 type BootBaseline struct {
 	PCR0 [types.HashSize]byte
 	PCR1 [types.HashSize]byte
 	PCR7 [types.HashSize]byte
 
-	// timestamps mirror ClientBaseline semantics
 	FirstSeen time.Time
 	LastSeen  time.Time
 }
 
-// BootBaselineStorer is optionally implemented by baseline stores that
-// pin firmware / SecureBoot PCRs in addition to PCR14. Callers should
-// type-assert and degrade to PCR14-only validation if not satisfied.
+// BootBaselineStorer is implemented by baseline stores that pin PCR0, PCR1
+// and PCR7. The verifier refuses to attest against a store without it.
 type BootBaselineStorer interface {
-	// CheckAndUpdateBootPCRs validates PCR0/PCR1/PCR7 against the stored
-	// baseline. Semantics mirror BaselineStorer.CheckAndUpdate.
+	// CheckAndUpdateBootPCRs is CheckAndUpdate for PCR0, PCR1 and PCR7.
 	CheckAndUpdateBootPCRs(clientID string, boot BootBaseline) (TOFUResult, *BootBaseline)
 }
 
-// BootBaselineReader is implemented by baseline stores that can return
-// the persisted PCR0/PCR1/PCR7 baseline for a client without performing
-// a TOFU write. The verifier uses it to gate first-use boot baselines
-// behind an enrollment ceremony: if no baseline row exists and the
-// active policy does not pin PCR0/PCR1/PCR7 explicitly, the production
-// configuration refuses the attestation instead of TOFU-establishing
-// whatever firmware/Secure Boot values the agent ships up. A nil
-// return is the canonical "not enrolled" signal.
+// BootBaselineReader is implemented by baseline stores that read a client's
+// boot baseline without writing it. GetBootBaseline returns nil for a client
+// with none, an error on a store failure. Under RequireBootEnrollment a
+// stored boot baseline enrolls the client.
 type BootBaselineReader interface {
-	GetBootBaseline(clientID string) *BootBaseline
+	GetBootBaseline(clientID string) (*BootBaseline, error)
 }
 
-// TenantStorer is optionally implemented by baseline stores that persist
-// the CA-assigned device tenant next to the baseline row.
-// Tenant is stamped from the verified AIK certificate after every successful
-// attestation and partitions the operator-facing surface:
-// listings, mutations and logs are scoped to it.
-// Row that predates tenancy (or store without the capability) reads as DefaultTenant.
+// TenantStorer is implemented by baseline stores that keep the CA-assigned
+// tenant on the baseline row. Listings, mutations and logs are scoped to it.
 type TenantStorer interface {
 	// SetClientTenant records the client's tenant on its baseline row.
 	// Fails when the client has no baseline row to stamp.
 	SetClientTenant(clientID, tenant string) error
 
-	// ClientTenant returns the recorded tenant.
-	// Client without baseline row or with pre-tenancy row is in DefaultTenant.
+	// ClientTenant returns the recorded tenant, DefaultTenant for a client
+	// with none.
 	ClientTenant(clientID string) (string, error)
 }
 
-// AgentHashStorer is optionally implemented by baseline stores that can pin
-// the agent self-hash alongside PCR14. The hash is the SHA-256 of the agent
-// binary as captured by the agent at startup; the verifier rederives the
-// expected PCR14 from it and the event log's pre-lock baseline,
-// so a register that matches no build the client is pinned to is refused.
+// AgentHashStorer is implemented by baseline stores that pin the agent hash
+// next to PCR14.
 type AgentHashStorer interface {
-	// CheckAndUpdateAgentHash pins the agent self-hash with TOFU
-	// semantics that mirror CheckAndUpdate(). currentPCR14 is recorded
-	// alongside the hash so the baselines table satisfies its NOT NULL
-	// constraint on first use.
+	// CheckAndUpdateAgentHash is CheckAndUpdate for the agent hash.
+	// currentPCR14 fills the row's PCR14 on first use, which the schema
+	// requires.
 	CheckAndUpdateAgentHash(clientID string,
 		currentPCR14, agentHash [types.HashSize]byte) (TOFUResult, *ClientBaseline)
 }
 
-// AttestationOutcome is the result of a single AtomicBaselineStorer
-// transaction. The three TOFU results report the per-component decision;
-// the snapshots carry whichever baseline values the caller needs to
-// surface in security logs or pass back to the agent. BootProvided
-// mirrors the caller's intent so consumers can distinguish "boot
-// pin not supplied this round" from "boot pin succeeded silently".
-//
-// PCR14Result is the decision for the register itself. A component that
-// carries no decision because the transaction ended before it
-// -- an agent_hash mismatch writes nothing -- reads TOFUError,
-// so a caller that forgets a branch fails closed.
+// AttestationOutcome is the result of CheckAndUpdateAttestation: a TOFU
+// result per component and copies of the baselines. BootProvided is whether
+// the caller passed a boot baseline. PCR14Result and BootResult read
+// TOFUError when the transaction ended before them.
 type AttestationOutcome struct {
 	AgentHashResult   TOFUResult
 	AgentHashBaseline *ClientBaseline
@@ -298,36 +285,23 @@ type AttestationOutcome struct {
 	BootBaseline      *BootBaseline
 }
 
-// AtomicBaselineStorer is implemented by baseline stores that can
-// commit both the agent_hash pin and the firmware/SecureBoot PCR pin
-// in a single read-modify-write transaction. Splitting the two writes
-// into successive AgentHashStorer + BootBaselineStorer calls opens a
-// race in multi-process verifier deployments: one process can finish
-// the PCR14/agent_hash insert and a second process can sneak in
-// between with a CheckAndUpdateBootPCRs that sees the row without the
-// boot columns yet and TOFU-establishes attacker-controlled
-// PCR0/PCR1/PCR7. The combined transaction closes the window by
-// taking an exclusive write lock for the entire decision.
-//
-// The contract is the same as the split methods:
-//   - agentHash is always evaluated;
-//   - boot, when non-nil, is evaluated in the same critical section;
-//     when nil, the boot columns are left untouched and
-//     AttestationOutcome.BootProvided is false on return;
-//   - any mismatch leaves persistent state unchanged so the caller's
-//     reject path matches the pre-transaction view.
+// AtomicBaselineStorer is implemented by baseline stores that decide the
+// agent hash, PCR14 and boot pins of one attestation under one write lock,
+// so a concurrent attestation cannot pin PCR0, PCR1 and PCR7 between them.
+// A nil boot leaves the boot baseline untouched. Any mismatch writes nothing.
+// With consent, a first boot pin spends the client's forced re-anchor consent
+// in the same transaction; with no consent left it writes nothing and reads
+// TOFUError. A row the call creates carries tenant.
 type AtomicBaselineStorer interface {
-	CheckAndUpdateAttestation(clientID string,
+	CheckAndUpdateAttestation(clientID, tenant string,
 		pcr14, agentHash [types.HashSize]byte,
-		boot *BootBaseline) AttestationOutcome
+		boot *BootBaseline, consent bool) AttestationOutcome
 }
 
-// ReanchorState is the persisted re-anchor bookkeeping for a client:
-// event log captured when the boot baseline was pinned (for PCR 7 replay-diff),
-// the firmware version at that time (ESRT anti-rollback), the sticky ESRT-capability
-// bit (device that ever reported an ESRT and later stops is suspicious), the last
-// assurance tier, and the rate-limit counter.
-// Present is false when no baseline row exists for the client.
+// ReanchorState is a client's re-anchor bookkeeping: the event log captured
+// with the boot baseline, the ESRT firmware version then, whether an ESRT was
+// ever reported, the last assurance tier, the review flag and the rate-limit
+// counter. Present is false when the client has no boot baseline.
 type ReanchorState struct {
 	Present          bool
 	EventLogBaseline []byte
@@ -339,21 +313,19 @@ type ReanchorState struct {
 	LastReanchorAt   time.Time
 }
 
-// ReanchorStorer is optionally implemented by baseline stores that support
-// self-service re-anchor after a legitimate firmware drift.
+// ReanchorStorer is implemented by baseline stores that re-anchor a client's
+// boot baseline after a firmware drift.
 //
-//   - GetReanchorState returns the bookkeeping for a client (Present == false
-//     when the client has no baseline row, which the verifier treats as
-//     fail-closed: no event-log baseline means no replay-diff is possible).
+//   - GetReanchorState returns the bookkeeping for a client.
 //   - ArchiveAndReanchor atomically copies the current PCR0/1/7 row into the
 //     archive table and replaces it with boot, recording the new event-log
 //     baseline, ESRT version and assurance tier, setting esrt_capable sticky,
 //     and bumping reanchor_count / last_reanchor_at. reason labels the archive
 //     row ("strong" or "lfa").
-//     now is the re-anchor clock: the implementation re-reads last_reanchor_at
-//     under the same lock/transaction as the write and returns ErrReanchorRateLimited
-//     when now is still within the assurance-tier interval, so concurrent attestations
-//     for one client cannot race the cheap-path gate in reanchorDecision.
+//     It re-reads last_reanchor_at under the lock of the write and returns
+//     ErrReanchorRateLimited when now is inside the assurance-tier interval,
+//     so concurrent attestations of one client cannot race the gate in
+//     reanchorDecision.
 type ReanchorStorer interface {
 	GetReanchorState(clientID string) ReanchorState
 	ArchiveAndReanchor(clientID string, boot BootBaseline, eventLog []byte,
@@ -363,29 +335,23 @@ type ReanchorStorer interface {
 	// RecordBootEvidence captures the event log and firmware version that
 	// accompanied a first-use boot baseline, so a later re-anchor has a
 	// reference to replay-diff PCR 7 against.
-	// It is an idempotent update on the existing baseline row (no archive,
-	// no counter bump) and sets esrt_capable sticky when esrtPresent.
-	// Missing call simply leaves the event-log baseline empty, which the
-	// verifier treats as fail-closed (operator re-baseline) at re-anchor time.
+	// It updates the existing baseline row in place and sets esrt_capable
+	// sticky when esrtPresent. Without it a re-anchor escalates to the
+	// operator.
 	RecordBootEvidence(clientID string, eventLog []byte, esrtVersion uint32,
 		esrtPresent bool) error
 
-	// ListLFAReviewPending returns the clients that have re-anchored on the
-	// Low-Firmware-Assurance path and have not yet been reviewed by an
-	// operator.
-	// LFA re-anchors apply automatically (no approval gate);
-	// this is a post-fact review queue, not a blocking one.
-	ListLFAReviewPending() []string
+	// ListLFAReviewPending returns the clients with an applied LFA
+	// re-anchor no operator has reviewed.
+	ListLFAReviewPending() ([]string, error)
 
-	// AcknowledgeLFAReview clears a client's pending-review flag once an
-	// operator has looked at its LFA re-anchor.
-	// It does not touch the baseline;
-	// it only takes the client off the review list.
-	// Returns ErrNoReviewPending when nothing is queued.
+	// AcknowledgeLFAReview takes the client off the review list, leaving
+	// the baseline alone. It returns ErrNoReviewPending when nothing is
+	// queued.
 	AcknowledgeLFAReview(clientID string) error
 }
 
-// ErrNoReviewPending: the client has no LFA re-anchor awaiting review.
+// ErrNoReviewPending reports a client with no LFA re-anchor awaiting review.
 var ErrNoReviewPending = errors.New("no re-anchor review pending")
 
 // AgentHashRepinState is the per-client bookkeeping behind the agent-hash
@@ -400,26 +366,20 @@ type AgentHashRepinState struct {
 	LastRepinAt time.Time
 }
 
-// AgentHashRepinStorer is optionally implemented by baseline stores that support
-// moving client's pinned agent hash after a package update.
-//
-// Boot re-anchor above answers "the firmware moved".
-// This answers "the agent binary moved".
-// They are separate because their authorities are separate:
-// boot re-anchor is judged from the event log and the Secure Boot root of trust,
-// while a re-pin is judged from the policy's agent_hashes allow-list,
-// which names the builds the relying party already trusts.
-//
-//   - GetAgentHashRepinState returns the bookkeeping for a client.
-//   - ArchiveAndRepinAgentHash atomically copies the outgoing hash into
-//     the archive table and replaces the pinned agent_hash and PCR14 with
-//     the reported pair, bumping agent_hash_repin_count / last_agent_hash_repin_at.
-//     now is the re-pin clock: the implementation re-reads last_agent_hash_repin_at
-//     under the same lock or transaction as the write and returns
-//     ErrAgentHashRepinRateLimited when now is still inside AgentHashRepinMinInterval,
-//     so concurrent attestations for one client cannot race the cheap-path gate
-//     in agentHashDecision.
-//
+// ForcedReanchorStorer is optionally implemented by baseline stores that keep
+// an operator's forced re-anchor as a one-time consent: under
+// RequireBootEnrollment the client's next attestation pins PCR 0/1/7 afresh.
+// The consent outlives ClearBaseline and is spent by the attestation that
+// pins with it.
+type ForcedReanchorStorer interface {
+	// MarkForcedReanchor records the consent for clientID.
+	MarkForcedReanchor(clientID string) error
+	// HasForcedReanchor reports whether clientID holds the consent.
+	HasForcedReanchor(clientID string) (bool, error)
+	// TakeForcedReanchor removes the consent; true when there was one.
+	TakeForcedReanchor(clientID string) (bool, error)
+}
+
 // KernelHashRecorder is optionally implemented by baseline stores that keep
 // the kernel hash a client last reported.
 //
@@ -433,13 +393,37 @@ type KernelHashRecorder interface {
 	RecordKernelHash(clientID string, kernelHash [types.HashSize]byte) (prev [types.HashSize]byte, had bool, err error)
 }
 
+// MachineKeysRecorder is optionally implemented by baseline stores that keep
+// the keys a client's machine last reported, as MachineKeys JSON.
+//
+// Advisory: gates nothing. A store without the capability omits them.
+type MachineKeysRecorder interface {
+	// RecordMachineKeys stores the keys and returns the ones they replaced.
+	// A client with no baseline row is not tracked. prev is nil when nothing
+	// was stored yet, so a first attestation is not a change.
+	RecordMachineKeys(clientID string, keys []byte) (prev []byte, err error)
+	// GetMachineKeys returns the stored keys, nil when there are none.
+	GetMachineKeys(clientID string) []byte
+}
+
+// AgentHashRepinStorer is implemented by baseline stores that move a client's
+// pinned agent hash to a build the policy's agent_hashes allow-list names.
+//
+//   - GetAgentHashRepinState returns the bookkeeping for a client.
+//   - ArchiveAndRepinAgentHash atomically copies the outgoing hash into
+//     the archive table, replaces the pinned agent_hash and PCR14 with the
+//     reported pair and bumps the repin count and time. It re-reads the
+//     repin time under the lock of the write and returns
+//     ErrAgentHashRepinRateLimited when now is inside
+//     AgentHashRepinMinInterval, so concurrent attestations of one client
+//     cannot race the gate in agentHashDecision.
 type AgentHashRepinStorer interface {
 	GetAgentHashRepinState(clientID string) AgentHashRepinState
 	ArchiveAndRepinAgentHash(clientID string,
 		agentHash, pcr14 [types.HashSize]byte, now time.Time) error
 }
 
-// manages per-client PCR baselines (TOFU)
+// BaselineStore is the in-memory baseline store.
 type BaselineStore struct {
 	mu            sync.RWMutex
 	baselines     map[string]*ClientBaseline // clientID -> PCR14 baseline
@@ -447,9 +431,11 @@ type BaselineStore struct {
 	reanchor      map[string]*ReanchorState  // clientID -> re-anchor state
 	tenants       map[string]string          // clientID -> CA-assigned tenant
 	kernelHashes  map[string][types.HashSize]byte
+	machineKeys   map[string][]byte
+	forced        map[string]struct{} // clientID -> forced consent
 }
 
-// creates a new baseline store
+// NewBaselineStore returns an empty in-memory baseline store.
 func NewBaselineStore() *BaselineStore {
 	return &BaselineStore{
 		baselines:     make(map[string]*ClientBaseline),
@@ -457,30 +443,29 @@ func NewBaselineStore() *BaselineStore {
 		reanchor:      make(map[string]*ReanchorState),
 		tenants:       make(map[string]string),
 		kernelHashes:  make(map[string][types.HashSize]byte),
+		machineKeys:   make(map[string][]byte),
+		forced:        make(map[string]struct{}),
 	}
 }
 
-// describes the outcome of TOFU check
+// TOFUResult is the outcome of a check against a pinned value.
 type TOFUResult int
 
 const (
-	// First time seeing this client - baseline established
+	// TOFUFirstUse means nothing was pinned and the reported value now is.
 	TOFUFirstUse TOFUResult = iota
 
-	// PCR matches stored baseline
+	// TOFUMatch means the reported value equals the pinned one.
 	TOFUMatch
 
-	// PCR does NOT match stored baseline - possible tampering
+	// TOFUMismatch means the reported value differs from the pinned one.
 	TOFUMismatch
 
-	// Database or store error - must not be treated as first use
+	// TOFUError means the store failed; it is never a first use.
 	TOFUError
 )
 
-// performs TOFU validation for PCR 14
-// returns TOFUFirstUse on first attestation (baseline stored)
-// returns TOFUMatch if PCR matches baseline
-// returns TOFUMismatch if PCR differs from baseline (CRITICAL!)
+// CheckAndUpdate implements BaselineStorer.
 func (s *BaselineStore) CheckAndUpdate(clientID string, pcr14 [types.HashSize]byte) (TOFUResult, *ClientBaseline) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -489,7 +474,6 @@ func (s *BaselineStore) CheckAndUpdate(clientID string, pcr14 [types.HashSize]by
 
 	existing, exists := s.baselines[clientID]
 	if !exists {
-		// first use - establish baseline
 		baseline := &ClientBaseline{
 			PCR14:       pcr14,
 			FirstSeen:   now,
@@ -501,39 +485,36 @@ func (s *BaselineStore) CheckAndUpdate(clientID string, pcr14 [types.HashSize]by
 	}
 
 	if existing.PCR14 != pcr14 {
-		// possible tampering
 		return TOFUMismatch, existing
 	}
 
-	// update last seen
 	existing.LastSeen = now
 	existing.AttestCount++
 	return TOFUMatch, existing
 }
 
-// returns the stored baseline for a client (nil if not found)
-func (s *BaselineStore) GetBaseline(clientID string) *ClientBaseline {
+// GetBaseline implements BaselineStorer.
+func (s *BaselineStore) GetBaseline(clientID string) (*ClientBaseline, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.baselines[clientID]
+	return s.baselines[clientID], nil
 }
 
-// GetBootBaseline returns the persisted PCR0/PCR1/PCR7 row for a
-// client or nil when the boot baseline has never been pinned. It is
-// the read-only side of BootBaselineStorer and never writes.
-func (s *BaselineStore) GetBootBaseline(clientID string) *BootBaseline {
+// GetBootBaseline implements BootBaselineReader with a copy.
+func (s *BaselineStore) GetBootBaseline(clientID string,
+) (*BootBaseline, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	b, ok := s.bootBaselines[clientID]
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	out := *b
-	return &out
+	return &out, nil
 }
 
-// GetReanchorState returns the in-memory re-anchor bookkeeping for a
-// client. Present is false when the client has no boot baseline yet.
+// GetReanchorState implements ReanchorStorer. Present is false when the
+// client has no boot baseline.
 func (s *BaselineStore) GetReanchorState(clientID string) ReanchorState {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -551,11 +532,7 @@ func (s *BaselineStore) GetReanchorState(clientID string) ReanchorState {
 	return st
 }
 
-// ArchiveAndReanchor replaces the stored boot baseline with boot and records
-// the new re-anchor state.
-// In-memory store keeps no archive table; the previous values are simply overwritten
-// (durable backends persist the archive).
-// esrtCapable is sticky: once true it stays true.
+// ArchiveAndReanchor implements ReanchorStorer with no archive.
 func (s *BaselineStore) ArchiveAndReanchor(clientID string, boot BootBaseline,
 	eventLog []byte, esrtVersion uint32, esrtCapable, lfa bool,
 	reason string, now time.Time,
@@ -583,17 +560,14 @@ func (s *BaselineStore) ArchiveAndReanchor(clientID string, boot BootBaseline,
 	st.ESRTVersion = esrtVersion
 	st.ESRTCapable = st.ESRTCapable || esrtCapable
 	st.LFA = lfa
-	if lfa {
-		// auto re-anchor; flag for post-fact operator review
-		st.LFAReviewPending = true
-	}
+	st.LFAReviewPending = lfa
 	st.ReanchorCount++
 	st.LastReanchorAt = now
 	s.reanchor[clientID] = st
 	return nil
 }
 
-// GetAgentHashRepinState returns the in-memory re-pin bookkeeping
+// GetAgentHashRepinState implements AgentHashRepinStorer.
 func (s *BaselineStore) GetAgentHashRepinState(clientID string) AgentHashRepinState {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -610,14 +584,8 @@ func (s *BaselineStore) GetAgentHashRepinState(clientID string) AgentHashRepinSt
 	}
 }
 
-// ArchiveAndRepinAgentHash moves the pinned agent hash
-// and PCR14 to the reported pair.
-// In-memory store keeps no archive table;
-// the outgoing hash is simply overwritten (durable backends persist it).
-// Refuses when the client has no baseline row:
-// re-pin replaces a pin, and establishing one is TOFU's job, not this path's.
-// Refuses a row with no agent_hash for the same reason;
-// moving it would also replace the out-of-band PCR 14 pin.
+// ArchiveAndRepinAgentHash implements AgentHashRepinStorer with no archive.
+// Refuses a client with no baseline row and a row with no agent hash.
 func (s *BaselineStore) ArchiveAndRepinAgentHash(clientID string,
 	agentHash, pcr14 [types.HashSize]byte, now time.Time,
 ) error {
@@ -644,9 +612,57 @@ func (s *BaselineStore) ArchiveAndRepinAgentHash(clientID string,
 	return nil
 }
 
-// RecordBootEvidence stores the event log + ESRT version that accompanied a
-// first-use boot baseline (in-memory).
-// esrt_capable is sticky.
+// RepinPCR14 moves the pinned PCR 14 and the boot evidence (in-memory).
+func (s *BaselineStore) RepinPCR14(clientID string,
+	from, to [types.HashSize]byte, eventLog []byte, now time.Time,
+) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	b, ok := s.baselines[clientID]
+	if !ok {
+		return errors.New("PCR 14 re-pin: no baseline row for client")
+	}
+	if b.PCR14 != from {
+		return ErrPCR14RepinRaced
+	}
+	st := s.reanchor[clientID]
+	if st == nil {
+		st = &ReanchorState{}
+		s.reanchor[clientID] = st
+	}
+	b.PCR14 = to
+	b.LastSeen = now
+	st.Present = true
+	st.EventLogBaseline = append([]byte(nil), eventLog...)
+	return nil
+}
+
+// RepinBootEntries moves the pinned PCR 1 and the boot evidence (in-memory).
+func (s *BaselineStore) RepinBootEntries(clientID string, from BootBaseline,
+	pcr1 [types.HashSize]byte, eventLog []byte, now time.Time,
+) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	b, ok := s.bootBaselines[clientID]
+	if !ok || b.PCR0 != from.PCR0 || b.PCR1 != from.PCR1 ||
+		b.PCR7 != from.PCR7 {
+		return ErrBootEntryRepinRaced
+	}
+	st := s.reanchor[clientID]
+	if st == nil {
+		st = &ReanchorState{}
+		s.reanchor[clientID] = st
+	}
+	b.PCR1 = pcr1
+	b.LastSeen = now
+	st.Present = true
+	st.EventLogBaseline = append([]byte(nil), eventLog...)
+	return nil
+}
+
+// RecordBootEvidence implements ReanchorStorer.
 func (s *BaselineStore) RecordBootEvidence(clientID string, eventLog []byte,
 	esrtVersion uint32, esrtPresent bool,
 ) error {
@@ -665,9 +681,8 @@ func (s *BaselineStore) RecordBootEvidence(clientID string, eventLog []byte,
 	return nil
 }
 
-// ListLFAReviewPending returns clients with an unreviewed LFA re-anchor
-// (in-memory).
-func (s *BaselineStore) ListLFAReviewPending() []string {
+// ListLFAReviewPending implements ReanchorStorer.
+func (s *BaselineStore) ListLFAReviewPending() ([]string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var out []string
@@ -676,10 +691,10 @@ func (s *BaselineStore) ListLFAReviewPending() []string {
 			out = append(out, id)
 		}
 	}
-	return out
+	return out, nil
 }
 
-// AcknowledgeLFAReview clears a client's pending-review flag (in-memory).
+// AcknowledgeLFAReview implements ReanchorStorer.
 func (s *BaselineStore) AcknowledgeLFAReview(clientID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -691,10 +706,7 @@ func (s *BaselineStore) AcknowledgeLFAReview(clientID string) error {
 	return nil
 }
 
-// Removes all stored baseline state for a client.
-// SQL-backed stores keep the PCR14, boot-PCR and re-anchor columns in one row,
-// so their DELETE drops everything at once.
-// Mirror that here across the three maps.
+// ClearBaseline implements BaselineStorer.
 func (s *BaselineStore) ClearBaseline(clientID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -702,11 +714,37 @@ func (s *BaselineStore) ClearBaseline(clientID string) error {
 	delete(s.bootBaselines, clientID)
 	delete(s.reanchor, clientID)
 	delete(s.tenants, clientID)
+	delete(s.kernelHashes, clientID)
+	delete(s.machineKeys, clientID)
 	return nil
 }
 
-// SetClientTenant records the CA-assigned tenant for client that already
-// holds baseline row.
+// MarkForcedReanchor implements ForcedReanchorStorer.
+func (s *BaselineStore) MarkForcedReanchor(clientID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.forced[clientID] = struct{}{}
+	return nil
+}
+
+// HasForcedReanchor implements ForcedReanchorStorer.
+func (s *BaselineStore) HasForcedReanchor(clientID string) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.forced[clientID]
+	return ok, nil
+}
+
+// TakeForcedReanchor implements ForcedReanchorStorer.
+func (s *BaselineStore) TakeForcedReanchor(clientID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.forced[clientID]
+	delete(s.forced, clientID)
+	return ok, nil
+}
+
+// SetClientTenant implements TenantStorer.
 func (s *BaselineStore) SetClientTenant(clientID, tenant string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -717,8 +755,7 @@ func (s *BaselineStore) SetClientTenant(clientID, tenant string) error {
 	return nil
 }
 
-// ClientTenant returns the recorded tenant.
-// Client never stamped is in the default tenant.
+// ClientTenant implements TenantStorer.
 func (s *BaselineStore) ClientTenant(clientID string) (string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -728,7 +765,7 @@ func (s *BaselineStore) ClientTenant(clientID string) (string, error) {
 	return DefaultTenant, nil
 }
 
-// returns all known client IDs
+// ListClients returns the clients with a PCR14 baseline.
 func (s *BaselineStore) ListClients() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -740,7 +777,39 @@ func (s *BaselineStore) ListClients() []string {
 	return clients
 }
 
-// returns baseline store statistics
+func (s *BaselineStore) ListClientsAfter(tenants []string, after string,
+	limit int,
+) ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	clients := []string{}
+	for id := range s.baselines {
+		if id > after && tenantMatches(s.tenants[id], tenants) {
+			clients = append(clients, id)
+		}
+	}
+	sort.Strings(clients)
+	if len(clients) > limit {
+		clients = clients[:limit]
+	}
+	return clients, nil
+}
+
+func (s *BaselineStore) CountClients(tenants []string) (int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	n := 0
+	for id := range s.baselines {
+		if tenantMatches(s.tenants[id], tenants) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// BaselineStats counts the clients and dates their first baselines.
 type BaselineStats struct {
 	TotalClients   int
 	OldestBaseline time.Time
@@ -767,14 +836,12 @@ func (s *BaselineStore) Stats() BaselineStats {
 	return stats
 }
 
-// returns hex-encoded PCR 14 value
+// FormatPCR14 returns pcr14 in hex.
 func FormatPCR14(pcr14 [types.HashSize]byte) string {
 	return hex.EncodeToString(pcr14[:])
 }
 
-// CheckAndUpdateAgentHash pins agent_hash with TOFU semantics in the
-// in-memory baseline store; currentPCR14 is captured on first use so
-// operators retain a forensic snapshot of the runtime PCR value.
+// CheckAndUpdateAgentHash implements AgentHashStorer.
 func (s *BaselineStore) CheckAndUpdateAgentHash(clientID string,
 	currentPCR14, agentHash [types.HashSize]byte,
 ) (TOFUResult, *ClientBaseline) {
@@ -797,10 +864,7 @@ func (s *BaselineStore) CheckAndUpdateAgentHash(clientID string,
 		return TOFUFirstUse, &out
 	}
 
-	// row without a pinned agent_hash can only come from out-of-band PCR14 pin:
-	// every attestation writes the hash.
-	// Mismatch branch below therefore also covers it -- the verifier does not
-	// adopt whichever hash happens to arrive first.
+	// a row with no agent hash is an out-of-band PCR14 pin and mismatches
 	if existing.AgentHash != agentHash {
 		out := *existing
 		return TOFUMismatch, &out
@@ -812,9 +876,7 @@ func (s *BaselineStore) CheckAndUpdateAgentHash(clientID string,
 	return TOFUMatch, &out
 }
 
-// CheckAndUpdateBootPCRs pins PCR0/PCR1/PCR7 with TOFU semantics that
-// mirror CheckAndUpdate(). Any deviation from the stored boot baseline
-// surfaces a firmware / SecureBoot / boot-order change.
+// CheckAndUpdateBootPCRs implements BootBaselineStorer.
 func (s *BaselineStore) CheckAndUpdateBootPCRs(clientID string, boot BootBaseline) (TOFUResult, *BootBaseline) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -840,29 +902,33 @@ func (s *BaselineStore) CheckAndUpdateBootPCRs(clientID string, boot BootBaselin
 	return TOFUMatch, &out
 }
 
-// CheckAndUpdateAttestation commits the agent_hash pin and (when boot
-// is non-nil) the firmware/SecureBoot pin in a single critical
-// section, matching the SQLite store's BEGIN IMMEDIATE contract on a
-// process-local map. The in-memory store does not face the
-// multi-process race that motivated the interface, but exposing the
-// combined call keeps the verifier wiring uniform across stores so
-// tests and production share one decision path.
-//
-// Mismatch in either component leaves the existing baseline
-// untouched, mirroring the SQLite implementation.
-func (s *BaselineStore) CheckAndUpdateAttestation(clientID string,
+// CheckAndUpdateAttestation implements AtomicBaselineStorer under the store
+// mutex.
+func (s *BaselineStore) CheckAndUpdateAttestation(clientID, tenant string,
 	pcr14, agentHash [types.HashSize]byte,
-	boot *BootBaseline,
+	boot *BootBaseline, consent bool,
 ) AttestationOutcome {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := time.Now()
 	outcome := AttestationOutcome{BootProvided: boot != nil, PCR14Result: TOFUError}
+	spent := func() bool {
+		if _, ok := s.forced[clientID]; !ok {
+			outcome.AgentHashResult = TOFUError
+			outcome.PCR14Result = TOFUError
+			outcome.BootResult = TOFUError
+			return false
+		}
+		delete(s.forced, clientID)
+		return true
+	}
 
-	// --- agent_hash branch ---
 	existing, exists := s.baselines[clientID]
 	if !exists {
+		if boot != nil && consent && !spent() {
+			return outcome
+		}
 		b := &ClientBaseline{
 			PCR14:       pcr14,
 			AgentHash:   agentHash,
@@ -870,14 +936,12 @@ func (s *BaselineStore) CheckAndUpdateAttestation(clientID string,
 			LastSeen:    now,
 			AttestCount: 1,
 		}
-		// snapshot first; row not committed yet in case boot mismatches.
+		s.tenants[clientID] = tenant
 		snap := *b
 		outcome.AgentHashResult = TOFUFirstUse
 		outcome.AgentHashBaseline = &snap
 		outcome.PCR14Result = TOFUFirstUse
 
-		// boot branch on a fresh row mirrors the agent_hash decision:
-		// any incoming boot baseline becomes the canonical pin.
 		if boot != nil {
 			stored := *boot
 			stored.FirstSeen = now
@@ -893,13 +957,10 @@ func (s *BaselineStore) CheckAndUpdateAttestation(clientID string,
 
 	switch {
 	case existing.AgentHash != agentHash:
-		// agent_hash mismatch terminates the transaction: leave the row
-		// untouched and return the stored snapshot for security logging.
 		snap := *existing
 		outcome.AgentHashResult = TOFUMismatch
 		outcome.AgentHashBaseline = &snap
 		if boot != nil {
-			// boot side carries no decision because no write happens.
 			outcome.BootResult = TOFUError
 		}
 		return outcome
@@ -907,11 +968,7 @@ func (s *BaselineStore) CheckAndUpdateAttestation(clientID string,
 		outcome.AgentHashResult = TOFUMatch
 	}
 
-	// --- PCR14 branch ---
-	//
-	// Every road that creates a row writes the register with it,
-	// so an existing row always has one to compare against.
-	// A mismatch terminates the transaction without writes.
+	// every road that creates a row writes PCR14 with it
 	if existing.PCR14 != pcr14 {
 		snap := *existing
 		outcome.PCR14Result = TOFUMismatch
@@ -923,15 +980,16 @@ func (s *BaselineStore) CheckAndUpdateAttestation(clientID string,
 	}
 	outcome.PCR14Result = TOFUMatch
 
-	// --- boot branch ---
 	if boot != nil {
 		existingBoot, hasBoot := s.bootBaselines[clientID]
 		if !hasBoot {
+			if consent && !spent() {
+				return outcome
+			}
 			outcome.BootResult = TOFUFirstUse
 		} else if existingBoot.PCR0 != boot.PCR0 ||
 			existingBoot.PCR1 != boot.PCR1 ||
 			existingBoot.PCR7 != boot.PCR7 {
-			// boot mismatch: undo any tentative state and return.
 			snap := *existing
 			outcome.AgentHashBaseline = &snap
 			snapBoot := *existingBoot
@@ -943,7 +1001,6 @@ func (s *BaselineStore) CheckAndUpdateAttestation(clientID string,
 		}
 	}
 
-	// --- commit phase: every component passed ---
 	existing.LastSeen = now
 	existing.AttestCount++
 	snap := *existing
@@ -969,9 +1026,7 @@ func (s *BaselineStore) CheckAndUpdateAttestation(clientID string,
 	return outcome
 }
 
-// RecordKernelHash implements KernelHashRecorder for the in-memory store.
-// A client with no PCR14 baseline is not tracked: there is nothing this
-// process has agreed to remember about it yet.
+// RecordKernelHash implements KernelHashRecorder.
 func (s *BaselineStore) RecordKernelHash(clientID string,
 	kernelHash [types.HashSize]byte,
 ) (prev [types.HashSize]byte, had bool, err error) {
@@ -985,4 +1040,26 @@ func (s *BaselineStore) RecordKernelHash(clientID string,
 	prev, had = s.kernelHashes[clientID]
 	s.kernelHashes[clientID] = kernelHash
 	return prev, had, nil
+}
+
+// RecordMachineKeys implements MachineKeysRecorder.
+func (s *BaselineStore) RecordMachineKeys(clientID string, keys []byte) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, known := s.baselines[clientID]; !known {
+		return nil, nil
+	}
+
+	prev := s.machineKeys[clientID]
+	s.machineKeys[clientID] = keys
+	return prev, nil
+}
+
+// GetMachineKeys implements MachineKeysRecorder.
+func (s *BaselineStore) GetMachineKeys(clientID string) []byte {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	return s.machineKeys[clientID]
 }

@@ -1,0 +1,55 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 Szymon Wilczek
+#
+# tests/integration/test_steam_setup_no_agent.sh
+#
+# `lota-steam-setup --verify` with no agent socket. The agent is started
+# by lota-agent.socket, and a paused one stays down until the next boot;
+# one started from a shell runs outside the unit that sandboxes it.
+# The run must not tell the player to start it by hand, but point at
+# lota-install's agent service stage, which says what brings it back.
+#
+# LOTA_AGENT_SOCKET names a path with nothing at it.
+#
+# Requires:
+#   - bash, and a writable temp directory
+#
+# Runs unprivileged and modifies nothing outside its temp directory.
+
+set -euo pipefail
+
+. "$(dirname "$0")/../lib/test.sh"
+test_begin "steam setup no agent"
+
+# the checks grep the script's messages
+export LC_ALL=C
+
+REPO_DIR=$(cd "$(dirname "$0")/../.." && pwd)
+SETUP="$REPO_DIR/scripts/lota-steam-setup"
+
+if [[ ! -x "$SETUP" ]]; then
+    FAIL "missing artifact: %s" "$SETUP"
+    test_end
+fi
+
+WORK_DIR=$(mktemp -d)
+test_cleanup 'rm -rf "$WORK_DIR"'
+
+says() { grep -qi -- "$2" <<<"$1"; }
+
+mkdir -p "$WORK_DIR/run"
+
+rc=0
+out=$(LOTA_AGENT_SOCKET="$WORK_DIR/absent.sock" \
+	               XDG_RUNTIME_DIR="$WORK_DIR/run" "$SETUP" --verify 2>&1) || rc=$?
+
+TEST "a missing agent socket is not a pass"
+test "$rc" -ne 0 || FAIL "exit %d: %s" "$rc" "$out"
+TEST "the missing socket is named"
+says "$out" "LOTA agent socket not found at $WORK_DIR/absent.sock" ||
+    FAIL "%s" "$out"
+TEST "the player is sent to the installer to bring the agent back"
+says "$out" "sudo lota-install" || FAIL "%s" "$out"
+
+test_end

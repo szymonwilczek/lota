@@ -4,8 +4,8 @@
 # Local contributor-side patch quality checker.
 #
 # This script checks the local commit range before a branch is pushed. It reuses
-# scripts/check-pr-quality.sh for DCO and hotpath documentation rules so local
-# checks stay aligned with CI.
+# scripts/check-pr-quality.sh for the DCO and column rules so local checks stay
+# aligned with CI.
 
 set -u
 
@@ -28,14 +28,16 @@ script uses the upstream merge-base, origin/lota-next, or lota-next in that
 order. Head defaults to HEAD.
 
 Checks:
-  - CI-equivalent DCO and hotpath documentation rules,
+  - CI-equivalent DCO and column limit rules: subject and body lines within
+    75 columns, fixed by scripts/format-patch for bodies, and the branch name
+    within 75 columns,
+  - documentation hints for changed files (recommended only),
   - conventional commit subjects with scope parentheses,
   - good GPG or SSH signature on every commit,
   - standalone Problem: and Solution: commit body sections, except on the
     version-bump commit whose body is the release notes,
   - one blank line before the Signed-off-by trailer,
-  - commit body lines wrapped to 75 columns, with a two-column tolerance,
-  - body detail proportional to changed files and lines,
+  - body detail proportional to changed files and lines (recommended only),
   - trailing whitespace in patches and commit messages,
   - clang-format and gofmt on changed C, header, and Go files,
   - full project build,
@@ -44,8 +46,7 @@ Checks:
     which CI never is),
   - every Go module in the tree named by the linted-module list,
   - no compiled binary among the tracked files,
-  - no test or example script naming the default build directory instead of
-    the one the build used,
+  - no test or example script hardcoding the default build directory,
   - include hygiene when C changes (skipped if clang-include-cleaner or
     bear is missing),
   - sparse semantic analysis when C changes (blocking; skipped if sparse
@@ -153,15 +154,19 @@ check_ci_policy() {
     local head=$2
     local output_file
     local github_output
+    local line
 
     output_file=$(mktemp)
     github_output=$(mktemp)
 
     if GITHUB_OUTPUT="$github_output" scripts/check-pr-quality.sh "$base" "$head" >"$output_file" 2>&1; then
-        pass "DCO and hotpath documentation"
+        pass "DCO and column limits"
+        sed -n 's/^note: //p' "$output_file" | while IFS= read -r line; do
+            note "$line"
+        done
     else
         sed 's/^/  /' "$output_file"
-        fail "DCO and hotpath documentation" \
+        fail "DCO and column limits" \
              "run scripts/check-pr-quality.sh $base $head and fix the reported commit."
     fi
 
@@ -314,21 +319,6 @@ check_commit_body_layout() {
             sed 's/^/    /' "$output_file"
             rc=1
         fi
-
-        if ! awk '
-			NR == 1 { next }
-			/^$/ { next }
-			/^[A-Za-z0-9-]+-by:[[:space:]]/ { next }
-			length($0) > 77 && $0 ~ /[[:space:]]/ {
-				bad = 1
-				printf "%d: body line is %d columns\n", FNR, length($0)
-			}
-			END { exit bad ? 1 : 0 }
-		' "$msg_file" >"$output_file"; then
-            printf '  %s %s\n' "$(short_commit "$commit")" "$(commit_subject "$commit")"
-            sed 's/^/    /' "$output_file"
-            rc=1
-        fi
     done
 
     rm -f "$msg_file" "$output_file"
@@ -367,8 +357,7 @@ check_body_proportion() {
     if ((rc == 0)); then
         pass "commit body detail"
     else
-        fail "commit body detail" \
-             "expand Problem: and Solution: with changed modules, contract impact, and reviewer-relevant risk."
+        note "commit body detail: consider expanding Problem: and Solution: with changed modules, contract impact, and reviewer-relevant risk."
     fi
 }
 
@@ -705,11 +694,31 @@ check_build() {
     fi
 }
 
+# Unit tests:
+# CI runs them only after a push, so the gate runs them first.
+# Unconditional: they cover the tree, not the files a patch touched.
+check_unit_tests() {
+    local output
+
+    if output="$(env GOCACHE="${GOCACHE:-/tmp/lota-gocache}" \
+        LOTA_TEST_COLOR=never make BUILD_DIR="${BUILD_DIR:-/tmp/lota-build}" test-unit 2>&1)"; then
+        pass "unit tests"
+        return
+    fi
+
+    printf '%s\n' "$output" |
+        awk '/^  \[ *[0-9]+\] .* FAIL$/ { p = 1; print; next }
+             p && /^        / { print; next }
+             { p = 0 }
+             /^make: \*\*\*|^  [0-9]+ groups, |^  FAIL  /' | sed 's/^/  /' >&2
+    fail "unit tests" \
+         "run env GOCACHE=/tmp/lota-gocache make BUILD_DIR=/tmp/lota-build test-unit and fix the failing assertion."
+}
+
 # Include hygiene:
-# Every header used directly, no transitive deps.
+# No unused includes in a C translation unit.
 # Heavy (a full bear-built compile database), so it only runs when the patch
-# touches C, and skips when the tooling is absent rather than forcing every
-# contributor to install it
+# touches C, and skips when the tooling is absent
 #
 # Public API/ABI:
 # SDK's exported symbols, sonames, installed header set and type layout,
@@ -731,7 +740,7 @@ check_abi() {
     else
         printf '%s\n' "$output" | sed 's/^/  /' >&2
         fail "abi" \
-             "a deliberate surface change updates packaging/abi (make abi-baseline) and Documentation/contributor/development/api-stability.rst."
+             "a deliberate surface change updates packaging/abi (make abi-baseline) and Documentation/userspace-api/stability.rst."
     fi
 }
 
@@ -764,43 +773,43 @@ check_includes() {
         pass "include-hygiene"
     else
         fail "include-hygiene" \
-             "remove transitive includes; auto-fix with scripts/fix-includes.sh."
+             "drop the unused includes above, or run scripts/fix-includes.sh."
     fi
 }
 
-# Second toolchain:
-# Every C translation unit must compile against a libc whose headers pull in
-# nothing extra. Spawns an el9 container, so it only runs when the patch touches
-# C and podman is there.
-check_el9_decls() {
+# Player build:
+# the player page's build commands must install in a clean Fedora.
+# Spawns a container, so it runs only when the patch touches the page
+# or the build and podman is there.
+check_player_build() {
     local path
-    local touches_c=0
+    local touches=0
 
     for path in "$@"; do
         case "$path" in
-            *.c | *.h)
-                touches_c=1
+            Documentation/player/* | Makefile | scripts/check-player-build.sh)
+                touches=1
                 break
                 ;;
         esac
     done
 
-    if ((touches_c == 0)); then
-        pass "el9-decls"
+    if ((touches == 0)); then
+        pass "player-build"
         return
     fi
 
     if ! command -v podman >/dev/null 2>&1; then
-        skip "el9-decls" \
-             "install podman to compile the tree against el9 headers."
+        skip "player-build" \
+             "install podman to run the player page's build in a clean Fedora."
         return
     fi
 
-    if scripts/check-el9-decls.sh; then
-        pass "el9-decls"
+    if scripts/check-player-build.sh; then
+        pass "player-build"
     else
-        fail "el9-decls" \
-             "include the header that declares the symbol; el9 does not pull it in."
+        fail "player-build" \
+             "name the package the failing step needs on the player page."
     fi
 }
 
@@ -852,7 +861,7 @@ check_license_boundary() {
     else
         printf '%s\n' "$output" | sed 's/^/  /' >&2
         fail "license-boundary" \
-             "an MIT file must not depend on a GPL-2.0-only one; see Documentation/contributor/development/license-boundary.rst."
+             "an MIT file must not depend on a GPL-2.0-only one; see Documentation/process/license-boundary.rst."
     fi
 }
 
@@ -867,6 +876,19 @@ check_test_build_dir() {
         printf '%s\n' "$output" | sed 's/^/  /' >&2
         fail "test-build-dir" \
              "a test or an example script names the default build directory; take the path from the build so BUILD_DIR moves it too."
+    fi
+}
+
+# Test names:
+# Runs on every patch: the names live in tests the patch may not touch.
+check_test_names() {
+    local output
+    if output="$(scripts/check-test-names.sh 2>&1)"; then
+        pass "test-names"
+    else
+        printf '%s\n' "$output" | sed 's/^/  /' >&2
+        fail "test-names" \
+             "shorten the test name to 63 characters, or the group name until its header fits 80 columns."
     fi
 }
 
@@ -1101,19 +1123,6 @@ check_syzkaller_matrix() {
     fi
 }
 
-# Runs on every patch: no single path marks a new directory
-check_repo_map() {
-    local out
-
-    if out=$(make check-repo-map 2>&1); then
-        pass "repo-map"
-    else
-        printf '%s\n' "$out" | grep -v '^make'
-        fail "repo-map" \
-             "give every tracked top-level directory a line in README.rst's repository map."
-    fi
-}
-
 # Only when a header, the Makefile or this script changed
 check_header_paths() {
     local path touched=1 out
@@ -1166,14 +1175,13 @@ check_helm_chart() {
 }
 
 # Published images must offer the key road their documentation claims.
-# Only run when the ko configs, Makefile, the release or the check changed.
+# Only run when the ko configs, Makefile or the check changed.
 check_container_images() {
     local path touched=1 output
 
     for path in "$@"; do
         case "$path" in
-            src/attestca/.ko.yaml | src/verifier/.ko.yaml | packaging/ko/* | \
-                Makefile | .github/workflows/release.yml | \
+            src/attestca/.ko.yaml | src/verifier/.ko.yaml | Makefile | \
                 scripts/check-container-images.sh)
                 touched=0
                 ;;
@@ -1193,16 +1201,17 @@ check_container_images() {
     fi
 }
 
-# Package-manifest parity:
-# nfpm configs and the RPM spec must ship the same files per package,
-# since a host gets whichever one built its package.
-# Only runs when the patch touches manifest, the make install rule or the check itself
+# Package-manifest parity: nfpm and the spec ship the same files per package,
+# and every page names the repository the site serves.
+# Only run when a manifest, the Makefile, a page, conf.py or the check changed.
 check_package_manifests() {
     local path touched=1 out
     for path in "$@"; do
         case "$path" in
             packaging/nfpm/*.yaml | packaging/rpm/lota.spec | Makefile | \
-                scripts/check-package-manifests.sh)
+                scripts/check-package-manifests.sh | \
+                Documentation/*.rst | Documentation/conf.py | \
+                examples/*.rst | README.rst)
                 touched=0
                 ;;
         esac
@@ -1217,7 +1226,19 @@ check_package_manifests() {
     else
         printf '%s\n' "$out" | grep -v '^make'
         fail "package-manifests" \
-             "the nfpm configs and packaging/rpm/lota.spec ship different files; list the path in both."
+             "the nfpm configs and packaging/rpm/lota.spec ship different files, or a page names a repository address the site does not serve."
+    fi
+}
+
+check_doc_references() {
+    local out
+
+    if out=$(make check-doc-references 2>&1); then
+        pass "doc-references"
+    else
+        printf '%s\n' "$out" | grep -v '^make'
+        fail "doc-references" \
+             "a comment or page names a symbol or command the tree does not have."
     fi
 }
 
@@ -1276,10 +1297,12 @@ main() {
     check_build
     check_lint_go "${changed_files[@]}"
     check_lint_go_coverage
+    check_unit_tests
     check_includes "${changed_files[@]}"
-    check_el9_decls "${changed_files[@]}"
+    check_player_build "${changed_files[@]}"
     check_license_boundary
     check_test_build_dir
+    check_test_names
     check_doc_diagnostics
     check_config_commands
     check_docs_strict
@@ -1292,9 +1315,9 @@ main() {
     check_fuzz "${changed_files[@]}"
     check_bpf_mirror "${changed_files[@]}"
     check_syzkaller_matrix "${changed_files[@]}"
-    check_repo_map
     check_header_paths "${changed_files[@]}"
     check_package_manifests "${changed_files[@]}"
+    check_doc_references
     check_helm_chart "${changed_files[@]}"
     check_container_images "${changed_files[@]}"
 

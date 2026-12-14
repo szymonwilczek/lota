@@ -1,22 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Szymon Wilczek
 // LOTA Verifier - Kernel trust from event-log semantics
-//
-// Machine-independent kernel trust controls derived from the TPM event
-// log instead of raw PCR pins or agent-reported flags:
-//   - Secure Boot state from the firmware-measured SecureBoot variable
-//     (PCR 7, EV_EFI_VARIABLE_DRIVER_CONFIG)
-//   - kernel command line from the GRUB measurement (PCR 8, EV_IPL)
-//
-// Extracted values are trustworthy only when the corresponding PCR
-// is covered by the TPM quote and the event-log replay matches the
-// quoted value.
-// Callers must gate on those conditions (see BootFacts).
 
 package verify
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -25,33 +15,68 @@ import (
 	"github.com/szymonwilczek/lota/verifier/types"
 )
 
-// firmware-measured Secure Boot configuration recovered from the log
+// SecureBootState is the SecureBoot variable the firmware measured into PCR 7.
 type SecureBootState struct {
 	Found   bool
 	Enabled bool
 }
 
-// scans PCR 7 EV_EFI_VARIABLE_DRIVER_CONFIG events for the EFI global
-// "SecureBoot" variable.
-// Enabled means a one-byte value of 0x01.
-// Malformed or conflicting SecureBoot measurements are errors so the
-// caller fails closed.
+// separatorDigest is what firmware extends for the EV_SEPARATOR that ends
+// its own PCR 7 measurements.
+var separatorDigest = sha256.Sum256([]byte{0, 0, 0, 0})
+
+// firmwarePCR7 returns the PCR 7 events the replay extended before the
+// firmware's separator, and false when no separator was extended.
+// The separator is found by its digest, which does not cover the event type.
+func firmwarePCR7(parsed *ParsedEventLog) ([]*EventLogEntry, bool) {
+	var out []*EventLogEntry
+	for i := range parsed.Entries {
+		e := &parsed.Entries[i]
+		if e.PCRIndex != 7 || e.EventType == EvNoAction {
+			continue
+		}
+		d, ok := e.Digests[AlgSHA256]
+		if !ok {
+			continue
+		}
+		if bytes.Equal(d, separatorDigest[:]) {
+			return out, true
+		}
+		out = append(out, e)
+	}
+	return nil, false
+}
+
+// ExtractSecureBootState reads the EFI global SecureBoot variable the
+// firmware measured into PCR 7 before its separator, whatever type the log
+// gives the event. Enabled means a one-byte value of 0x01.
+// A log with no separator reports not-found. A SecureBoot measurement off
+// its digest, malformed or conflicting is an error, so the caller fails
+// closed.
 func ExtractSecureBootState(parsed *ParsedEventLog) (SecureBootState, error) {
 	var st SecureBootState
 	if parsed == nil {
 		return st, errors.New("nil event log")
 	}
 
-	for _, e := range parsed.Entries {
-		if e.PCRIndex != 7 || e.EventType != EvEFIVariableDriverConfig {
-			continue
-		}
+	events, ok := firmwarePCR7(parsed)
+	if !ok {
+		return st, nil
+	}
+	for _, e := range events {
 		v, err := parseUEFIVariableData(e.EventData)
 		if err != nil {
-			return SecureBootState{}, fmt.Errorf("malformed UEFI variable event on PCR 7: %w", err)
+			if e.EventType == EvEFIVariableDriverConfig {
+				return SecureBootState{}, fmt.Errorf("malformed UEFI variable event on PCR 7: %w", err)
+			}
+			continue
 		}
 		if v.VariableName != efiGlobalVariableGUID || v.UnicodeName != "SecureBoot" {
 			continue
+		}
+		sum := sha256.Sum256(e.EventData)
+		if !bytes.Equal(e.Digests[AlgSHA256], sum[:]) {
+			return SecureBootState{}, errors.New("SecureBoot measurement does not match its digest")
 		}
 		if len(v.VariableData) != 1 {
 			return SecureBootState{}, fmt.Errorf("unexpected SecureBoot variable size: %d", len(v.VariableData))
@@ -73,46 +98,84 @@ const (
 	grubCmdPrefix       = "grub_cmd: "
 )
 
-// Returns the kernel command lines GRUB measured into PCR 8.
-// Dedicated "kernel_cmdline: " EV_IPL event is the primary source;
-// "grub_cmd: linux ..." events are the fallback for GRUB builds that do
-// not emit it.
-// Leading kernel image path token is stripped: it duplicates the per-machine
-// boot device/path and carries no parameters.
-// All returned command lines must satisfy the policy; only one of them
-// booted, but the log does not say which.
-func ExtractKernelCmdlines(parsed *ParsedEventLog) []string {
+// ExtractKernelCmdlines returns the kernel command lines, image path dropped,
+// in the PCR 8 EV_IPL events whose digest covers their text, and the number
+// of PCR 8 EV_IPL events whose digest does not. The log does not say which
+// of the lines booted.
+func ExtractKernelCmdlines(parsed *ParsedEventLog) (lines []string, unbound int) {
 	if parsed == nil {
-		return nil
+		return nil, 0
 	}
 
-	var primary, fallback []string
-	for _, e := range parsed.Entries {
+	add := func(line string) {
+		for _, l := range lines {
+			if l == line {
+				return
+			}
+		}
+		lines = append(lines, line)
+	}
+
+	for i := range parsed.Entries {
+		e := &parsed.Entries[i]
 		if e.PCRIndex != 8 || e.EventType != EvIPL {
 			continue
 		}
-		s := parseIPLEventString(e.EventData)
-
-		if rest, ok := strings.CutPrefix(s, kernelCmdlinePrefix); ok {
-			primary = append(primary, stripImagePathToken(rest))
+		s, covered, ok := boundIPLText(e)
+		if !ok {
+			unbound++
 			continue
 		}
+
+		if rest, ok := strings.CutPrefix(s, kernelCmdlinePrefix); ok {
+			add(stripImagePathToken(rest))
+		}
 		if rest, ok := strings.CutPrefix(s, grubCmdPrefix); ok {
-			fields := strings.Fields(rest)
-			if len(fields) >= 2 &&
-				(fields[0] == "linux" || fields[0] == "linuxefi" || fields[0] == "linux16") {
-				fallback = append(fallback, strings.Join(fields[2:], " "))
+			if line, ok := linuxCommandArgs(rest); ok {
+				add(line)
 			}
 		}
+		if line, ok := linuxCommandArgs(covered); ok {
+			add(line)
+		}
+		if fields := strings.Fields(covered); len(fields) > 0 && namesKernelImage(fields[0]) {
+			add(stripImagePathToken(covered))
+		}
 	}
-
-	if len(primary) > 0 {
-		return primary
-	}
-	return fallback
+	return lines, unbound
 }
 
-// drops the first whitespace-separated token (the kernel image path)
+// boundIPLText returns the event text and the part after its label, once the
+// SHA-256 digest is shown to cover it. GRUB hashes the text after "label: "
+// without its NUL; a whole-event digest covers the label too.
+func boundIPLText(e *EventLogEntry) (text, covered string, ok bool) {
+	digest := e.Digests[AlgSHA256]
+	text = parseIPLEventString(e.EventData)
+	_, rest, labelled := strings.Cut(text, ": ")
+	if !labelled {
+		rest = text
+	}
+	for _, c := range []string{string(e.EventData), text, rest} {
+		if sum := sha256.Sum256([]byte(c)); bytes.Equal(digest, sum[:]) {
+			return text, rest, true
+		}
+	}
+	return "", "", false
+}
+
+// parameters of a GRUB linux command, image path dropped
+func linuxCommandArgs(cmd string) (string, bool) {
+	fields := strings.Fields(cmd)
+	if len(fields) < 2 {
+		return "", false
+	}
+	switch fields[0] {
+	case "linux", "linuxefi", "linux16":
+		return strings.Join(fields[2:], " "), true
+	}
+	return "", false
+}
+
 func stripImagePathToken(s string) string {
 	s = strings.TrimSpace(s)
 	if i := strings.IndexAny(s, " \t"); i >= 0 {
@@ -121,33 +184,30 @@ func stripImagePathToken(s string) string {
 	return ""
 }
 
-// builtinCmdlineDeny rejects parameters that defeat the signed kernel's
-// integrity guarantees while staying machine-independent: none of them
-// appear on a stock distribution command line. Rule forms:
+// builtinCmdlineDeny is the kernel parameter denylist. Rule forms:
 //
 //	"param"   bare flag or any valued form
 //	"param="  any value
 //	"param=v" exact key=value pair
 var builtinCmdlineDeny = []string{
-	"init=",         // arbitrary userspace entry point
-	"rdinit=",       // arbitrary entry point via initramfs
-	"rd.break",      // dracut pre-pivot root shell
-	"lockdown=none", // disables kernel lockdown
+	"init=",
+	"rdinit=",
+	"rd.break",
+	"lockdown=none",
 	"module.sig_enforce=0",
 	"selinux=0",
 	"enforcing=0",
 	"apparmor=0",
 	"security=none",
-	"systemd.debug_shell", // root shell on tty9
-	"kgdboc=",             // kernel debugger console: live memory patching
+	"systemd.debug_shell",
+	"kgdboc=",
 }
 
-// kernel parameter names treat '-' and '_' as equivalent
+// the kernel reads '-' and '_' in parameter names as one
 func normalizeParamKey(k string) string {
 	return strings.ReplaceAll(k, "-", "_")
 }
 
-// reports whether a single cmdline token matches a deny rule
 func cmdlineTokenMatches(token, rule string) bool {
 	tKey, tVal, tHasVal := strings.Cut(token, "=")
 	rKey, rVal, rHasVal := strings.Cut(rule, "=")
@@ -160,9 +220,9 @@ func cmdlineTokenMatches(token, rule string) bool {
 	return tHasVal && tVal == rVal
 }
 
-// returns the deny rules matched by any parameter on cmdline.
-// Tokenization is whitespace-based and does not honor kernel quoting,
-// so a denied key inside a quoted value still matches (fail closed).
+// MatchCmdlineDeny returns the deny rules matched by a parameter on cmdline.
+// Tokens split on whitespace alone, so a denied key inside a quoted value
+// matches too.
 func MatchCmdlineDeny(cmdline string, deny []string) []string {
 	var hits []string
 	seen := make(map[string]bool)
@@ -179,12 +239,14 @@ func MatchCmdlineDeny(cmdline string, deny []string) []string {
 
 // KernelImage is the bootloader's measurement of the kernel it loaded,
 // taken from the event log.
-// PCR 9 also covers grubenv, which changes every boot; the image digest does not.
 type KernelImage struct {
 	Found  bool
 	Path   string // as the bootloader named it, ie (hd0,gpt4)/vmlinuz-...
 	Digest []byte
 }
+
+// KERNEL_IMAGE_PATH_MAX on the agent, which exports the same image
+const kernelImagePathMax = 256
 
 // last path element of a measured kernel image starts with one of these
 var kernelImagePrefixes = []string{"vmlinuz", "kernel", "bzImage"}
@@ -205,7 +267,8 @@ func namesKernelImage(path string) bool {
 // ExtractKernelImageDigest returns the kernel image digest from the PCR 9
 // EV_IPL events.
 // Found is false when no image is measured. A log naming two different images
-// is refused: it does not say which one booted.
+// is refused: it does not say which one booted. So is an image without
+// a SHA-256 digest or with a path of kernelImagePathMax bytes or more.
 func ExtractKernelImageDigest(parsed *ParsedEventLog) (KernelImage, error) {
 	var out KernelImage
 	if parsed == nil {
@@ -219,6 +282,12 @@ func ExtractKernelImageDigest(parsed *ParsedEventLog) (KernelImage, error) {
 		path := parseIPLEventString(e.EventData)
 		if !namesKernelImage(path) {
 			continue
+		}
+		if len(path) >= kernelImagePathMax {
+			return KernelImage{}, fmt.Errorf(
+				"kernel image path is %d bytes, over the %d "+
+					"the agent exports",
+				len(path), kernelImagePathMax-1)
 		}
 		digest, ok := e.Digests[AlgSHA256]
 		if !ok || len(digest) != types.HashSize {
@@ -244,10 +313,8 @@ func ExtractKernelImageDigest(parsed *ParsedEventLog) (KernelImage, error) {
 	return out, nil
 }
 
-// RecordedKernelHash returns the kernel digest the verifier records
-// and kernel_hashes pins, so a pinned value matches its source.
-// The image digest is used when PCR 9 is quoted and replays; otherwise
-// the reported register, which names a boot rather than a kernel.
+// RecordedKernelHash returns the kernel digest the verifier records: the image
+// digest when PCR 9 is quoted and replays, the reported register otherwise.
 func RecordedKernelHash(report *types.AttestationReport, facts *BootFacts) [types.HashSize]byte {
 	var out [types.HashSize]byte
 	if facts != nil && facts.KernelImageTrusted && facts.KernelImage.Found {
@@ -260,65 +327,41 @@ func RecordedKernelHash(report *types.AttestationReport, facts *BootFacts) [type
 	return report.System.KernelHash
 }
 
-// BootFacts carries the event-log-derived boot state the policy gates
-// consume.
-// *Trusted field is set only when the source PCR is covered by the quote
-// mask and the event-log replay reproduces the quoted value,
-// i.e. the TPM vouches for the log entries the fact came from
+// BootFacts carries the boot state the policy gates read from the event log.
+// A *Trusted field is set when the quote covers its PCR and the replay
+// extended it to the quoted value.
 type BootFacts struct {
 	SecureBoot        SecureBootState
 	SecureBootTrusted bool // PCR 7 quoted + replay-consistent
 
 	Cmdlines       []string
+	CmdlineUnbound int  // PCR 8 events whose text the digest does not cover
 	CmdlineTrusted bool // PCR 8 quoted + replay-consistent
 	PCR8Quoted     bool
 	PCR8Reported   [types.HashSize]byte
 	PCR8EventsSeen bool
 
-	// recorded, not gated: a log naming two kernels leaves it unset
+	// a log naming two kernels leaves it unset
 	KernelImage        KernelImage
 	KernelImageTrusted bool // PCR 9 quoted + replay-consistent
 
-	// Parsed is the event log already parsed for this verification, so
-	// downstream consumers (re-anchor) reuse it instead of parsing the
-	// same bytes again.
-	// Set only after quote-consistency passed.
+	// Parsed is the log the facts came from, set by VerifyEventLogWithPolicy.
 	Parsed *ParsedEventLog
 }
 
-// SecureBootAnchored reports whether the event-log facts prove Secure
-// Boot enabled through a quote-authenticated PCR 7 replay.
-// Boot enrollment gate uses this as the machine-independent anchor
-// that permits per-device TOFU of the PCR 0/1/7 baseline:
-// the boot-with-Secure-Boot-off cheat path is already rejected here,
-// so the TOFU row degrades to a per-device rollback/consistency anchor
-// rather than the sole firmware trust control.
+// SecureBootAnchored reports whether a trusted PCR 7 replay carries the
+// SecureBoot variable enabled.
 func SecureBootAnchored(facts *BootFacts) bool {
 	return facts != nil && facts.SecureBootTrusted &&
 		facts.SecureBoot.Found && facts.SecureBoot.Enabled
 }
 
-// UEFIAnchored reports whether the event log proves the host booted via UEFI:
-// the firmware measured the EFI global SecureBoot variable into PCR 7
-// (EV_EFI_VARIABLE_DRIVER_CONFIG) and that PCR 7 is quote-authenticated
-// by the replay.
-//
-// The variable's value is irrelevant here -- host with Secure Boot off still
-// measures it, and whether Secure Boot must be on is a policy question
-// (RequireSecureBoot).
-// What the event proves is that UEFI firmware ran: legacy BIOS/CSM has no EFI
-// variables to measure, so its log can never carry one.
-//
-// PCR 14 is not usable for this:
-// it holds the shim MOK state, so it is zero on UEFI host that boots without
-// shim (own PK/KEK/db, directly signed systemd-boot or UKI) exactly as it
-// is on BIOS.
+// UEFIAnchored reports whether a trusted PCR 7 replay carries the SecureBoot
+// variable, whatever its value.
 func UEFIAnchored(facts *BootFacts) bool {
 	return facts != nil && facts.SecureBootTrusted && facts.SecureBoot.Found
 }
 
-// reports whether the PCR's quoted value is independently authenticated
-// by the event log: the quote covers it and the replay reproduces it
 func pcrReplayAuthenticated(report *types.AttestationReport, replay *ReplayResult, pcr int) bool {
 	if pcr < 0 || pcr >= types.PCRCount {
 		return false
@@ -332,8 +375,8 @@ func pcrReplayAuthenticated(report *types.AttestationReport, replay *ReplayResul
 	return report.TPM.PCRValues[pcr] == replay.PCRValues[pcr]
 }
 
-// derives the policy-facing boot facts from a parsed and replayed
-// event log. Fails on malformed or conflicting SecureBoot measurements.
+// ExtractBootFacts derives BootFacts from a parsed and replayed event log.
+// It fails on a SecureBoot measurement ExtractSecureBootState refuses.
 func ExtractBootFacts(report *types.AttestationReport, parsed *ParsedEventLog, replay *ReplayResult) (*BootFacts, error) {
 	if report == nil || parsed == nil || replay == nil {
 		return nil, errors.New("nil report/event log/replay")
@@ -344,17 +387,19 @@ func ExtractBootFacts(report *types.AttestationReport, parsed *ParsedEventLog, r
 		return nil, err
 	}
 
-	// two kernel images: unknown, not fatal -- nothing gates on it
 	img, err := ExtractKernelImageDigest(parsed)
 	if err != nil {
 		slog.Warn("kernel image measurement unusable", "error", err)
 		img = KernelImage{}
 	}
 
+	cmdlines, unbound := ExtractKernelCmdlines(parsed)
+
 	return &BootFacts{
 		SecureBoot:         sb,
 		SecureBootTrusted:  pcrReplayAuthenticated(report, replay, 7),
-		Cmdlines:           ExtractKernelCmdlines(parsed),
+		Cmdlines:           cmdlines,
+		CmdlineUnbound:     unbound,
 		CmdlineTrusted:     pcrReplayAuthenticated(report, replay, 8),
 		PCR8Quoted:         report.TPM.PCRMask&(1<<8) != 0,
 		PCR8Reported:       report.TPM.PCRValues[8],
@@ -364,20 +409,14 @@ func ExtractBootFacts(report *types.AttestationReport, parsed *ParsedEventLog, r
 	}, nil
 }
 
-// enforces the cmdline parameter policy against the measured kernel
-// command line. GRUB-only in v1: a host whose TPM-quoted PCR 8 is zero
-// and whose log carries no PCR 8 measurement never ran a PCR 8-measuring
-// bootloader (systemd-boot/UKI measure the cmdline into PCR 12), so the
-// check is skipped there. A non-zero quoted PCR 8 without a measured
-// cmdline means the log was truncated: the TPM proves something was
-// measured, so reject.
+// verifyCmdlinePolicy refuses a measured command line that carries a denied
+// parameter. A quoted zero PCR 8 the log never extends skips the check;
+// any other host needs a trusted PCR 8, covered events and a command line.
 func verifyCmdlinePolicy(policy *PCRPolicy, facts *BootFacts) error {
 	if facts == nil {
 		return errors.New("cmdline policy requires event-log boot facts")
 	}
 
-	// the zero-PCR8 skip below is only sound when the zero value is
-	// TPM-attested, not agent-asserted
 	if !facts.PCR8Quoted {
 		return errors.New("cmdline policy: PCR 8 not covered by quote")
 	}
@@ -390,6 +429,10 @@ func verifyCmdlinePolicy(policy *PCRPolicy, facts *BootFacts) error {
 
 	if !facts.CmdlineTrusted {
 		return errors.New("cmdline policy: kernel cmdline measurement not authenticated by quote")
+	}
+	if facts.CmdlineUnbound > 0 {
+		return fmt.Errorf("cmdline policy: %d PCR 8 events carry text their digest does not cover",
+			facts.CmdlineUnbound)
 	}
 	if len(facts.Cmdlines) == 0 {
 		return errors.New("cmdline policy: PCR 8 is non-zero but the log carries no measured kernel cmdline")

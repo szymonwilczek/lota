@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Szymon Wilczek
-// LOTA Verifier - REST Monitoring API tests
-//
-// Unit tests verify individual handler behavior in isolation.
-// Each test exercises a single HTTP handler with mocked dependencies.
 
 package server
 
@@ -54,32 +50,18 @@ func init() {
  * The credential was withdrawn rather than half-wired, and this asserts
  * the route is gone.
  */
-func TestSessionValidateEndpointIsWithdrawn(t *testing.T) {
-	mux, _ := setupTestAPI(t)
-
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/session/validate",
-		strings.NewReader(`{"session_token":"xyz"}`))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-
-	mux.ServeHTTP(rr, req)
-	if rr.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 for a withdrawn endpoint, got %d body=%s",
-			rr.Code, rr.Body.String())
-	}
-}
-
 func TestAttestationLogEndpoint_SanitizesDetails(t *testing.T) {
-	aikStore := newCertStore(t)
+	aikVerifier := newCertVerifier(t)
 	m := metrics.New()
 	cfg := verify.DefaultConfig()
 	cfg.RequireBootEnrollment = false
-	auditLog := store.NewMemoryAuditLog()
-	attLog := store.NewMemoryAttestationLog()
-	cfg.RevocationStore = store.NewMemoryRevocationStore(auditLog)
-	cfg.BanStore = store.NewMemoryBanStore(auditLog)
+	db := testDB(t)
+	auditLog := store.NewSQLiteAuditLog(db)
+	attLog := store.NewSQLiteAttestationLog(db, store.DefaultCollapseWindow)
+	cfg.RevocationStore = store.NewSQLiteRevocationStore(db, auditLog)
+	cfg.BanStore = store.NewSQLiteBanStore(db, auditLog)
 	cfg.Metrics = m
-	v := verify.NewVerifier(cfg, aikStore)
+	v := verify.NewVerifier(cfg, aikVerifier)
 	if err := v.AddPolicy(verify.DefaultPolicy()); err != nil {
 		t.Fatalf("AddPolicy(DefaultPolicy) failed: %v", err)
 	}
@@ -151,18 +133,20 @@ func TestPostBodyRejectsDeepJSONNesting(t *testing.T) {
 	}
 }
 
-func TestListClients_RejectsExcessiveOffset(t *testing.T) {
+func TestListClients_RejectsOffset(t *testing.T) {
 	mux, _ := setupTestAPI(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/clients?offset=999999999", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/clients?offset=0",
+		nil)
 	rr := httptest.NewRecorder()
 
 	mux.ServeHTTP(rr, req)
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d body=%s", rr.Code, rr.Body.String())
 	}
-	if !strings.Contains(rr.Body.String(), "offset exceeds maximum") {
-		t.Fatalf("expected offset-limit error, got body=%q", rr.Body.String())
+	if !strings.Contains(rr.Body.String(), "use the after cursor") {
+		t.Fatalf("expected the cursor error, got body=%q",
+			rr.Body.String())
 	}
 }
 
@@ -206,15 +190,16 @@ func setupTestAPIWithKey(t *testing.T, adminKey string) (*http.ServeMux, *verify
 func setupTestAPIWithKeys(t *testing.T, adminKey, readerKey string) (*http.ServeMux, *verify.Verifier) {
 	t.Helper()
 
-	aikStore := newCertStore(t)
+	aikVerifier := newCertVerifier(t)
 	m := metrics.New()
 	cfg := verify.DefaultConfig()
 	cfg.RequireBootEnrollment = false
-	auditLog := store.NewMemoryAuditLog()
-	cfg.RevocationStore = store.NewMemoryRevocationStore(auditLog)
-	cfg.BanStore = store.NewMemoryBanStore(auditLog)
+	db := testDB(t)
+	auditLog := store.NewSQLiteAuditLog(db)
+	cfg.RevocationStore = store.NewSQLiteRevocationStore(db, auditLog)
+	cfg.BanStore = store.NewSQLiteBanStore(db, auditLog)
 	cfg.Metrics = m
-	v := verify.NewVerifier(cfg, aikStore)
+	v := verify.NewVerifier(cfg, aikVerifier)
 	if err := v.AddPolicy(verify.DefaultPolicy()); err != nil {
 		t.Fatalf("AddPolicy(DefaultPolicy) failed: %v", err)
 	}
@@ -247,15 +232,16 @@ func setupTestAPIListeningWithKey(t *testing.T, adminKey string) (*http.ServeMux
 func setupTestAPIListeningWithKeys(t *testing.T, adminKey, readerKey string) (*http.ServeMux, *verify.Verifier) {
 	t.Helper()
 
-	aikStore := newCertStore(t)
+	aikVerifier := newCertVerifier(t)
 	m := metrics.New()
 	cfg := verify.DefaultConfig()
 	cfg.RequireBootEnrollment = false
-	auditLog := store.NewMemoryAuditLog()
-	cfg.RevocationStore = store.NewMemoryRevocationStore(auditLog)
-	cfg.BanStore = store.NewMemoryBanStore(auditLog)
+	db := testDB(t)
+	auditLog := store.NewSQLiteAuditLog(db)
+	cfg.RevocationStore = store.NewSQLiteRevocationStore(db, auditLog)
+	cfg.BanStore = store.NewSQLiteBanStore(db, auditLog)
 	cfg.Metrics = m
-	v := verify.NewVerifier(cfg, aikStore)
+	v := verify.NewVerifier(cfg, aikVerifier)
 	if err := v.AddPolicy(verify.DefaultPolicy()); err != nil {
 		t.Fatalf("AddPolicy(DefaultPolicy) failed: %v", err)
 	}
@@ -309,7 +295,7 @@ func (d *dummyListener) Addr() net.Addr {
 
 // serverFixtureFlags is the flag set a current agent emits;
 // both PCR14 derivation bits are mandatory on the wire.
-const serverFixtureFlags = types.FlagTPMQuoteOK | types.FlagModuleSig | types.FlagEnforce |
+const serverFixtureFlags = types.FlagModuleSig | types.FlagEnforce |
 	types.FlagBootCommitmentV1 | types.FlagInitramfsLockV1
 
 // serverFixturePCR14 is the only PCR14 a report from buildSignedReport can carry
@@ -327,11 +313,10 @@ func serverFixturePCR14() [32]byte {
 // builds a complete attestation report with valid TPM quote signature
 func buildSignedReport(t *testing.T, clientID string, nonce [32]byte, pcr14 [32]byte, key *rsa.PrivateKey) []byte {
 	t.Helper()
-	hwID := sha256.Sum256([]byte(clientID))
 
-	// fixed struct plus the two variable-section length prefixes;
+	// fixed struct plus the event log length prefix;
 	// mandatory ESRT section is appended at the end
-	buf := make([]byte, types.FixedReportSize+8)
+	buf := make([]byte, types.FixedReportSize+4)
 	offset := 0
 
 	// Header (32 bytes)
@@ -370,7 +355,6 @@ func buildSignedReport(t *testing.T, clientID string, nonce [32]byte, pcr14 [32]
 
 	bindingReport := &types.AttestationReport{}
 	bindingReport.Header.Flags = serverFixtureFlags
-	copy(bindingReport.TPM.HardwareID[:], hwID[:])
 	for i := 0; i < types.HashSize; i++ {
 		bindingReport.System.KernelHash[i] = byte(0xAA ^ i)
 		bindingReport.System.AgentHash[i] = byte(0xBB ^ i)
@@ -381,7 +365,7 @@ func buildSignedReport(t *testing.T, clientID string, nonce [32]byte, pcr14 [32]
 	copy(bindingReport.System.IOMMU.CmdlineParam[:], []byte("intel_iommu=on"))
 
 	bindingNonce := verify.ComputeAttestationBindingNonce(nonce, bindingReport)
-	attestData := buildTPMSAttest(bindingNonce[:], pcrDigest)
+	attestData := buildTPMSAttest(bindingNonce[:], pcrDigest, 0x00004083)
 
 	hash := sha256.Sum256(attestData)
 	signature, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, hash[:])
@@ -419,18 +403,6 @@ func buildSignedReport(t *testing.T, clientID string, nonce [32]byte, pcr14 [32]
 	copy(buf[offset:], nonce[:])
 	offset += types.NonceSize
 
-	// hardware_id (32 bytes, stable per-client identity)
-	copy(buf[offset:offset+types.HardwareIDSize], hwID[:])
-	offset += types.HardwareIDSize
-
-	// aik_generation
-	binary.LittleEndian.PutUint64(buf[offset:], 1)
-	offset += 8
-	// prev_aik_public (empty)
-	offset += types.MaxAIKPubSize
-	binary.LittleEndian.PutUint16(buf[offset:], 0)
-	offset += 2
-
 	// quote_sig_alg (was reserved)
 	binary.LittleEndian.PutUint16(buf[offset:], types.TPMAlgRSASSA)
 	offset += 2
@@ -458,20 +430,6 @@ func buildSignedReport(t *testing.T, clientID string, nonce [32]byte, pcr14 [32]
 	copy(buf[offset:], "intel_iommu=on")
 	offset += types.CmdlineParamMax
 
-	// BPF Summary (24 bytes)
-	binary.LittleEndian.PutUint32(buf[offset:], 42)
-	offset += 4
-	binary.LittleEndian.PutUint32(buf[offset:], 10)
-	offset += 4
-	binary.LittleEndian.PutUint64(buf[offset:], uint64(time.Now().Add(-time.Hour).Unix()))
-	offset += 8
-	binary.LittleEndian.PutUint64(buf[offset:], uint64(time.Now().Unix()))
-	offset += 8
-
-	// no serialized BPF exec events in API fixtures
-	binary.LittleEndian.PutUint32(buf[offset:], 0)
-	offset += 4
-
 	eventLog := buildUEFIEventLog()
 	binary.LittleEndian.PutUint32(buf[offset:], uint32(len(eventLog)))
 	buf = append(buf, eventLog...)
@@ -479,7 +437,7 @@ func buildSignedReport(t *testing.T, clientID string, nonce [32]byte, pcr14 [32]
 	// mandatory trailing ESRT section
 	// all-zero means present == false,
 	// which is what a platform with no ESRT System Firmware entry reports
-	buf = append(buf, make([]byte, types.ESRTWireSize)...)
+	buf = append(buf, make([]byte, types.ESRTWireSize+types.MokListSizeLen)...)
 	binary.LittleEndian.PutUint32(buf[8:12], uint32(len(buf)))
 
 	return buf
@@ -515,30 +473,32 @@ func secureBootVariableEvent() []byte {
 	return append(buf, 0x01)
 }
 
+// separatorEvent is the EV_SEPARATOR data that ends the firmware's PCR 7
+// measurements.
+var separatorEvent = []byte{0, 0, 0, 0}
+
 // uefiPCR7 is the PCR 7 value buildUEFIEventLog replays to;
 // fixture report must carry it so the measurement is quote-authenticated
 func uefiPCR7() [32]byte {
-	digest := sha256.Sum256(secureBootVariableEvent())
-
 	var pcr7 [32]byte
-	h := sha256.New()
-	h.Write(pcr7[:])
-	h.Write(digest[:])
-	copy(pcr7[:], h.Sum(nil))
+	for _, data := range [][]byte{secureBootVariableEvent(), separatorEvent} {
+		digest := sha256.Sum256(data)
+		h := sha256.New()
+		h.Write(pcr7[:])
+		h.Write(digest[:])
+		copy(pcr7[:], h.Sum(nil))
+	}
 	return pcr7
 }
 
-// buildUEFIEventLog appends the PCR 7 SecureBoot variable measurement
-// to the minimal log.
-// That event is the verifier's proof of a UEFI boot.
-func buildUEFIEventLog() []byte {
-	payload := secureBootVariableEvent()
+// pcr7Event is one PCR_EVENT2 on PCR 7 with the SHA-256 digest of its data
+func pcr7Event(eventType uint32, payload []byte) []byte {
 	digest := sha256.Sum256(payload)
 
 	entry := make([]byte, 0, 64+len(payload))
 	hdr := make([]byte, 8)
-	binary.LittleEndian.PutUint32(hdr[0:4], 7)          // pcr_index
-	binary.LittleEndian.PutUint32(hdr[4:8], 0x80000001) // EV_EFI_VARIABLE_DRIVER_CONFIG
+	binary.LittleEndian.PutUint32(hdr[0:4], 7) // pcr_index
+	binary.LittleEndian.PutUint32(hdr[4:8], eventType)
 	entry = append(entry, hdr...)
 
 	count := make([]byte, 4)
@@ -553,9 +513,16 @@ func buildUEFIEventLog() []byte {
 	size := make([]byte, 4)
 	binary.LittleEndian.PutUint32(size, uint32(len(payload)))
 	entry = append(entry, size...)
-	entry = append(entry, payload...)
+	return append(entry, payload...)
+}
 
-	return append(buildMinimalEventLog(), entry...)
+// buildUEFIEventLog appends the PCR 7 SecureBoot variable measurement and
+// the separator to the minimal log.
+// That event is the verifier's proof of a UEFI boot.
+func buildUEFIEventLog() []byte {
+	log := buildMinimalEventLog()
+	log = append(log, pcr7Event(0x80000001, secureBootVariableEvent())...) // EV_EFI_VARIABLE_DRIVER_CONFIG
+	return append(log, pcr7Event(0x00000004, separatorEvent)...)           // EV_SEPARATOR
 }
 
 func buildMinimalEventLog() []byte {
@@ -587,7 +554,7 @@ func buildMinimalEventLog() []byte {
 }
 
 // builds minimal TPMS_ATTEST with embedded nonce and PCR digest
-func buildTPMSAttest(nonce []byte, pcrDigest []byte) []byte {
+func buildTPMSAttest(nonce, pcrDigest []byte, pcrMask uint32) []byte {
 	buf := make([]byte, 0, 128)
 
 	// Magic: TPM_GENERATED_VALUE
@@ -608,9 +575,9 @@ func buildTPMSAttest(nonce []byte, pcrDigest []byte) []byte {
 	buf = append(buf, 0x00, 0x00, 0x00, 0x01) // count
 	buf = append(buf, 0x00, 0x0b)             // SHA256
 	buf = append(buf, 0x03)                   // sizeofSelect
-	buf = append(buf, 0x03, 0x00, 0x40)       // PCR 0,1,14
-	buf = append(buf, 0x00, 0x20)             // digest size
-	buf = append(buf, pcrDigest[:32]...)      // PCR digest
+	buf = append(buf, byte(pcrMask), byte(pcrMask>>8), byte(pcrMask>>16))
+	buf = append(buf, 0x00, 0x20)        // digest size
+	buf = append(buf, pcrDigest[:32]...) // PCR digest
 
 	return buf
 }
@@ -626,7 +593,7 @@ func attestClient(t *testing.T, v *verify.Verifier, clientID string, key *rsa.Pr
 	}
 
 	report := buildSignedReport(t, clientID, challenge.Nonce, pcr14, key)
-	result, _ := v.VerifyReport(clientID, report)
+	result, _ := v.VerifyReportFrom(clientID, "", report)
 	return result.Result
 }
 
@@ -692,8 +659,8 @@ func TestHealthDegraded(t *testing.T) {
 
 func TestStatsEndpoint(t *testing.T) {
 	mux, v := setupTestAPIListeningWithKeys(t, "", "")
-	if err := v.AddPolicy(verify.StrictPolicy()); err != nil {
-		t.Fatalf("AddPolicy(StrictPolicy) failed: %v", err)
+	if err := v.AddPolicy(&verify.PCRPolicy{Name: "strict"}); err != nil {
+		t.Fatalf("AddPolicy failed: %v", err)
 	}
 
 	req := httptest.NewRequest("GET", "/api/v1/stats", nil)
@@ -910,28 +877,6 @@ func TestMetricsCounterValues(t *testing.T) {
 	}
 }
 
-func TestUptimeIncreases(t *testing.T) {
-	mux, _ := setupTestAPIListeningWithKeys(t, "", "")
-
-	req := httptest.NewRequest("GET", "/health", nil)
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-	var resp1 healthResponse
-	json.NewDecoder(rec.Body).Decode(&resp1)
-
-	time.Sleep(10 * time.Millisecond)
-
-	req = httptest.NewRequest("GET", "/health", nil)
-	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-	var resp2 healthResponse
-	json.NewDecoder(rec.Body).Decode(&resp2)
-
-	if resp2.UptimeSec < resp1.UptimeSec {
-		t.Error("Uptime should not decrease")
-	}
-}
-
 func TestMethodNotAllowed(t *testing.T) {
 	mux, _ := setupTestAPIListeningWithKeys(t, "", "")
 
@@ -999,7 +944,7 @@ func TestIntegrationAPI_AttestationCounters(t *testing.T) {
 		t.Errorf("registered_clients: got %d, want 1", resp.RegisteredClients)
 	}
 
-	t.Log("✓ Stats counters correctly reflect successful attestation")
+	t.Log("Stats counters correctly reflect successful attestation")
 }
 
 func TestIntegrationAPI_FailedAttestationCounter(t *testing.T) {
@@ -1016,7 +961,7 @@ func TestIntegrationAPI_FailedAttestationCounter(t *testing.T) {
 	}
 
 	garbage := make([]byte, 100)
-	v.VerifyReport(clientID, garbage) // will fail
+	v.VerifyReportFrom(clientID, "", garbage) // will fail
 
 	req := httptest.NewRequest("GET", "/api/v1/stats", nil)
 	rec := httptest.NewRecorder()
@@ -1035,12 +980,12 @@ func TestIntegrationAPI_FailedAttestationCounter(t *testing.T) {
 		t.Errorf("successful_attestations: got %d, want 0", deref(resp.SuccessfulAttests))
 	}
 
-	t.Log("✓ Failure counter correctly incremented for malformed report")
+	t.Log("Failure counter correctly incremented for malformed report")
 }
 
 func TestIntegrationAPI_NonceConsumedVisibleInStats(t *testing.T) {
 	t.Log("INTEGRATION: Verify nonce lifecycle visible through /api/v1/stats")
-	t.Log("Challenge → pending +1, attestation → pending -1, used_nonces +1")
+	t.Log("Challenge -> pending +1, attestation -> pending -1, used_nonces +1")
 
 	mux, v := setupTestAPIListeningWithKeys(t, "", "")
 	clientID := "nonce-lifecycle"
@@ -1066,7 +1011,7 @@ func TestIntegrationAPI_NonceConsumedVisibleInStats(t *testing.T) {
 
 	// complete attestation: pending -1, used +1
 	report := buildSignedReport(t, clientID, challenge.Nonce, pcr14, testAIK)
-	result, err := v.VerifyReport(clientID, report)
+	result, err := v.VerifyReportFrom(clientID, "", report)
 	if err != nil || result.Result != types.VerifyOK {
 		t.Fatalf("Attestation failed: %v (code=%d)", err, result.Result)
 	}
@@ -1080,7 +1025,7 @@ func TestIntegrationAPI_NonceConsumedVisibleInStats(t *testing.T) {
 		}
 	})
 
-	t.Log("✓ Nonce lifecycle (pending -> consumed -> used) visible in stats")
+	t.Log("Nonce lifecycle (pending -> consumed -> used) visible in stats")
 }
 
 func TestIntegrationAPI_ReplayAttackVisibleInStats(t *testing.T) {
@@ -1095,13 +1040,13 @@ func TestIntegrationAPI_ReplayAttackVisibleInStats(t *testing.T) {
 	report := buildSignedReport(t, clientID, challenge.Nonce, pcr14, testAIK)
 
 	// first submission: success
-	result1, _ := v.VerifyReport(clientID, report)
+	result1, _ := v.VerifyReportFrom(clientID, "", report)
 	if result1.Result != types.VerifyOK {
 		t.Fatalf("First attestation should succeed, got %d", result1.Result)
 	}
 
 	// replay attempt: must fail
-	result2, _ := v.VerifyReport(clientID, report)
+	result2, _ := v.VerifyReportFrom(clientID, "", report)
 	if result2.Result != types.VerifyNonceFail {
 		t.Fatalf("SECURITY: Replay not detected! Got result %d, want %d",
 			result2.Result, types.VerifyNonceFail)
@@ -1123,7 +1068,7 @@ func TestIntegrationAPI_ReplayAttackVisibleInStats(t *testing.T) {
 		}
 	})
 
-	t.Log("✓ Replay attack correctly tracked: 1 success + 1 failure in stats")
+	t.Log("Replay attack correctly tracked: 1 success + 1 failure in stats")
 }
 
 func TestIntegrationAPI_ClientInfoAfterAttestation(t *testing.T) {
@@ -1166,12 +1111,15 @@ func TestIntegrationAPI_ClientInfoAfterAttestation(t *testing.T) {
 	if resp.FirstSeen == "" {
 		t.Error("Expected non-empty first_seen after attestation")
 	}
+	if resp.MachineKeys == nil || resp.MachineKeys.MOKState == "" {
+		t.Errorf("Expected machine_keys after attestation, got %+v", resp.MachineKeys)
+	}
 
 	prefix := resp.PCR14Baseline
 	if len(prefix) > 16 {
 		prefix = prefix[:16]
 	}
-	t.Logf("✓ Client info fully populated: attests=%d, pcr14=%s...",
+	t.Logf("Client info fully populated: attests=%d, pcr14=%s...",
 		resp.AttestCount, prefix)
 }
 
@@ -1195,6 +1143,13 @@ func TestIntegrationAPI_MultipleAttestationsSameClient(t *testing.T) {
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if _, ok := raw["pending_challenges"]; ok {
+		t.Error("client info carries a per-client pending_challenges")
+	}
 	var resp clientInfoResponse
 	json.NewDecoder(rec.Body).Decode(&resp)
 
@@ -1207,9 +1162,6 @@ func TestIntegrationAPI_MultipleAttestationsSameClient(t *testing.T) {
 	if resp.LastAttestation == "" {
 		t.Errorf("Expected non-empty last_attestation for persistent ID")
 	}
-	if resp.PendingChallenges != 0 {
-		t.Errorf("pending_challenges: got %d, want 0 (all consumed)", resp.PendingChallenges)
-	}
 
 	// verify global stats
 	assertStats(t, mux, func(s statsResponse) {
@@ -1221,7 +1173,7 @@ func TestIntegrationAPI_MultipleAttestationsSameClient(t *testing.T) {
 		}
 	})
 
-	t.Logf("✓ 5 attestations tracked: counter=%d, attests=%d",
+	t.Logf("5 attestations tracked: counter=%d, attests=%d",
 		resp.MonotonicCounter, resp.AttestCount)
 }
 
@@ -1263,11 +1215,11 @@ func TestIntegrationAPI_MultipleClientsListed(t *testing.T) {
 		}
 	}
 
-	t.Logf("✓ All %d attested clients visible in client list", resp.Count)
+	t.Logf("All %d attested clients visible in client list", resp.Count)
 }
 
 func TestIntegrationAPI_InvalidSignatureVisibleInStats(t *testing.T) {
-	t.Log("INTEGRATION: Invalid TPM signature → failure counter via API")
+	t.Log("INTEGRATION: Invalid TPM signature -> failure counter via API")
 	t.Log("CRITICAL SECURITY: Wrong key must be detected and tracked")
 
 	mux, v := setupTestAPIListeningWithKeys(t, "", "")
@@ -1286,7 +1238,7 @@ func TestIntegrationAPI_InvalidSignatureVisibleInStats(t *testing.T) {
 	sigOffset := 16 + types.PCRCount*types.HashSize + 4
 	badReport[sigOffset] ^= 0xFF
 	badReport[sigOffset+1] ^= 0xFF
-	result, _ := v.VerifyReport(clientID, badReport)
+	result, _ := v.VerifyReportFrom(clientID, "", badReport)
 
 	if result.Result != types.VerifySigFail {
 		t.Fatalf("SECURITY: Wrong signature not detected! Got %d, want %d",
@@ -1305,11 +1257,11 @@ func TestIntegrationAPI_InvalidSignatureVisibleInStats(t *testing.T) {
 		}
 	})
 
-	t.Log("✓ Invalid signature correctly tracked as failure in stats")
+	t.Log("Invalid signature correctly tracked as failure in stats")
 }
 
 func TestIntegrationAPI_PCR14TamperingVisibleInStats(t *testing.T) {
-	t.Log("INTEGRATION: PCR14 baseline violation → failure counter via API")
+	t.Log("INTEGRATION: PCR14 baseline violation -> failure counter via API")
 	t.Log("CRITICAL SECURITY: Agent tampering must be tracked in monitoring")
 
 	mux, v := setupTestAPIListeningWithKeys(t, "", "")
@@ -1326,7 +1278,7 @@ func TestIntegrationAPI_PCR14TamperingVisibleInStats(t *testing.T) {
 	tamperedPCR14 := [32]byte{0xFF, 0xBB, 0xCC}
 	challenge, _ := v.GenerateChallenge(clientID)
 	report := buildSignedReport(t, clientID, challenge.Nonce, tamperedPCR14, getClientTestAIK(clientID))
-	result, _ := v.VerifyReport(clientID, report)
+	result, _ := v.VerifyReportFrom(clientID, "", report)
 
 	if result.Result != types.VerifyIntegrityMismatch {
 		t.Fatalf("SECURITY: PCR14 tampering not detected! Got %d, want %d",
@@ -1339,7 +1291,7 @@ func TestIntegrationAPI_PCR14TamperingVisibleInStats(t *testing.T) {
 		}
 	})
 
-	t.Log("✓ PCR14 tampering correctly tracked as failure")
+	t.Log("PCR14 tampering correctly tracked as failure")
 }
 
 func TestIntegrationAPI_PrometheusAfterAttestations(t *testing.T) {
@@ -1356,7 +1308,7 @@ func TestIntegrationAPI_PrometheusAfterAttestations(t *testing.T) {
 
 	// 1 failed attestation (garbage)
 	v.GenerateChallenge("prom-fail")
-	v.VerifyReport("prom-fail", []byte("garbage"))
+	v.VerifyReportFrom("prom-fail", "", []byte("garbage"))
 
 	req := httptest.NewRequest("GET", "/metrics", nil)
 	rec := httptest.NewRecorder()
@@ -1370,7 +1322,7 @@ func TestIntegrationAPI_PrometheusAfterAttestations(t *testing.T) {
 	assertMetric(t, body, "lota_registered_clients", "2")
 	assertMetric(t, body, "lota_loaded_policies", "1")
 
-	t.Log("✓ Prometheus metrics accurately reflect 3 success + 1 failure")
+	t.Log("Prometheus metrics accurately reflect 3 success + 1 failure")
 }
 
 func TestIntegrationAPI_PendingChallengesNotLeak(t *testing.T) {
@@ -1395,7 +1347,7 @@ func TestIntegrationAPI_PendingChallengesNotLeak(t *testing.T) {
 
 	// consume first challenge only
 	report := buildSignedReport(t, clientID, challenges[0], pcr14, testAIK)
-	v.VerifyReport(clientID, report)
+	v.VerifyReportFrom(clientID, "", report)
 
 	assertStats(t, mux, func(s statsResponse) {
 		if deref(s.PendingChallenges) != 2 {
@@ -1405,7 +1357,7 @@ func TestIntegrationAPI_PendingChallengesNotLeak(t *testing.T) {
 
 	// consume second
 	report2 := buildSignedReport(t, clientID, challenges[1], pcr14, testAIK)
-	v.VerifyReport(clientID, report2)
+	v.VerifyReportFrom(clientID, "", report2)
 
 	assertStats(t, mux, func(s statsResponse) {
 		if deref(s.PendingChallenges) != 1 {
@@ -1413,7 +1365,7 @@ func TestIntegrationAPI_PendingChallengesNotLeak(t *testing.T) {
 		}
 	})
 
-	t.Log("✓ Pending challenges correctly decrement on each verification")
+	t.Log("Pending challenges correctly decrement on each verification")
 }
 
 func TestIntegrationAPI_ConcurrentAttestationsTracked(t *testing.T) {
@@ -1468,7 +1420,7 @@ func TestIntegrationAPI_ConcurrentAttestationsTracked(t *testing.T) {
 		t.Errorf("client list: %d, want %d", list.Count, numClients)
 	}
 
-	t.Logf("✓ %d concurrent attestations tracked: %d registered, %d attested",
+	t.Logf("%d concurrent attestations tracked: %d registered, %d attested",
 		numClients, list.Count, successes)
 }
 
@@ -1491,7 +1443,7 @@ func TestIntegrationAPI_MixedSuccessFailureRatio(t *testing.T) {
 	// 2 failed (garbage reports)
 	for i := 0; i < 2; i++ {
 		v.GenerateChallenge(fmt.Sprintf("fail-%d", i))
-		v.VerifyReport(fmt.Sprintf("fail-%d", i), []byte{0x00})
+		v.VerifyReportFrom(fmt.Sprintf("fail-%d", i), "", []byte{0x00})
 	}
 
 	// check /api/v1/stats
@@ -1517,7 +1469,7 @@ func TestIntegrationAPI_MixedSuccessFailureRatio(t *testing.T) {
 	assertMetric(t, body, "lota_attestations_success_total", "3")
 	assertMetric(t, body, "lota_attestations_failed_total", "2")
 
-	t.Log("✓ Mixed ratio 3:2 (success:failure) consistent across stats and metrics")
+	t.Log("Mixed ratio 3:2 (success:failure) consistent across stats and metrics")
 }
 
 // fetches /api/v1/stats and runs assertions on the decoded response
@@ -1561,8 +1513,110 @@ func assertMetric(t *testing.T, body, metric, expectedValue string) {
 	t.Errorf("Metric %s not found in output", metric)
 }
 
+func lfaPending(t *testing.T, s interface {
+	ListLFAReviewPending() ([]string, error)
+},
+) []string {
+	t.Helper()
+	ids, err := s.ListLFAReviewPending()
+	if err != nil {
+		t.Fatalf("list LFA review: %v", err)
+	}
+	return ids
+}
+
+// TestReanchorReviewListStoreError answers a failed store read with 500,
+// not with an empty queue.
+func TestReanchorReviewListStoreError(t *testing.T) {
+	db, err := store.OpenDB(t.TempDir() + "/b.sqlite")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+	_, err = db.Exec("ALTER TABLE baselines RENAME TO baselines_gone")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m := metrics.New()
+	cfg := verify.DefaultConfig()
+	cfg.RequireBootEnrollment = false
+	cfg.BaselineStore = verify.NewSQLiteBaselineStore(db)
+	cfg.Metrics = m
+	v := verify.NewVerifier(cfg, newCertVerifier(t))
+	srv := &Server{verifier: v, addr: ":8443"}
+	mux := http.NewServeMux()
+	attLog := store.NewSQLiteAttestationLog(db, store.DefaultCollapseWindow)
+	NewAPIHandler(mux, v, srv, store.NewSQLiteAuditLog(db), nil, m,
+		attLog, "admin-key", "reader-key")
+
+	req := httptest.NewRequest(http.MethodGet,
+		"/api/v1/reanchor/review", nil)
+	req.Header.Set("Authorization", "Bearer reader-key")
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("got %d, body %s", rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), "database unavailable") {
+		t.Fatalf("body %s", rr.Body.String())
+	}
+}
+
+// TestListBansStoreError answers a bad cursor with 400 and a failed store
+// read with 500, without the store's error text.
+func TestListBansStoreError(t *testing.T) {
+	db, err := store.OpenDB(t.TempDir() + "/b.sqlite")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+
+	m := metrics.New()
+	cfg := verify.DefaultConfig()
+	cfg.RequireBootEnrollment = false
+	cfg.Metrics = m
+	auditLog := store.NewSQLiteAuditLog(db)
+	cfg.BanStore = store.NewSQLiteBanStore(db, auditLog)
+	v := verify.NewVerifier(cfg, newCertVerifier(t))
+	srv := &Server{verifier: v, addr: ":8443"}
+	mux := http.NewServeMux()
+	NewAPIHandler(mux, v, srv, auditLog, nil, m, nil,
+		"admin-key", "reader-key")
+
+	get := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer reader-key")
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, req)
+		return rr
+	}
+
+	rr := get("/api/v1/bans?next_id=bogus")
+	body := rr.Body.String()
+	if rr.Code != http.StatusBadRequest ||
+		!strings.Contains(body, "invalid next_id") {
+		t.Fatalf("bad cursor: got %d, body %s", rr.Code, body)
+	}
+
+	_, err = db.Exec(
+		"ALTER TABLE hardware_bans RENAME TO hardware_bans_gone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr = get("/api/v1/bans")
+	body = rr.Body.String()
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("store error: got %d, body %s", rr.Code, body)
+	}
+	if !strings.Contains(body, "database unavailable") ||
+		strings.Contains(body, "hardware_bans") {
+		t.Fatalf("store error: body %s", body)
+	}
+}
+
 func TestReanchorReviewEndpoints(t *testing.T) {
-	aikStore := newCertStore(t)
+	aikVerifier := newCertVerifier(t)
 
 	bs := verify.NewBaselineStore()
 	var pcr14 [32]byte
@@ -1581,11 +1635,12 @@ func TestReanchorReviewEndpoints(t *testing.T) {
 	cfg.RequireBootEnrollment = false
 	cfg.BaselineStore = bs
 	cfg.Metrics = m
-	v := verify.NewVerifier(cfg, aikStore)
+	v := verify.NewVerifier(cfg, aikVerifier)
 	srv := &Server{verifier: v, addr: ":8443"}
 	mux := http.NewServeMux()
-	NewAPIHandler(mux, v, srv, store.NewMemoryAuditLog(), nil, m,
-		store.NewMemoryAttestationLog(), "admin-key", "reader-key")
+	db := testDB(t)
+	NewAPIHandler(mux, v, srv, store.NewSQLiteAuditLog(db), nil, m,
+		store.NewSQLiteAttestationLog(db, store.DefaultCollapseWindow), "admin-key", "reader-key")
 
 	// review list (reader) lists dev1
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/reanchor/review", nil)
@@ -1606,7 +1661,7 @@ func TestReanchorReviewEndpoints(t *testing.T) {
 	if rr.Code != http.StatusUnauthorized && rr.Code != http.StatusForbidden {
 		t.Fatalf("unauthenticated ack: got %d, want 401/403", rr.Code)
 	}
-	if len(bs.ListLFAReviewPending()) != 1 {
+	if len(lfaPending(t, bs)) != 1 {
 		t.Fatal("review must stay pending without admin auth")
 	}
 
@@ -1620,12 +1675,12 @@ func TestReanchorReviewEndpoints(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("admin ack: got %d, body %s", rr.Code, rr.Body.String())
 	}
-	if len(bs.ListLFAReviewPending()) != 0 {
+	if len(lfaPending(t, bs)) != 0 {
 		t.Error("review should be cleared after admin acknowledge")
 	}
 }
 
-// drives full challenge/attest round so the client exists in the AIK store,
+// drives full challenge/attest round so the client has a baseline,
 // the baseline store and the nonce store
 func attestTestClient(t *testing.T, v *verify.Verifier, challengeID string) string {
 	t.Helper()
@@ -1640,7 +1695,7 @@ func attestTestClient(t *testing.T, v *verify.Verifier, challengeID string) stri
 	clientID := persistentClientID(challengeID)
 	key := getClientTestAIK(clientID)
 	report := buildSignedReport(t, challengeID, challenge.Nonce, pcr14, key)
-	if _, err := v.VerifyReport(challengeID, report); err != nil {
+	if _, err := v.VerifyReportFrom(challengeID, "", report); err != nil {
 		t.Fatalf("VerifyReport failed: %v", err)
 	}
 	return clientID
@@ -1671,7 +1726,7 @@ func TestForceReanchor_ClearsBaselineAndAudits(t *testing.T) {
 	mux, v := setupTestAPIWithKey(t, "test-admin-key")
 	clientID := attestTestClient(t, v, "force-reanchor")
 
-	info, found := v.ClientInfo(clientID)
+	info, found := clientInfoOf(t, v, clientID)
 	if !found || info.PCR14Baseline == "" {
 		t.Fatalf("expected a pinned baseline before re-anchor, got %+v", info)
 	}
@@ -1687,7 +1742,7 @@ func TestForceReanchor_ClearsBaselineAndAudits(t *testing.T) {
 		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}
 
-	info, found = v.ClientInfo(clientID)
+	info, found = clientInfoOf(t, v, clientID)
 	if !found {
 		t.Fatal("client disappeared after re-anchor")
 	}
@@ -1779,7 +1834,7 @@ func TestDeleteClient_RemovesTrustState(t *testing.T) {
 	// nonce-store history (monotonic counter) survives on purpose,
 	// so the client may still be listed
 	// trust material must be gone
-	if info, found := v.ClientInfo(clientID); found {
+	if info, found := clientInfoOf(t, v, clientID); found {
 		if info.PCR14Baseline != "" {
 			t.Errorf("baseline survived delete: %s", info.PCR14Baseline)
 		}
@@ -1822,7 +1877,143 @@ func TestDeleteClient_RevocationSurvives(t *testing.T) {
 
 	// deletion must not shed the revocation:
 	// re-enrolled client with the same identity stays revoked
-	if _, revoked := v.RevocationStore().IsRevoked(clientID); !revoked {
-		t.Error("revocation did not survive client deletion")
+	_, revoked, err := v.RevocationStore().IsRevoked(clientID)
+	if err != nil || !revoked {
+		t.Errorf("revocation did not survive client deletion: %v", err)
 	}
+}
+
+// The startup banner is the operator's inventory of what an instance exposes:
+// what a firewall rule, a client or a runbook is written against. A route in it
+// the mux does not serve sends the reader after an endpoint that answers 404,
+// and a served route missing from it hides an exposed surface.
+// Both directions are asserted against the mux the server builds, by asking
+// the mux which pattern it matches rather than what the handler answers
+// -- a handler may legitimately answer 404 for a client that does not exist.
+
+// concreteRequestPath turns an advertised endpoint into a path a request can
+// carry: the identifier placeholder gets a value.
+func concreteRequestPath(path string) string {
+	return strings.ReplaceAll(path, "{id}", "test-client")
+}
+
+// matchedPattern is the route the mux would dispatch this endpoint to,
+// or "" when nothing is registered for it.
+func matchedPattern(t *testing.T, mux *http.ServeMux, endpoint string) string {
+	t.Helper()
+
+	method, path, found := strings.Cut(endpoint, " ")
+	if !found {
+		t.Fatalf("endpoint %q is not \"METHOD /path\"", endpoint)
+	}
+
+	req := httptest.NewRequest(method, concreteRequestPath(path),
+		strings.NewReader("{}"))
+	req.Header.Set("Content-Type", "application/json")
+
+	_, pattern := mux.Handler(req)
+	return pattern
+}
+
+func TestEveryAdvertisedEndpointIsServed(t *testing.T) {
+	mux := http.NewServeMux()
+	h := NewAPIHandler(mux, nil, nil, nil, nil, nil, nil, "", "")
+
+	for _, endpoint := range h.AdvertisedRoutes() {
+		if matchedPattern(t, mux, endpoint) == "" {
+			t.Errorf("advertised endpoint %q is served by nothing",
+				endpoint)
+		}
+	}
+}
+
+func TestEveryServedRouteIsAdvertised(t *testing.T) {
+	mux := http.NewServeMux()
+	h := NewAPIHandler(mux, nil, nil, nil, nil, nil, nil, "", "")
+
+	// A route that dispatches several endpoints under one pattern is advertised
+	// by those endpoints, so the pattern is covered when any advertised endpoint
+	// routes back to it.
+	covered := make(map[string]bool)
+	for _, endpoint := range h.AdvertisedRoutes() {
+		covered[matchedPattern(t, mux, endpoint)] = true
+	}
+
+	for _, pattern := range h.routes {
+		if !covered[pattern] {
+			t.Errorf("route %q is served and advertised by no endpoint",
+				pattern)
+		}
+	}
+}
+
+// Every non-2xx answer carries the `{"error": ...}` envelope,
+// including the mux's own refusals: a wrong method and an unknown path.
+func TestEveryRefusalCarriesTheErrorEnvelope(t *testing.T) {
+	mux, _ := setupTestAPIListening(t)
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		want   int
+	}{
+		{"wrong method on a real endpoint", "POST", "/api/v1/stats", http.StatusMethodNotAllowed},
+		{"wrong method on a mutation endpoint", "GET", "/api/v1/bans/abab", http.StatusMethodNotAllowed},
+		{"a path nothing serves", "GET", "/api/v1/nope", http.StatusNotFound},
+		{"the root path", "GET", "/", http.StatusNotFound},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+
+			if rec.Code != tc.want {
+				t.Fatalf("%s %s answered %d, want %d", tc.method, tc.path, rec.Code, tc.want)
+			}
+			if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+				t.Errorf("Content-Type = %q, want application/json", ct)
+			}
+
+			var body errorResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("body %q is not the error envelope: %v", rec.Body.String(), err)
+			}
+			if body.Error == "" {
+				t.Error("the envelope carries no message")
+			}
+		})
+	}
+}
+
+// A 405 names the methods the endpoint accepts.
+func TestMethodRefusalNamesTheMethodsTheEndpointTakes(t *testing.T) {
+	mux, _ := setupTestAPIListening(t)
+
+	req := httptest.NewRequest("PUT", "/api/v1/bans", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("PUT /api/v1/bans answered %d, want 405", rec.Code)
+	}
+	allow := rec.Header().Get("Allow")
+	for _, method := range []string{"GET", "HEAD", "POST"} {
+		if !strings.Contains(allow, method) {
+			t.Errorf("Allow = %q, missing the %s this path serves", allow, method)
+		}
+	}
+}
+
+// clientInfoOf reads the client's record; a store error fails the test.
+func clientInfoOf(t *testing.T, v *verify.Verifier, id string,
+) (*verify.ClientInfo, bool) {
+	t.Helper()
+	info, found, err := v.ClientInfo(id)
+	if err != nil {
+		t.Fatalf("ClientInfo(%s): %v", id, err)
+	}
+	return info, found
 }

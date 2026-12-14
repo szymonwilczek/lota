@@ -27,28 +27,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "test.h"
 #include "../include/lota.h"
 #include "../src/agent/bpf_loader.h"
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-58s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
 
 static char sig_enforce_path[64];
 static char lockdown_path[64];
@@ -91,8 +72,6 @@ static void test_hardened_kernel_is_satisfied(void)
 	build(&cfg);
 	if (!bpf_loader_integrity_config_satisfied(&cfg))
 		FAIL("a kernel meeting the baseline was refused");
-	else
-		PASS();
 }
 
 /*
@@ -131,8 +110,6 @@ static void test_baseline_is_the_hardening_gate_verdict(void)
 			}
 		}
 	}
-
-	PASS();
 }
 
 static void test_unenforced_module_signatures_are_refused(void)
@@ -147,8 +124,6 @@ static void test_unenforced_module_signatures_are_refused(void)
 	build(&cfg);
 	if (bpf_loader_integrity_config_satisfied(&cfg))
 		FAIL("a kernel loading unsigned modules passed the baseline");
-	else
-		PASS();
 }
 
 static void test_lockdown_off_is_refused(void)
@@ -163,8 +138,6 @@ static void test_lockdown_off_is_refused(void)
 	build(&cfg);
 	if (bpf_loader_integrity_config_satisfied(&cfg))
 		FAIL("a kernel outside lockdown passed the baseline");
-	else
-		PASS();
 }
 
 /* A property nobody published is not a property that holds */
@@ -180,8 +153,6 @@ static void test_unreadable_state_is_refused(void)
 	build(&cfg);
 	if (bpf_loader_integrity_config_satisfied(&cfg))
 		FAIL("an unreadable kernel state passed the baseline");
-	else
-		PASS();
 }
 
 /* The value carries the verdict, so the two roads can be compared */
@@ -199,13 +170,26 @@ static void test_value_reports_both_properties(void)
 		FAIL("enforced module signatures were not reported");
 	else if (cfg.lockdown)
 		FAIL("lockdown was reported on a kernel outside it");
-	else
-		PASS();
+}
+
+/* an empty file names no state; it is not a read that failed */
+static void test_empty_state_is_refused_not_retried(void)
+{
+	TEST("an empty floor file is a refusal, not a failed read");
+
+	write_file(sig_enforce_path, "");
+	write_file(lockdown_path, "");
+
+	if (bpf_loader_kernel_module_sig_enforced(sig_enforce_path) != -EPERM)
+		FAIL("an empty sig_enforce reads as a failed read");
+	else if (bpf_loader_kernel_lockdown_restrictive(lockdown_path) !=
+		 -EPERM)
+		FAIL("an empty lockdown file reads as a failed read");
 }
 
 int main(void)
 {
-	printf("=== Kernel integrity baseline tests ===\n\n");
+	test_begin("integrity baseline");
 
 	snprintf(sig_enforce_path, sizeof(sig_enforce_path),
 		 "/tmp/lota-sigenf-%d", (int)getpid());
@@ -217,11 +201,11 @@ int main(void)
 	test_unenforced_module_signatures_are_refused();
 	test_lockdown_off_is_refused();
 	test_unreadable_state_is_refused();
+	test_empty_state_is_refused_not_retried();
 	test_value_reports_both_properties();
 
 	unlink(sig_enforce_path);
 	unlink(lockdown_path);
 
-	printf("\n=== %d/%d passed ===\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

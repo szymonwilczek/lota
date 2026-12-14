@@ -6,6 +6,7 @@
 
 #include "ui.h"
 
+#include <ctype.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -15,10 +16,6 @@
 #include <unistd.h>
 #include <termios.h>
 
-/*
- * SGR fragments
- * Empty strings in no-color mode
- */
 #define SGR_RESET "\033[0m"
 #define SGR_BOLD "\033[1m"
 #define SGR_DIM "\033[2m"
@@ -69,8 +66,6 @@ int ui_term_width(struct ui *ui)
 	return ws.ws_col;
 }
 
-/* counting codepoints is exact here:
- * every glyph the installer emits is single-width */
 int ui_disp_len(const char *s)
 {
 	int n = 0;
@@ -81,7 +76,6 @@ int ui_disp_len(const char *s)
 	return n;
 }
 
-/* feeds a possibly multi-line text to the sink, one line per call */
 static void sink_emit_lines(struct ui *ui, const char *text)
 {
 	char line[UI_LIVE_LINE_CAP];
@@ -101,9 +95,7 @@ static void sink_emit_lines(struct ui *ui, const char *text)
 	}
 }
 
-/* Copies at most `cols` display columns, never splitting a UTF-8
- * sequence.
- * `out` must hold UI_LIVE_LINE_CAP bytes. */
+/* @out holds UI_LIVE_LINE_CAP bytes; a UTF-8 sequence is never split */
 static void disp_trunc(char *out, const char *s, int cols)
 {
 	int used = 0;
@@ -128,8 +120,6 @@ static void disp_trunc(char *out, const char *s, int cols)
 	out[o] = '\0';
 }
 
-/* Word-wraps `text` to the current width and prints each line as prefix + body.
- * Explicit newlines in the text are honored. */
 static void wrap_print(struct ui *ui, const char *prefix, const char *text)
 {
 	int width = ui_term_width(ui);
@@ -149,14 +139,12 @@ static void wrap_print(struct ui *ui, const char *prefix, const char *text)
 			size_t i = 0;
 			int used = 0;
 
-			/* widest prefix of the segment that fits */
 			while (i < seg && used < body) {
 				if (((unsigned char)p[i] & 0xC0) != 0x80)
 					used++;
 				i++;
 			}
 			if (i < seg) {
-				/* break at the last space inside the fit */
 				for (fit = i; fit > 0 && p[fit] != ' '; fit--)
 					;
 				take = fit > 0 ? fit : i;
@@ -185,7 +173,6 @@ void ui_banner(struct ui *ui, const char *title, const char *version,
 	int pad;
 	int i;
 
-	/* full-screen frontend draws its own chrome */
 	if (ui->sink)
 		return;
 
@@ -326,8 +313,6 @@ void ui_stage_result(struct ui *ui, enum ui_result r, const char *title,
 	if (!note)
 		note = ui_result_word(r);
 
-	/* short notes ride the title line,
-	 * long ones wrap below it */
 	if (ui_disp_len(title) + ui_disp_len(note) + 9 <= ui_term_width(ui)) {
 		printf("  %s%s%s %s%s — %s%s\n", sgr, glyph, col(ui, SGR_RESET),
 		       title, col(ui, SGR_DIM), note, col(ui, SGR_RESET));
@@ -400,15 +385,6 @@ void ui_text(struct ui *ui, const char *fmt, ...)
 	va_end(ap);
 }
 
-void ui_warn(struct ui *ui, const char *fmt, ...)
-{
-	va_list ap;
-
-	va_start(ap, fmt);
-	vtext(ui, col(ui, SGR_YELLOW), "WARN: ", fmt, ap);
-	va_end(ap);
-}
-
 void ui_error(struct ui *ui, const char *fmt, ...)
 {
 	va_list ap;
@@ -437,32 +413,78 @@ void ui_kv(struct ui *ui, const char *key, const char *val)
 	fflush(stdout);
 }
 
-int ui_confirm(struct ui *ui, const char *prompt, int assume_yes)
+#define UI_CONFIRM_TRIES 3 /* unrecognised answers before declining */
+
+/* 0 when @line is neither yes nor no; an empty line takes @def */
+static int confirm_answer(const char *line, int def, int *answer)
 {
+	char word[8];
+	size_t n = 0;
+
+	while (*line == ' ' || *line == '\t')
+		line++;
+	while (n < sizeof(word) - 1 && *line && *line != '\n' &&
+	       *line != '\r' && *line != ' ' && *line != '\t')
+		word[n++] = (char)tolower((unsigned char)*line++);
+	word[n] = '\0';
+
+	if (!n) {
+		*answer = def;
+		return 1;
+	}
+	if (!strcmp(word, "y") || !strcmp(word, "yes")) {
+		*answer = 1;
+		return 1;
+	}
+	if (!strcmp(word, "n") || !strcmp(word, "no") || !strcmp(word, "q") ||
+	    !strcmp(word, "quit")) {
+		*answer = 0;
+		return 1;
+	}
+	return 0;
+}
+
+static void confirm_drain(const char *line)
+{
+	int c;
+
+	if (strchr(line, '\n'))
+		return;
+	while ((c = getchar()) != '\n' && c != EOF)
+		;
+}
+
+int ui_confirm(struct ui *ui, const char *prompt, int assume_yes,
+	       enum ui_default def)
+{
+	const int enter = def == UI_DEFAULT_YES;
+	const char *bracket = enter ? "[Y/n, q to quit]" : "[y/N, q to quit]";
 	char line[64];
+	int answer, try;
 
 	if (assume_yes)
 		return 1;
-	/* Full-screen frontend confirms through its own modal before
-	 * calling into a stage.
-	 * Nothing on the ui_* path asks again. */
 	if (ui->sink)
 		return 1;
 
-	if (ui->tty)
-		printf("  %s▸%s %s %s[Enter to continue, q to quit]%s ",
-		       col(ui, SGR_CYAN), col(ui, SGR_RESET), prompt,
-		       col(ui, SGR_DIM), col(ui, SGR_RESET));
-	else
-		printf("[lota-install] %s [Enter to continue, q to quit] ",
-		       prompt);
-	fflush(stdout);
+	for (try = 0; try < UI_CONFIRM_TRIES; try++) {
+		if (ui->tty)
+			printf("  %s->%s %s %s%s%s ", col(ui, SGR_CYAN),
+			       col(ui, SGR_RESET), prompt, col(ui, SGR_DIM),
+			       bracket, col(ui, SGR_RESET));
+		else
+			printf("[lota-install] %s %s ", prompt, bracket);
+		fflush(stdout);
 
-	if (!fgets(line, sizeof(line), stdin))
-		return 0;
-	if (line[0] == 'q' || line[0] == 'Q')
-		return 0;
-	return 1;
+		if (!fgets(line, sizeof(line), stdin))
+			return 0;
+		confirm_drain(line);
+		if (confirm_answer(line, enter, &answer))
+			return answer;
+		ui_text(ui, "Answer y or n ('q' quits).");
+	}
+	ui_text(ui, "No answer. Nothing was changed.");
+	return 0;
 }
 
 static const char *const spin_frames[] = { "⠋", "⠙", "⠹", "⠸", "⠼",
@@ -477,9 +499,7 @@ static double live_elapsed(const struct ui *ui)
 	       (double)(now.tv_nsec - ui->live_start.tv_nsec) / 1e9;
 }
 
-/* Erases the previously rendered region and repaints it at the current width.
- * After a resize the old row count is unreliable (the terminal may have
- * rewrapped), so start fresh below instead of erasing. */
+/* after a resize the old row count is stale: draw below, do not erase */
 static void live_redraw(struct ui *ui)
 {
 	int width = ui_term_width(ui);
@@ -536,7 +556,6 @@ void ui_live_begin(struct ui *ui, const char *label)
 	live_redraw(ui);
 }
 
-/* Appends one complete output line to the rolling tail. */
 static void live_push_line(struct ui *ui, const char *s)
 {
 	if (ui->sink) {
@@ -605,7 +624,6 @@ void ui_live_end(struct ui *ui, enum ui_result r)
 	if (!ui->live_active)
 		return;
 
-	/* flush a trailing partial line */
 	if (ui->carry_len > 0) {
 		ui->carry[ui->carry_len] = '\0';
 		live_push_line(ui, ui->carry);
@@ -625,7 +643,6 @@ void ui_live_end(struct ui *ui, enum ui_result r)
 		return;
 	}
 
-	/* collapse: erase the region, keep failure tails for debugging */
 	if (g_winch) {
 		g_winch = 0;
 		ui->live_rows = 0;

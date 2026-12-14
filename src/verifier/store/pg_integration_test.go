@@ -30,14 +30,14 @@ package store
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func pgTestDB(t *testing.T) *sql.DB {
@@ -46,13 +46,13 @@ func pgTestDB(t *testing.T) *sql.DB {
 	if dsn == "" {
 		t.Skip("LOTA_TEST_PG_DSN not set; skipping Postgres integration test")
 	}
-	db, err := OpenPostgresDB(dsn)
+	db, err := OpenPostgresDB(dsn, 0)
 	if err != nil {
 		t.Fatalf("OpenPostgresDB: %v", err)
 	}
 	t.Cleanup(func() { db.Close() })
 	if _, err := db.Exec(
-		"TRUNCATE clients, baselines, used_nonces, revocations, hardware_bans, audit_log, attestation_log"); err != nil {
+		"TRUNCATE baselines, used_nonces, revocations, hardware_bans, audit_log, attestation_log"); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	return db
@@ -76,7 +76,7 @@ func pgTestShards(t *testing.T, want int) []*sql.DB {
 
 	dbs := make([]*sql.DB, want)
 	for i := range want {
-		db, err := OpenPostgresDB(strings.TrimSpace(dsns[i]))
+		db, err := OpenPostgresDB(strings.TrimSpace(dsns[i]), 0)
 		if err != nil {
 			t.Fatalf("OpenPostgresDB(shard %d): %v", i, err)
 		}
@@ -110,9 +110,9 @@ func TestPostgresDBPoolCeiling(t *testing.T) {
 	}
 
 	// explicit ceiling is applied to the pool
-	db, err := OpenPostgresDBPool(dsn, 64)
+	db, err := OpenPostgresDB(dsn, 64)
 	if err != nil {
-		t.Fatalf("OpenPostgresDBPool: %v", err)
+		t.Fatalf("OpenPostgresDB: %v", err)
 	}
 	defer db.Close()
 	if got := db.Stats().MaxOpenConnections; got != 64 {
@@ -120,9 +120,9 @@ func TestPostgresDBPoolCeiling(t *testing.T) {
 	}
 
 	// non-positive ceiling falls back to the default
-	dbDefault, err := OpenPostgresDBPool(dsn, 0)
+	dbDefault, err := OpenPostgresDB(dsn, 0)
 	if err != nil {
-		t.Fatalf("OpenPostgresDBPool(0): %v", err)
+		t.Fatalf("OpenPostgresDB(0): %v", err)
 	}
 	defer dbDefault.Close()
 	if got := dbDefault.Stats().MaxOpenConnections; got != DefaultPGMaxOpenConns {
@@ -130,7 +130,7 @@ func TestPostgresDBPoolCeiling(t *testing.T) {
 	}
 
 	// plain constructor uses the default too
-	dbPlain, err := OpenPostgresDB(dsn)
+	dbPlain, err := OpenPostgresDB(dsn, 0)
 	if err != nil {
 		t.Fatalf("OpenPostgresDB: %v", err)
 	}
@@ -146,7 +146,7 @@ func TestPostgresMigrationsIdempotent(t *testing.T) {
 	// (advisory lock + schema_version check),
 	// not a duplicate-DDL failure
 	dsn := os.Getenv("LOTA_TEST_PG_DSN")
-	db2, err := OpenPostgresDB(dsn)
+	db2, err := OpenPostgresDB(dsn, 0)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -157,98 +157,6 @@ func TestPostgresMigrationsIdempotent(t *testing.T) {
 	}
 	if v != len(pgMigrations) {
 		t.Fatalf("schema version = %d, want %d", v, len(pgMigrations))
-	}
-}
-
-func TestPostgresAIKStore(t *testing.T) {
-	db := pgTestDB(t)
-	s := NewPostgresAIKStore(db)
-
-	k1, _ := rsa.GenerateKey(rand.Reader, 2048)
-	if err := s.RegisterAIK("c1", &k1.PublicKey); err != nil {
-		t.Fatalf("RegisterAIK: %v", err)
-	}
-	if err := s.RegisterAIK("c1", &k1.PublicKey); err != nil {
-		t.Fatalf("RegisterAIK idempotent: %v", err)
-	}
-	// same key, different client -> global uniqueness rejection
-	if err := s.RegisterAIK("c2", &k1.PublicKey); err == nil {
-		t.Fatal("expected ErrAIKAlreadyRegistered for duplicate key")
-	}
-
-	got, err := s.GetAIK("c1")
-	if err != nil || got.N.Cmp(k1.PublicKey.N) != 0 {
-		t.Fatalf("GetAIK: %v", err)
-	}
-
-	var hw [32]byte
-	hw[0] = 0xAB
-	if err := s.RegisterHardwareID("c1", hw); err != nil {
-		t.Fatalf("RegisterHardwareID: %v", err)
-	}
-	var hw2 [32]byte
-	hw2[0] = 0xCD
-	if err := s.RegisterHardwareID("c1", hw2); err != ErrHardwareIDMismatch {
-		t.Fatalf("hardware mismatch: got %v want ErrHardwareIDMismatch", err)
-	}
-
-	k2, _ := rsa.GenerateKey(rand.Reader, 2048)
-	if err := s.RotateAIK("c1", &k2.PublicKey); err != nil {
-		t.Fatalf("RotateAIK: %v", err)
-	}
-	got2, _ := s.GetAIK("c1")
-	if got2.N.Cmp(k2.PublicKey.N) != 0 {
-		t.Fatal("RotateAIK did not replace the key")
-	}
-	if gh, _ := s.GetHardwareID("c1"); gh != hw {
-		t.Fatal("RotateAIK lost the hardware-ID binding")
-	}
-	if n := s.CountClients(); n != 1 {
-		t.Fatalf("CountClients = %d, want 1", n)
-	}
-	if ex, _ := s.ExistingClients([]string{"c1", "cX"}); len(ex) != 1 {
-		t.Fatalf("ExistingClients = %v", ex)
-	}
-
-	// cert-carrying registration delegates to the same uniqueness contract
-	k3, _ := rsa.GenerateKey(rand.Reader, 2048)
-	if err := s.RegisterAIKWithCert("c3", &k3.PublicKey, []byte{0x30}, []byte{0x30}); err != nil {
-		t.Fatalf("RegisterAIKWithCert: %v", err)
-	}
-
-	if cl := s.ListClients(); len(cl) != 2 || cl[0] != "c1" || cl[1] != "c3" {
-		t.Fatalf("ListClients = %v", cl)
-	}
-	if cl := s.ListClientsPage(1, 1); len(cl) != 1 || cl[0] != "c3" {
-		t.Fatalf("ListClientsPage = %v", cl)
-	}
-	if ok, err := s.HasClient("c1"); err != nil || !ok {
-		t.Fatalf("HasClient c1: %v %v", ok, err)
-	}
-	if ok, err := s.HasClient("cX"); err != nil || ok {
-		t.Fatalf("HasClient cX: %v %v", ok, err)
-	}
-	if at, err := s.GetRegisteredAt("c1"); err != nil || at.IsZero() {
-		t.Fatalf("GetRegisteredAt: %v %v", at, err)
-	}
-	if _, err := s.GetRegisteredAt("cX"); err == nil {
-		t.Fatal("GetRegisteredAt on unknown client should fail")
-	}
-
-	// operator-forced re-enrollment:
-	// delete frees the row and the AIK-uniqueness slot,
-	// unknown client maps to ErrAIKNotFound
-	if err := s.DeleteClient("c3"); err != nil {
-		t.Fatalf("DeleteClient: %v", err)
-	}
-	if _, err := s.GetAIK("c3"); !errors.Is(err, ErrAIKNotFound) {
-		t.Fatalf("GetAIK after delete: %v, want ErrAIKNotFound", err)
-	}
-	if err := s.DeleteClient("c3"); !errors.Is(err, ErrAIKNotFound) {
-		t.Fatalf("DeleteClient on unknown client: %v, want ErrAIKNotFound", err)
-	}
-	if err := s.RegisterAIK("c4", &k3.PublicKey); err != nil {
-		t.Fatalf("re-registering the freed AIK failed: %v", err)
 	}
 }
 
@@ -263,7 +171,7 @@ func TestPostgresRevocationBanAudit(t *testing.T) {
 	if err := rev.Revoke("default", "c1", RevocationReason("compromised"), "op", "n1"); err != ErrAlreadyRevoked {
 		t.Fatalf("duplicate Revoke: got %v want ErrAlreadyRevoked", err)
 	}
-	if e, ok := rev.IsRevoked("c1"); !ok || e.RevokedBy != "op" {
+	if e, ok := revokedOf(t, rev, "c1"); !ok || e.RevokedBy != "op" {
 		t.Fatal("IsRevoked")
 	}
 	if lr := rev.ListRevocations(); len(lr) != 1 || lr[0].ClientID != "c1" {
@@ -285,7 +193,7 @@ func TestPostgresRevocationBanAudit(t *testing.T) {
 	if err := ban.BanHardware("default", hw, RevocationReason("cheat"), "op", "b1"); err != ErrAlreadyBanned {
 		t.Fatalf("duplicate ban: got %v want ErrAlreadyBanned", err)
 	}
-	if e, ok := ban.IsBanned("default", hw); !ok || e.HardwareID != hw {
+	if e, ok := bannedOf(t, ban, "default", hw); !ok || e.HardwareID != hw {
 		t.Fatal("IsBanned")
 	}
 	if ban.CountBans() != 1 {
@@ -332,11 +240,11 @@ func TestPostgresRevocationBanAudit(t *testing.T) {
 
 func TestPostgresAttestationLog(t *testing.T) {
 	db := pgTestDB(t)
-	al := NewPostgresAttestationLog(db)
+	al := NewPostgresAttestationLog(db, DefaultCollapseWindow)
 	if err := al.Record(AttestationRecord{ClientID: "c1", Result: "VERIFY_OK", DurationMs: 1.5}); err != nil {
 		t.Fatalf("Record: %v", err)
 	}
-	rs := al.QueryAttestations(10)
+	rs := al.QueryAttestations(AttestationQuery{Limit: 10})
 	if len(rs) != 1 || rs[0].Result != "VERIFY_OK" {
 		t.Fatalf("QueryAttestations = %+v", rs)
 	}
@@ -344,15 +252,64 @@ func TestPostgresAttestationLog(t *testing.T) {
 	if err := al.Record(AttestationRecord{ClientID: "c2", Tenant: "acme", Result: "VERIFY_OK"}); err != nil {
 		t.Fatalf("Record with tenant: %v", err)
 	}
-	rs = al.QueryAttestations(1)
+	rs = al.QueryAttestations(AttestationQuery{Limit: 1})
 	if len(rs) != 1 || rs[0].Tenant != "acme" {
 		t.Fatalf("QueryAttestations tenant = %+v, want acme", rs)
 	}
 }
 
+// Two instances racing on a client's first round must not open two rows.
+func TestPostgresAttestationLogConcurrentFirstSighting(t *testing.T) {
+	db := pgTestDB(t)
+	other, err := OpenPostgresDB(os.Getenv("LOTA_TEST_PG_DSN"), 0)
+	if err != nil {
+		t.Fatalf("OpenPostgresDB: %v", err)
+	}
+	t.Cleanup(func() { other.Close() })
+	logs := []*PostgresAttestationLog{
+		NewPostgresAttestationLog(db, DefaultCollapseWindow),
+		NewPostgresAttestationLog(other, DefaultCollapseWindow),
+	}
+
+	const clients, rounds = 20, 8
+	ts := time.Now().UTC()
+	var wg sync.WaitGroup
+	errs := make(chan error, clients*rounds)
+	for c := range clients {
+		for i := range rounds {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs <- logs[i%2].Record(AttestationRecord{
+					Timestamp: ts,
+					ClientID:  fmt.Sprintf("race-%02d", c),
+					Result:    attestationResultOK,
+				})
+			}()
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("Record: %v", err)
+		}
+	}
+
+	rs := logs[0].QueryAttestations(AttestationQuery{})
+	if len(rs) != clients {
+		t.Fatalf("%d rows for %d clients, want one each", len(rs), clients)
+	}
+	for _, r := range rs {
+		if r.Rounds != rounds {
+			t.Fatalf("%s: rounds = %d, want %d", r.ClientID, r.Rounds, rounds)
+		}
+	}
+}
+
 func TestPostgresAttestationLogRecordBatch(t *testing.T) {
 	db := pgTestDB(t)
-	al := NewPostgresAttestationLog(db)
+	al := NewPostgresAttestationLog(db, DefaultCollapseWindow)
 
 	if err := al.RecordBatch(nil); err != nil {
 		t.Fatalf("RecordBatch(nil): %v", err)
@@ -371,7 +328,7 @@ func TestPostgresAttestationLogRecordBatch(t *testing.T) {
 		t.Fatalf("RecordBatch: %v", err)
 	}
 
-	rs := al.QueryAttestations(n)
+	rs := al.QueryAttestations(AttestationQuery{Limit: n})
 	if len(rs) != n {
 		t.Fatalf("QueryAttestations returned %d records, want %d", len(rs), n)
 	}
@@ -555,7 +512,7 @@ func TestPostgresRefusesADatabaseThisBuildDidNotWrite(t *testing.T) {
 
 	// the pool this test opens is the production one, so it runs the
 	// migrations and the checks under the same advisory lock
-	prepared, err := OpenPostgresDB(dsn)
+	prepared, err := OpenPostgresDB(dsn, 0)
 	if err != nil {
 		t.Fatalf("OpenPostgresDB: %v", err)
 	}
@@ -568,7 +525,7 @@ func TestPostgresRefusesADatabaseThisBuildDidNotWrite(t *testing.T) {
 				t.Fatalf("restore %q: %v", stmt, err)
 			}
 		}
-		if db, err := OpenPostgresDB(dsn); err != nil {
+		if db, err := OpenPostgresDB(dsn, 0); err != nil {
 			t.Fatalf("the database must open again after the test undoes its damage: %v", err)
 		} else {
 			db.Close()
@@ -583,7 +540,7 @@ func TestPostgresRefusesADatabaseThisBuildDidNotWrite(t *testing.T) {
 		}
 		defer restore(t, fmt.Sprintf("DELETE FROM schema_version WHERE version = %d", target+1))
 
-		db, err := OpenPostgresDB(dsn)
+		db, err := OpenPostgresDB(dsn, 0)
 		if err == nil {
 			db.Close()
 			t.Fatal("a database written by a newer build must be refused")
@@ -605,7 +562,7 @@ func TestPostgresRefusesADatabaseThisBuildDidNotWrite(t *testing.T) {
 		}
 		defer restore(t, fmt.Sprintf("UPDATE schema_version SET fingerprint = '%s'", original.String))
 
-		db, err := OpenPostgresDB(dsn)
+		db, err := OpenPostgresDB(dsn, 0)
 		if err == nil {
 			db.Close()
 			t.Fatal("a database written by a build with different migrations must be refused")
@@ -622,7 +579,7 @@ func TestPostgresRefusesADatabaseThisBuildDidNotWrite(t *testing.T) {
 		}
 		defer restore(t, "DROP TABLE session_tokens")
 
-		db, err := OpenPostgresDB(dsn)
+		db, err := OpenPostgresDB(dsn, 0)
 		if err == nil {
 			db.Close()
 			t.Fatal("a database whose shape this build did not write must be refused")
@@ -644,7 +601,7 @@ func TestPostgresReadOnlyOpenVerifiesAndWritesNothing(t *testing.T) {
 		t.Skip("LOTA_TEST_PG_DSN not set; skipping Postgres integration test")
 	}
 
-	prepared, err := OpenPostgresDB(dsn)
+	prepared, err := OpenPostgresDB(dsn, 0)
 	if err != nil {
 		t.Fatalf("OpenPostgresDB: %v", err)
 	}
@@ -664,7 +621,7 @@ func TestPostgresReadOnlyOpenVerifiesAndWritesNothing(t *testing.T) {
 		defer db.Close()
 
 		var n int
-		if err := db.QueryRow("SELECT count(*) FROM clients").Scan(&n); err != nil {
+		if err := db.QueryRow("SELECT count(*) FROM baselines").Scan(&n); err != nil {
 			t.Fatalf("a read-only open must still be able to read: %v", err)
 		}
 	})

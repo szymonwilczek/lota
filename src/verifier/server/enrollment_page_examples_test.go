@@ -28,7 +28,7 @@ import (
 // over TLS trusting only --cacert, shell variables expanded, against the real
 // handlers. The response must match the one the page prints.
 
-const enrollmentPage = "../../../Documentation/operator/production-bringup/ca-enrollment.rst"
+const enrollmentPage = "../../../Documentation/admin-guide/bringup/ca-enrollment.rst"
 
 // code-block language and dedented text
 type rstBlock struct {
@@ -200,12 +200,13 @@ func TestEnrollmentPageLifecycleExamplesRunAsPrinted(t *testing.T) {
 	cfg.RequireBootEnrollment = false
 	cfg.BaselineStore = bs
 	cfg.Metrics = m
-	v := verify.NewVerifier(cfg, newCertStore(t))
+	v := verify.NewVerifier(cfg, newCertVerifier(t))
 	srv := &Server{verifier: v, addr: ":8443"}
-	auditLog := store.NewMemoryAuditLog()
+	db := testDB(t)
+	auditLog := store.NewSQLiteAuditLog(db)
 	mux := http.NewServeMux()
 	NewAPIHandler(mux, v, srv, auditLog, nil, m,
-		store.NewMemoryAttestationLog(), adminKey, "reader-key")
+		store.NewSQLiteAttestationLog(db, store.DefaultCollapseWindow), adminKey, "reader-key")
 
 	// off-host the API is HTTPS under a deployment CA no system store holds
 	ts := httptest.NewTLSServer(mux)

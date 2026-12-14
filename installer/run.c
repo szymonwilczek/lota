@@ -16,12 +16,8 @@
 #include <unistd.h>
 #include <sys/types.h>
 
-/* Spinner cadence while a child is running */
 #define RUN_TICK_MS 90
 
-/* Forks argv with stdout+stderr merged into a pipe.
- * On success stores the read end and the pid.
- * 0 or -errno. */
 static int spawn_child(const char *const argv[], int *fd_out, pid_t *pid_out)
 {
 	int pfd[2];
@@ -40,7 +36,6 @@ static int spawn_child(const char *const argv[], int *fd_out, pid_t *pid_out)
 	}
 
 	if (pid == 0) {
-		/* child: merge stdout+stderr into the pipe, detach stdin */
 		int devnull = open("/dev/null", O_RDONLY);
 
 		if (devnull >= 0)
@@ -78,6 +73,7 @@ int run_cmd(struct ui *ui, const char *label, const char *const argv[])
 	char buf[1024];
 	struct pollfd pfd;
 	pid_t pid = -1;
+	int aborted = 0;
 	int fd = -1;
 	int ret;
 	int code;
@@ -93,12 +89,11 @@ int run_cmd(struct ui *ui, const char *label, const char *const argv[])
 	while (1) {
 		int ready;
 
-		/* user abort from the full-screen frontend:
-		 * terminate the child and keep draining the pipe until EOF
-		 * so the exit status below reflects the signal */
 		if (ui->sink && ui->sink->abort &&
-		    ui->sink->abort(ui->sink->ud))
+		    ui->sink->abort(ui->sink->ud)) {
 			kill(pid, SIGTERM);
+			aborted = 1;
+		}
 
 		ready = poll(&pfd, 1, RUN_TICK_MS);
 		if (ready < 0) {
@@ -125,20 +120,31 @@ int run_cmd(struct ui *ui, const char *label, const char *const argv[])
 	close(fd);
 
 	code = wait_exit_code(pid);
+	if (aborted && code == 0)
+		code = 128 + SIGTERM;
 	ui_live_end(ui, code == 0 ? UI_OK : UI_FAIL);
 	return code;
 }
 
 int run_capture(const char *const argv[], char *out, size_t cap)
 {
+	size_t len;
+
+	return run_capture_len(argv, out, cap, &len);
+}
+
+int run_capture_len(const char *const argv[], char *out, size_t cap,
+		    size_t *len)
+{
 	size_t used = 0;
 	pid_t pid = -1;
 	int fd = -1;
 	int ret;
 
-	if (!out || cap < 1)
+	if (!out || cap < 1 || !len)
 		return -EINVAL;
 	out[0] = '\0';
+	*len = 0;
 
 	ret = spawn_child(argv, &fd, &pid);
 	if (ret < 0)
@@ -165,6 +171,7 @@ int run_capture(const char *const argv[], char *out, size_t cap)
 		}
 	}
 	out[used] = '\0';
+	*len = used;
 	close(fd);
 
 	return wait_exit_code(pid);

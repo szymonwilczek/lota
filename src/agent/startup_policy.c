@@ -36,6 +36,8 @@ static void hex_encode_upper(const uint8_t *in, size_t in_len, char *out,
 #include "agent.h"
 #include "bpf_loader.h"
 #include "config.h"
+#include "exit_status.h"
+#include "ipc.h"
 #include "journal.h"
 #include "main_utils.h"
 
@@ -66,17 +68,12 @@ static void agent_policy_snapshot_clear(void)
 		free(g_agent.policy_protect_pids);
 		g_agent.policy_protect_pids = NULL;
 	}
+
 	g_agent.policy_protect_pid_count = 0;
 	g_agent.policy_protect_epoch = 0;
 
-	if (g_agent.policy_trust_libs) {
-		OPENSSL_cleanse(g_agent.policy_trust_libs,
-				(size_t)g_agent.policy_trust_lib_count *
-					PATH_MAX);
-		free(g_agent.policy_trust_libs);
-		g_agent.policy_trust_libs = NULL;
-	}
-	g_agent.policy_trust_lib_count = 0;
+	/* epoch restarts: a stale verdict would match it by number */
+	ipc_runtime_coverage_forget();
 
 	g_agent.policy_snapshot_set = 0;
 	agent_globals_unlock(&g_agent);
@@ -133,92 +130,6 @@ static int canonicalize_u32_set(const uint32_t *in, int in_count,
 	*out = canon;
 	*out_count = unique;
 	return 0;
-}
-
-static int canonicalize_trust_libs(char (*trust_libs)[PATH_MAX],
-				   int trust_lib_count,
-				   char (**out_libs)[PATH_MAX], int *out_count)
-{
-	const char **sorted = NULL;
-	int unique = 0;
-
-	if (!out_libs || !out_count)
-		return -EINVAL;
-	*out_libs = NULL;
-	*out_count = 0;
-
-	if (trust_lib_count < 0)
-		return -EINVAL;
-	if (trust_lib_count == 0)
-		return 0;
-	if (!trust_libs)
-		return -EINVAL;
-
-	sorted = calloc((size_t)trust_lib_count, sizeof(char *));
-	if (!sorted)
-		return -ENOMEM;
-	for (int i = 0; i < trust_lib_count; i++)
-		sorted[i] = trust_libs[i];
-
-	qsort(sorted, (size_t)trust_lib_count, sizeof(char *), cstr_ptr_cmp);
-	for (int i = 0; i < trust_lib_count; i++) {
-		if (i == 0 || strcmp(sorted[i], sorted[i - 1]) != 0)
-			unique++;
-	}
-
-	char (*canon)[PATH_MAX] = calloc((size_t)unique, PATH_MAX);
-	if (!canon) {
-		OPENSSL_cleanse(sorted,
-				(size_t)trust_lib_count * sizeof(char *));
-		free(sorted);
-		return -ENOMEM;
-	}
-
-	int w = 0;
-	for (int i = 0; i < trust_lib_count; i++) {
-		if (i != 0 && strcmp(sorted[i], sorted[i - 1]) == 0)
-			continue;
-		snprintf(canon[w], PATH_MAX, "%s", sorted[i]);
-		w++;
-	}
-
-	OPENSSL_cleanse(sorted, (size_t)trust_lib_count * sizeof(char *));
-	free(sorted);
-	sorted = NULL;
-
-	*out_libs = canon;
-	*out_count = unique;
-	return 0;
-}
-
-int agent_compute_policy_digest_for_protect_pids(const uint32_t *protect_pids,
-						 int protect_pid_count,
-						 uint8_t out_digest[32])
-{
-	struct agent_startup_policy pol;
-
-	if (!out_digest)
-		return -EINVAL;
-	if (!g_agent.policy_snapshot_set)
-		return -EINVAL;
-
-	memset(&pol, 0, sizeof(pol));
-	pol.mode = g_agent.policy_mode;
-	pol.strict_mmap = g_agent.policy_strict_mmap;
-	pol.strict_exec = g_agent.policy_strict_exec;
-	pol.block_ptrace = g_agent.policy_block_ptrace;
-	pol.strict_modules = g_agent.policy_strict_modules;
-	pol.block_anon_exec = g_agent.policy_block_anon_exec;
-
-	pol.protect_pids = (uint32_t *)protect_pids;
-	pol.protect_pid_count = protect_pid_count;
-
-	pol.trust_libs = g_agent.policy_trust_libs;
-	pol.trust_lib_count = g_agent.policy_trust_lib_count;
-
-	return compute_policy_digest(&pol, g_agent.policy_verity_digests,
-				     g_agent.policy_verity_digest_count,
-				     out_digest);
 }
 
 static int verity_digest_key_cmp(const void *a, const void *b)
@@ -284,8 +195,6 @@ static int compute_policy_digest(const struct agent_startup_policy *policy,
 	if (policy->trust_lib_count > 0 && !policy->trust_libs)
 		return -EINVAL;
 
-	/* hard caps: protect against unbounded memory/time via hostile inputs
-	 */
 	if (policy->protect_pid_count > LOTA_MAX_PROTECTED_PIDS)
 		return -ENOSPC;
 	if (policy->trust_lib_count > LOTA_MAX_TRUSTED_LIBS)
@@ -302,7 +211,7 @@ static int compute_policy_digest(const struct agent_startup_policy *policy,
 	if (policy->block_anon_exec)
 		flags |= (1u << 4);
 
-	/* lock_bpf is always enabled by startup_policy */
+	/* lock_bpf, always on */
 	flags |= (1u << 5);
 
 	mdctx = EVP_MD_CTX_new();
@@ -372,7 +281,6 @@ static int compute_policy_digest(const struct agent_startup_policy *policy,
 		qsort(sorted_pids, (size_t)policy->protect_pid_count,
 		      sizeof(uint32_t), u32_cmp);
 
-		/* hash unique count + values */
 		int unique = 0;
 		for (int i = 0; i < policy->protect_pid_count; i++) {
 			if (i == 0 || sorted_pids[i] != sorted_pids[i - 1])
@@ -474,15 +382,22 @@ out:
 }
 
 /*
- * Kernel floor check for both startup paths. A refusal is a state of the
- * host, so it returns -ENOTSUP, which the unit does not restart on;
- * the kernel's errno goes to the log, as it names the missing gate.
+ * A refusal returns -ENOTSUP, which the unit does not restart on; a read
+ * a restart may clear keeps its errno. The check that refused logs which
+ * gate is missing.
  */
 static int verify_kernel_floor(const struct agent_startup_policy *policy)
 {
 	int ret = bpf_loader_verify_kernel_runtime_hardening(
 		policy->allow_mutable_rootfs);
 
+	if (ret < 0 &&
+	    lota_startup_check_exit_status(ret) != LOTA_EXIT_OPERATOR_ACTION) {
+		lota_err("Kernel anti-tamper prerequisites could not be "
+			 "checked: %s",
+			 strerror(-ret));
+		return ret;
+	}
 	if (ret < 0) {
 		lota_err(
 			"Kernel anti-tamper prerequisites are not satisfied: %s",
@@ -504,13 +419,6 @@ int agent_validate_startup_policy(const struct agent_startup_policy *policy)
 	if (ret < 0)
 		return ret;
 
-	/*
-	 * Probe each pid here, before self_measure().
-	 * The apply path runs after it, so a pid that names no process would
-	 * fail there with PCR 14 already spent, and the host could not attest
-	 * until reboot.
-	 * Same probe the protected-set update makes.
-	 */
 	for (int i = 0; i < policy->protect_pid_count; i++) {
 		ret = bpf_loader_probe_protect_pid(policy->protect_pids[i]);
 		if (ret == -ENOENT) {
@@ -639,7 +547,8 @@ int agent_apply_startup_policy(const struct agent_startup_policy *policy)
 		goto out_fail;
 	}
 	cfg_lock_bpf_applied = 1;
-	lota_info("BPF map lock: ON (non-agent writes to LOTA maps denied)");
+	lota_info("BPF lock: ON (LOTA map descriptors and link detach refused "
+		  "to other processes)");
 
 	ret = bpf_loader_verify_integrity_config(&g_agent.bpf_ctx);
 	if (ret < 0) {
@@ -660,7 +569,7 @@ int agent_apply_startup_policy(const struct agent_startup_policy *policy)
 			goto out_fail;
 		}
 		cfg_strict_mmap_applied = 1;
-		lota_info("Strict mmap enforcement: ON");
+		lota_info("Strict mmap: armed");
 	}
 
 	if (policy->allow_verity_count > 0) {
@@ -705,7 +614,6 @@ int agent_apply_startup_policy(const struct agent_startup_policy *policy)
 			}
 		}
 
-		/* canonicalize allowlist digest order */
 		qsort(digests, (size_t)digest_count, sizeof(*digests),
 		      verity_digest_key_cmp);
 		ret = compute_policy_digest(policy, digests, digest_count,
@@ -728,7 +636,6 @@ int agent_apply_startup_policy(const struct agent_startup_policy *policy)
 		goto out_fail;
 	}
 
-	/* no allowlist: still compute policy digest */
 	ret = compute_policy_digest(policy, NULL, 0, computed_policy_digest);
 	if (ret < 0) {
 		lota_err("Failed to compute policy digest: %s", strerror(-ret));
@@ -753,7 +660,7 @@ allowlist_done:
 			goto out_fail;
 		}
 		cfg_strict_exec_applied = 1;
-		lota_info("Strict exec enforcement: ON");
+		lota_info("Strict exec: armed");
 	}
 
 	if (policy->block_ptrace) {
@@ -765,7 +672,7 @@ allowlist_done:
 			goto out_fail;
 		}
 		cfg_block_ptrace_applied = 1;
-		lota_info("Global ptrace blocking: ON");
+		lota_info("Global ptrace blocking: armed");
 	}
 
 	if (policy->strict_modules) {
@@ -777,7 +684,7 @@ allowlist_done:
 			goto out_fail;
 		}
 		cfg_strict_modules_applied = 1;
-		lota_info("Strict modules enforcement: ON");
+		lota_info("Strict modules: armed");
 	}
 
 	if (policy->block_anon_exec) {
@@ -789,7 +696,7 @@ allowlist_done:
 			goto out_fail;
 		}
 		cfg_block_anon_exec_applied = 1;
-		lota_info("Anonymous executable mappings: BLOCKED");
+		lota_info("Anonymous executable mapping block: armed");
 	}
 
 	ret = bpf_loader_set_mode(&g_agent.bpf_ctx, mode);
@@ -840,12 +747,10 @@ allowlist_done:
 	}
 	lota_info("Trusted libs applied (%d entries)", applied_libs);
 
-	/* persist canonical policy snapshot for runtime recompute */
+	/* snapshot the IPC paths read after startup */
 	{
 		uint32_t *canon_pids = NULL;
 		int canon_pid_count = 0;
-		char (*canon_libs)[PATH_MAX] = NULL;
-		int canon_lib_count = 0;
 		struct lota_verity_digest_key *canon_digests = NULL;
 
 		if (digest_count > 0) {
@@ -875,42 +780,15 @@ allowlist_done:
 			goto out_fail;
 		}
 
-		ret = canonicalize_trust_libs(policy->trust_libs,
-					      policy->trust_lib_count,
-					      &canon_libs, &canon_lib_count);
-		if (ret < 0) {
-			if (canon_digests) {
-				OPENSSL_cleanse(
-					canon_digests,
-					(size_t)digest_count *
-						sizeof(struct lota_verity_digest_key));
-				free(canon_digests);
-			}
-			if (canon_pids) {
-				OPENSSL_cleanse(canon_pids,
-						(size_t)canon_pid_count *
-							sizeof(uint32_t));
-				free(canon_pids);
-			}
-			goto out_fail;
-		}
-
 		agent_policy_snapshot_clear();
 		agent_globals_lock(&g_agent);
-		g_agent.policy_mode = mode;
-		g_agent.policy_strict_mmap = policy->strict_mmap;
-		g_agent.policy_strict_exec = policy->strict_exec;
-		g_agent.policy_block_ptrace = policy->block_ptrace;
-		g_agent.policy_strict_modules = policy->strict_modules;
-		g_agent.policy_block_anon_exec = policy->block_anon_exec;
-
 		g_agent.policy_verity_digests = canon_digests;
 		g_agent.policy_verity_digest_count = digest_count;
 		g_agent.policy_protect_pids = canon_pids;
 		g_agent.policy_protect_pid_count = canon_pid_count;
 		g_agent.policy_protect_epoch = 0;
-		g_agent.policy_trust_libs = canon_libs;
-		g_agent.policy_trust_lib_count = canon_lib_count;
+		/* epoch restarts, as above */
+		ipc_runtime_coverage_forget();
 		g_agent.policy_snapshot_set = 1;
 		agent_globals_unlock(&g_agent);
 	}

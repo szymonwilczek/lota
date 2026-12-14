@@ -14,7 +14,6 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/binary"
-	"encoding/hex"
 	"fmt"
 	"strings"
 	"testing"
@@ -47,36 +46,30 @@ const (
 // productionFlags is the flag set a current agent emits:
 // both PCR14 derivation bits are mandatory on the wire,
 // so fixture that omits one is a report the verifier must refuse.
-const productionFlags = types.FlagTPMQuoteOK | types.FlagModuleSig | types.FlagEnforce |
+const productionFlags = types.FlagModuleSig | types.FlagEnforce |
 	types.FlagBootCommitmentV1 | types.FlagInitramfsLockV1
 
 // uefiEventLog is the firmware log every fixture report carries:
 // one EV_EFI_VARIABLE_DRIVER_CONFIG measurement of the EFI global SecureBoot
-// variable on PCR 7.
+// variable on PCR 7, then the firmware's separator.
 // That event is the verifier's proof of UEFI boot -- legacy BIOS log has no EFI
 // variable to measure.
 func uefiEventLog() []byte {
-	payload := encodeUEFIVariableData(efiGlobalVariableGUID, "SecureBoot", []byte{0x01})
-	digest := sha256.Sum256(payload)
-	return buildTestEventLog([]EventLogEntry{{
-		PCRIndex:  7,
-		EventType: EvEFIVariableDriverConfig,
-		Digests:   map[uint16][]byte{AlgSHA256: digest[:]},
-		EventData: payload,
-	}})
+	return buildTestEventLog([]EventLogEntry{
+		secureBootEntry([]byte{0x01}), separatorEntry(),
+	})
 }
 
 // uefiPCR7 is the PCR 7 value uefiEventLog replays to.
 // Fixture report must carry it so the SecureBoot measurement is quote-authenticated
 func uefiPCR7() [types.HashSize]byte {
-	payload := encodeUEFIVariableData(efiGlobalVariableGUID, "SecureBoot", []byte{0x01})
-	digest := sha256.Sum256(payload)
-
 	var pcr7 [types.HashSize]byte
-	h := sha256.New()
-	h.Write(pcr7[:])
-	h.Write(digest[:])
-	copy(pcr7[:], h.Sum(nil))
+	for _, e := range []EventLogEntry{secureBootEntry([]byte{0x01}), separatorEntry()} {
+		h := sha256.New()
+		h.Write(pcr7[:])
+		h.Write(e.Digests[AlgSHA256])
+		copy(pcr7[:], h.Sum(nil))
+	}
 	return pcr7
 }
 
@@ -145,11 +138,10 @@ func createValidReportWithEventLog(t *testing.T, clientID string, nonce [32]byte
 	pcrMask, flags uint32, agentHash [types.HashSize]byte, eventLog []byte,
 ) []byte {
 	t.Helper()
-	hwID := sha256.Sum256([]byte(clientID))
 
-	// fixed struct plus the two variable-section length prefixes;
+	// fixed struct plus the event log length prefix;
 	// mandatory ESRT section is appended at the end
-	buf := make([]byte, types.FixedReportSize+8)
+	buf := make([]byte, types.FixedReportSize+4)
 	offset := 0
 
 	// Header (32 bytes)
@@ -188,7 +180,6 @@ func createValidReportWithEventLog(t *testing.T, clientID string, nonce [32]byte
 
 	bindingReport := &types.AttestationReport{}
 	bindingReport.Header.Flags = flags
-	copy(bindingReport.TPM.HardwareID[:], hwID[:])
 	for i := 0; i < types.HashSize; i++ {
 		bindingReport.System.KernelHash[i] = byte(0xAA ^ i)
 	}
@@ -199,7 +190,8 @@ func createValidReportWithEventLog(t *testing.T, clientID string, nonce [32]byte
 	copy(bindingReport.System.IOMMU.CmdlineParam[:], []byte("intel_iommu=on"))
 
 	bindingNonce := ComputeAttestationBindingNonce(nonce, bindingReport)
-	attestData := createTPMSAttestWithNonce(bindingNonce[:], pcrDigest)
+	attestData := createTPMSAttestWithNonce(bindingNonce[:],
+		pcrDigest, pcrMask)
 
 	hash := sha256.Sum256(attestData)
 	signature, err := rsa.SignPKCS1v15(rand.Reader, integrationTestKey, crypto.SHA256, hash[:])
@@ -237,19 +229,6 @@ func createValidReportWithEventLog(t *testing.T, clientID string, nonce [32]byte
 	copy(buf[offset:], nonce[:])
 	offset += types.NonceSize
 
-	// hardware_id (32 bytes, stable per-client identity)
-	copy(buf[offset:offset+types.HardwareIDSize], hwID[:])
-	offset += types.HardwareIDSize
-
-	// aik_generation
-	binary.LittleEndian.PutUint64(buf[offset:], 1)
-	offset += 8
-
-	// prev_aik_public (grace period; empty in tests)
-	offset += types.MaxAIKPubSize
-	binary.LittleEndian.PutUint16(buf[offset:], 0)
-	offset += 2
-
 	// quote_sig_alg (was reserved)
 	binary.LittleEndian.PutUint16(buf[offset:], types.TPMAlgRSASSA)
 	offset += 2
@@ -279,20 +258,6 @@ func createValidReportWithEventLog(t *testing.T, clientID string, nonce [32]byte
 	copy(buf[offset:], "intel_iommu=on")
 	offset += types.CmdlineParamMax
 
-	// BPF Summary
-	binary.LittleEndian.PutUint32(buf[offset:], 42)
-	offset += 4
-	binary.LittleEndian.PutUint32(buf[offset:], 10)
-	offset += 4
-	binary.LittleEndian.PutUint64(buf[offset:], uint64(time.Now().Add(-time.Hour).Unix()))
-	offset += 8
-	binary.LittleEndian.PutUint64(buf[offset:], uint64(time.Now().Unix()))
-	offset += 8
-
-	// bpf event_count = 0 (no serialized exec events in integration fixtures)
-	binary.LittleEndian.PutUint32(buf[offset:], 0)
-	offset += 4
-
 	// append the caller's firmware log
 	// (Spec ID header + the PCR 7 SecureBoot variable measurement
 	// the UEFI gate requires)
@@ -302,7 +267,7 @@ func createValidReportWithEventLog(t *testing.T, clientID string, nonce [32]byte
 	// mandatory trailing ESRT section
 	// all-zero means present == false,
 	// which is what a platform with no ESRT System Firmware entry reports
-	buf = append(buf, make([]byte, types.ESRTWireSize)...)
+	buf = append(buf, make([]byte, types.ESRTWireSize+types.MokListSizeLen)...)
 
 	// keep report_size consistent with wire payload
 	binary.LittleEndian.PutUint32(buf[8:12], uint32(len(buf)))
@@ -311,7 +276,7 @@ func createValidReportWithEventLog(t *testing.T, clientID string, nonce [32]byte
 }
 
 // builds minimal TPMS_ATTEST structure with correct PCR digest
-func createTPMSAttestWithNonce(nonce []byte, pcrDigest []byte) []byte {
+func createTPMSAttestWithNonce(nonce, pcrDigest []byte, pcrMask uint32) []byte {
 	buf := make([]byte, 0, 128)
 
 	// Magic: TPM_GENERATED_VALUE
@@ -340,9 +305,9 @@ func createTPMSAttestWithNonce(nonce []byte, pcrDigest []byte) []byte {
 	buf = append(buf, 0x00, 0x00, 0x00, 0x01) // PCR selection count
 	buf = append(buf, 0x00, 0x0b)             // SHA256
 	buf = append(buf, 0x03)                   // sizeofSelect
-	buf = append(buf, 0x03, 0x00, 0x40)       // PCR 0,1,14
-	buf = append(buf, 0x00, 0x20)             // digest size
-	buf = append(buf, pcrDigest[:32]...)      // PCR digest
+	buf = append(buf, byte(pcrMask), byte(pcrMask>>8), byte(pcrMask>>16))
+	buf = append(buf, 0x00, 0x20)        // digest size
+	buf = append(buf, pcrDigest[:32]...) // PCR digest
 
 	return buf
 }
@@ -368,13 +333,8 @@ func marshalRSAPublicKey(pub *rsa.PublicKey) []byte {
 	return der
 }
 
-func persistentClientID(challengeID string) string {
-	hwID := sha256.Sum256([]byte(challengeID))
-	return hex.EncodeToString(hwID[:])
-}
-
 // creates a Verifier with default policy for testing
-func createTestVerifier(t *testing.T, aikStore store.AIKStore) *Verifier {
+func createTestVerifier(t *testing.T, aikVerifier store.AIKCertVerifier) *Verifier {
 	t.Helper()
 	cfg := DefaultConfig()
 	// Fixtures carry no signed policy pinning PCR0/1/7 and
@@ -382,14 +342,11 @@ func createTestVerifier(t *testing.T, aikStore store.AIKStore) *Verifier {
 	// as operator running with --allow-tofu-boot-baseline
 	cfg.RequireBootEnrollment = false
 	cfg.NonceLifetime = 1 * time.Second
-	verifier := NewVerifier(cfg, aikStore)
+	verifier := NewVerifier(cfg, aikVerifier)
 
 	// default policy that allows any values
 	if err := verifier.AddPolicy(DefaultPolicy()); err != nil {
 		t.Fatalf("AddPolicy(DefaultPolicy) failed: %v", err)
-	}
-	if err := verifier.SetActivePolicy("default"); err != nil {
-		t.Fatalf("SetActivePolicy(default) failed: %v", err)
 	}
 
 	return verifier
@@ -399,8 +356,8 @@ func TestIntegration_FullAttestationFlow_TOFU(t *testing.T) {
 	t.Log("INTEGRATION TEST: Full attestation flow with TOFU")
 	t.Log("Simulates first-time client attestation")
 
-	aikStore := newCertStore(t)
-	verifier := createTestVerifier(t, aikStore)
+	aikVerifier := newCertVerifier(t)
+	verifier := createTestVerifier(t, aikVerifier)
 
 	clientID := "test-client-001"
 
@@ -408,14 +365,14 @@ func TestIntegration_FullAttestationFlow_TOFU(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to generate challenge: %v", err)
 	}
-	t.Logf("✓ Challenge generated with nonce: %x...", challenge.Nonce[:8])
+	t.Logf("Challenge generated with nonce: %x...", challenge.Nonce[:8])
 
 	pcr14 := fixturePCR14()
 
 	reportData := createValidReport(t, clientID, challenge.Nonce, pcr14)
-	t.Logf("✓ Report created (%d bytes)", len(reportData))
+	t.Logf("Report created (%d bytes)", len(reportData))
 
-	result, err := verifier.VerifyReport(clientID, reportData)
+	result, err := verifier.VerifyReportFrom(clientID, "", reportData)
 	if err != nil {
 		t.Fatalf("Verification failed: %v", err)
 	}
@@ -424,15 +381,15 @@ func TestIntegration_FullAttestationFlow_TOFU(t *testing.T) {
 		t.Errorf("Expected VerifyOK, got result code %d", result.Result)
 	}
 
-	t.Log("✓ Full attestation flow completed successfully")
+	t.Log("Full attestation flow completed successfully")
 }
 
 func TestIntegration_SubsequentAttestation(t *testing.T) {
 	t.Log("INTEGRATION TEST: Subsequent attestation with registered AIK")
 
-	aikStore := newCertStore(t)
+	aikVerifier := newCertVerifier(t)
 
-	verifier := createTestVerifier(t, aikStore)
+	verifier := createTestVerifier(t, aikVerifier)
 
 	clientID := "test-client"
 
@@ -440,29 +397,29 @@ func TestIntegration_SubsequentAttestation(t *testing.T) {
 	challenge1, _ := verifier.GenerateChallenge(clientID)
 	pcr14 := fixturePCR14()
 	report1 := createValidReport(t, clientID, challenge1.Nonce, pcr14)
-	result1, err := verifier.VerifyReport(clientID, report1)
+	result1, err := verifier.VerifyReportFrom(clientID, "", report1)
 	if err != nil || result1.Result != types.VerifyOK {
 		t.Fatalf("First attestation failed: %v (result=%d)", err, result1.Result)
 	}
-	t.Log("✓ First attestation established baseline")
+	t.Log("First attestation established baseline")
 
 	// should match baseline
 	challenge2, _ := verifier.GenerateChallenge(clientID)
 	report2 := createValidReport(t, clientID, challenge2.Nonce, pcr14)
-	result2, err := verifier.VerifyReport(clientID, report2)
+	result2, err := verifier.VerifyReportFrom(clientID, "", report2)
 	if err != nil || result2.Result != types.VerifyOK {
 		t.Fatalf("Second attestation failed: %v (result=%d)", err, result2.Result)
 	}
-	t.Log("✓ Subsequent attestation matched baseline")
+	t.Log("Subsequent attestation matched baseline")
 }
 
 func TestIntegration_PCR14BaselineViolation(t *testing.T) {
 	t.Log("INTEGRATION TEST: PCR14 baseline violation detection")
 	t.Log("CRITICAL SECURITY TEST: Detects agent tampering")
 
-	aikStore := newCertStore(t)
+	aikVerifier := newCertVerifier(t)
 
-	verifier := createTestVerifier(t, aikStore)
+	verifier := createTestVerifier(t, aikVerifier)
 
 	clientID := "compromised-client"
 
@@ -470,11 +427,11 @@ func TestIntegration_PCR14BaselineViolation(t *testing.T) {
 	challenge1, _ := verifier.GenerateChallenge(clientID)
 	originalPCR14 := fixturePCR14()
 	report1 := createValidReport(t, clientID, challenge1.Nonce, originalPCR14)
-	result1, _ := verifier.VerifyReport(clientID, report1)
+	result1, _ := verifier.VerifyReportFrom(clientID, "", report1)
 	if result1.Result != types.VerifyOK {
 		t.Fatalf("Baseline establishment failed")
 	}
-	t.Logf("✓ Baseline established: PCR14 = %x...", originalPCR14[:8])
+	t.Logf("Baseline established: PCR14 = %x...", originalPCR14[:8])
 
 	// MODIFIED PCR14
 	challenge2, _ := verifier.GenerateChallenge(clientID)
@@ -483,7 +440,7 @@ func TestIntegration_PCR14BaselineViolation(t *testing.T) {
 	tamperedPCR14[0] ^= 0xFF // flip first byte - TAMPERING!
 
 	report2 := createValidReport(t, clientID, challenge2.Nonce, tamperedPCR14)
-	result2, err := verifier.VerifyReport(clientID, report2)
+	result2, err := verifier.VerifyReportFrom(clientID, "", report2)
 
 	// MUST detect the tampering
 	if result2.Result != types.VerifyIntegrityMismatch {
@@ -500,30 +457,30 @@ func TestIntegration_PCR14BaselineViolation(t *testing.T) {
 		t.Error("Expected error message for PCR14 mismatch")
 	}
 
-	t.Logf("✓ SECURITY: PCR14 tampering correctly detected: %v", err)
+	t.Logf("SECURITY: PCR14 tampering correctly detected: %v", err)
 }
 
 func TestIntegration_NonceReplayAttack(t *testing.T) {
 	t.Log("INTEGRATION TEST: Nonce replay attack detection")
 	t.Log("CRITICAL SECURITY TEST: Prevents attestation replay")
 
-	aikStore := newCertStore(t)
+	aikVerifier := newCertVerifier(t)
 
-	verifier := createTestVerifier(t, aikStore)
+	verifier := createTestVerifier(t, aikVerifier)
 	clientID := "replay-victim"
 	challenge, _ := verifier.GenerateChallenge(clientID)
 	pcr14 := fixturePCR14()
 	reportData := createValidReport(t, clientID, challenge.Nonce, pcr14)
 
 	// should succeed
-	result1, err := verifier.VerifyReport(clientID, reportData)
+	result1, err := verifier.VerifyReportFrom(clientID, "", reportData)
 	if err != nil || result1.Result != types.VerifyOK {
 		t.Fatalf("First submission failed: %v", err)
 	}
-	t.Log("✓ First submission accepted")
+	t.Log("First submission accepted")
 
 	// REPLAY ATTEMPT - same report again
-	result2, err := verifier.VerifyReport(clientID, reportData)
+	result2, err := verifier.VerifyReportFrom(clientID, "", reportData)
 
 	if result2.Result != types.VerifyNonceFail {
 		t.Fatalf("SECURITY FAILURE: Replay attack NOT detected!\n"+
@@ -532,14 +489,14 @@ func TestIntegration_NonceReplayAttack(t *testing.T) {
 			types.VerifyNonceFail, result2.Result)
 	}
 
-	t.Logf("✓ SECURITY: Replay attack correctly blocked: %v", err)
+	t.Logf("SECURITY: Replay attack correctly blocked: %v", err)
 }
 
 func TestIntegration_InvalidSignature(t *testing.T) {
 	t.Log("INTEGRATION TEST: Invalid signature rejection")
 
-	aikStore := newCertStore(t)
-	verifier := createTestVerifier(t, aikStore)
+	aikVerifier := newCertVerifier(t)
+	verifier := createTestVerifier(t, aikVerifier)
 
 	clientID := "wrong-key-client"
 
@@ -552,7 +509,7 @@ func TestIntegration_InvalidSignature(t *testing.T) {
 	reportData[sigOffset] ^= 0xFF
 	reportData[sigOffset+1] ^= 0xFF
 
-	result, err := verifier.VerifyReport(clientID, reportData)
+	result, err := verifier.VerifyReportFrom(clientID, "", reportData)
 
 	if result.Result != types.VerifySigFail {
 		t.Fatalf("SECURITY FAILURE: Invalid signature NOT detected!\n"+
@@ -561,14 +518,14 @@ func TestIntegration_InvalidSignature(t *testing.T) {
 			types.VerifySigFail, result.Result)
 	}
 
-	t.Logf("✓ SECURITY: Invalid signature correctly rejected: %v", err)
+	t.Logf("SECURITY: Invalid signature correctly rejected: %v", err)
 }
 
 func TestIntegration_ConcurrentClients(t *testing.T) {
 	t.Log("INTEGRATION TEST: Concurrent client attestations")
 
-	aikStore := newCertStore(t)
-	verifier := createTestVerifier(t, aikStore)
+	aikVerifier := newCertVerifier(t)
+	verifier := createTestVerifier(t, aikVerifier)
 
 	// generate keys for multiple clients
 	numClients := 10
@@ -597,7 +554,7 @@ func TestIntegration_ConcurrentClients(t *testing.T) {
 
 			reportData := createValidReportWithKey(clientID, challenge.Nonce, pcr14, clientKeys[clientNum])
 
-			result, err := verifier.VerifyReport(clientID, reportData)
+			result, err := verifier.VerifyReportFrom(clientID, "", reportData)
 			if err != nil || result.Result != types.VerifyOK {
 				errors <- fmt.Errorf("client %d: verification failed: %v (result=%d)",
 					clientNum, err, result.Result)
@@ -626,14 +583,14 @@ func TestIntegration_ConcurrentClients(t *testing.T) {
 		t.Errorf("Only %d/%d clients succeeded", successCount, numClients)
 	}
 
-	t.Logf("✓ All %d concurrent attestations completed successfully", numClients)
+	t.Logf("All %d concurrent attestations completed successfully", numClients)
 }
 
 func TestIntegration_ConcurrentFirstAttestationSameClient(t *testing.T) {
 	t.Log("INTEGRATION TEST: Concurrent first attestation (same hardware)")
 
-	aikStore := newCertStore(t)
-	verifier := createTestVerifier(t, aikStore)
+	aikVerifier := newCertVerifier(t)
+	verifier := createTestVerifier(t, aikVerifier)
 
 	// both goroutines represent the same hardware identity
 	hardwareLabel := "same-hardware-client"
@@ -656,7 +613,7 @@ func TestIntegration_ConcurrentFirstAttestationSameClient(t *testing.T) {
 			pcr14 := fixturePCR14()
 
 			reportData := createValidReportWithKey(hardwareLabel, challenge.Nonce, pcr14, key)
-			result, err := verifier.VerifyReport(challengeID, reportData)
+			result, err := verifier.VerifyReportFrom(challengeID, "", reportData)
 			if err != nil || result.Result != types.VerifyOK {
 				errs <- fmt.Errorf("verify failed: %v (result=%d)", err, result.Result)
 				done <- false
@@ -685,10 +642,9 @@ func TestIntegration_ConcurrentFirstAttestationSameClient(t *testing.T) {
 
 // helper for concurrent test
 func createValidReportWithKey(clientID string, nonce [32]byte, pcr14 [32]byte, key *rsa.PrivateKey) []byte {
-	hwID := sha256.Sum256([]byte(clientID))
-	// fixed struct plus the two variable-section length prefixes;
+	// fixed struct plus the event log length prefix;
 	// mandatory ESRT section is appended at the end
-	buf := make([]byte, types.FixedReportSize+8)
+	buf := make([]byte, types.FixedReportSize+4)
 	offset := 0
 
 	// Header
@@ -726,7 +682,6 @@ func createValidReportWithKey(clientID string, nonce [32]byte, pcr14 [32]byte, k
 
 	bindingReport := &types.AttestationReport{}
 	bindingReport.Header.Flags = productionFlags
-	copy(bindingReport.TPM.HardwareID[:], hwID[:])
 	for i := 0; i < types.HashSize; i++ {
 		bindingReport.System.KernelHash[i] = byte(0xAA ^ i)
 		bindingReport.System.AgentHash[i] = byte(0xBB ^ i)
@@ -736,7 +691,8 @@ func createValidReportWithKey(clientID string, nonce [32]byte, pcr14 [32]byte, k
 	bindingReport.System.IOMMU.UnitCount = 2
 	copy(bindingReport.System.IOMMU.CmdlineParam[:], []byte("intel_iommu=on"))
 	bindingNonce := ComputeAttestationBindingNonce(nonce, bindingReport)
-	attestData := createTPMSAttestWithNonce(bindingNonce[:], pcrDigest)
+	attestData := createTPMSAttestWithNonce(bindingNonce[:],
+		pcrDigest, productionPCRMask)
 	hash := sha256.Sum256(attestData)
 	signature, _ := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, hash[:])
 
@@ -765,15 +721,6 @@ func createValidReportWithKey(clientID string, nonce [32]byte, pcr14 [32]byte, k
 
 	copy(buf[offset:], nonce[:])
 	offset += types.NonceSize
-	copy(buf[offset:offset+types.HardwareIDSize], hwID[:])
-	offset += types.HardwareIDSize
-	// aik_generation
-	binary.LittleEndian.PutUint64(buf[offset:], 1)
-	offset += 8
-	// prev_aik_public (empty)
-	offset += types.MaxAIKPubSize
-	binary.LittleEndian.PutUint16(buf[offset:], 0)
-	offset += 2
 	binary.LittleEndian.PutUint16(buf[offset:], types.TPMAlgRSASSA)
 	offset += 2
 	binary.LittleEndian.PutUint16(buf[offset:], types.TPMAlgSHA256)
@@ -802,20 +749,6 @@ func createValidReportWithKey(clientID string, nonce [32]byte, pcr14 [32]byte, k
 	copy(buf[offset:offset+types.CmdlineParamMax], []byte("intel_iommu=on"))
 	offset += types.CmdlineParamMax
 
-	// BPF
-	binary.LittleEndian.PutUint32(buf[offset:], 1)
-	offset += 4
-	binary.LittleEndian.PutUint32(buf[offset:], 1)
-	offset += 4
-	binary.LittleEndian.PutUint64(buf[offset:], uint64(time.Now().Unix()))
-	offset += 8
-	binary.LittleEndian.PutUint64(buf[offset:], uint64(time.Now().Unix()))
-	offset += 8
-
-	// bpf event_count = 0
-	binary.LittleEndian.PutUint32(buf[offset:], 0)
-	offset += 4
-
 	eventLog := uefiEventLog()
 	binary.LittleEndian.PutUint32(buf[offset:], uint32(len(eventLog)))
 	buf = append(buf, eventLog...)
@@ -823,7 +756,7 @@ func createValidReportWithKey(clientID string, nonce [32]byte, pcr14 [32]byte, k
 	// mandatory trailing ESRT section
 	// all-zero means present == false,
 	// which is what a platform with no ESRT System Firmware entry reports
-	buf = append(buf, make([]byte, types.ESRTWireSize)...)
+	buf = append(buf, make([]byte, types.ESRTWireSize+types.MokListSizeLen)...)
 	binary.LittleEndian.PutUint32(buf[8:12], uint32(len(buf)))
 
 	return buf
@@ -832,8 +765,8 @@ func createValidReportWithKey(clientID string, nonce [32]byte, pcr14 [32]byte, k
 func TestIntegration_ChallengePCRMask(t *testing.T) {
 	t.Log("TEST: Challenge contains correct PCR mask")
 
-	aikStore := newCertStore(t)
-	verifier := createTestVerifier(t, aikStore)
+	aikVerifier := newCertVerifier(t)
+	verifier := createTestVerifier(t, aikVerifier)
 
 	challenge, err := verifier.GenerateChallenge("pcr-test-client")
 	if err != nil {
@@ -847,7 +780,7 @@ func TestIntegration_ChallengePCRMask(t *testing.T) {
 		t.Errorf("PCR mask: got 0x%08X, want 0x%08X", challenge.PCRMask, expectedMask)
 	}
 
-	t.Logf("✓ Challenge PCR mask correct: 0x%08X (PCR 0,1,7,9,14)", challenge.PCRMask)
+	t.Logf("Challenge PCR mask correct: 0x%08X (PCR 0,1,7,9,14)", challenge.PCRMask)
 }
 
 // TestVerify_RejectsMissingBootPCRs asserts that the verifier refuses any attestation
@@ -856,17 +789,14 @@ func TestIntegration_ChallengePCRMask(t *testing.T) {
 // is rejected with VerifyPCRFail before the BootBaselineStorer pin is consulted.
 // There is no configuration that accepts such report.
 func TestVerify_RejectsMissingBootPCRs(t *testing.T) {
-	aikStore := newCertStore(t)
+	aikVerifier := newCertVerifier(t)
 
 	cfg := DefaultConfig()
 	cfg.NonceLifetime = 1 * time.Second
 
-	verifier := NewVerifier(cfg, aikStore)
+	verifier := NewVerifier(cfg, aikVerifier)
 	if err := verifier.AddPolicy(DefaultPolicy()); err != nil {
 		t.Fatalf("AddPolicy(DefaultPolicy): %v", err)
-	}
-	if err := verifier.SetActivePolicy("default"); err != nil {
-		t.Fatalf("SetActivePolicy(default): %v", err)
 	}
 
 	clientID := "boot-pcr-reject"
@@ -878,7 +808,7 @@ func TestVerify_RejectsMissingBootPCRs(t *testing.T) {
 	pcr14 := fixturePCR14()
 	reportData := createValidReportWithMask(t, clientID, challenge.Nonce, pcr14, legacyPCRMask)
 
-	result, err := verifier.VerifyReport(clientID, reportData)
+	result, err := verifier.VerifyReportFrom(clientID, "", reportData)
 	if err == nil {
 		t.Fatal("expected rejection: pcr_mask 0x4003 omits PCR 0/1/7")
 	}
@@ -907,7 +837,7 @@ func TestVerify_RejectsMissingBootCommitment(t *testing.T) {
 func assertFlagRejected(t *testing.T, clientID string, flags uint32, wantMsg string) {
 	t.Helper()
 
-	verifier := createTestVerifier(t, newCertStore(t))
+	verifier := createTestVerifier(t, newCertVerifier(t))
 
 	challenge, err := verifier.GenerateChallenge(clientID)
 	if err != nil {
@@ -917,7 +847,7 @@ func assertFlagRejected(t *testing.T, clientID string, flags uint32, wantMsg str
 	reportData := createValidReportWithFlags(t, clientID, challenge.Nonce,
 		fixturePCR14(), productionPCRMask, flags)
 
-	result, err := verifier.VerifyReport(clientID, reportData)
+	result, err := verifier.VerifyReportFrom(clientID, "", reportData)
 	if err == nil {
 		t.Fatalf("expected rejection: report flags 0x%08x omit %s", flags, wantMsg)
 	}
@@ -935,7 +865,7 @@ func assertFlagRejected(t *testing.T, clientID string, flags uint32, wantMsg str
 // measurement below it -- the PCR 0/1/7 pin, the Secure Boot state, PCR 14
 // baseline -- would be unauthenticated
 func TestVerify_RejectsNonUEFIBoot(t *testing.T) {
-	verifier := createTestVerifier(t, newCertStore(t))
+	verifier := createTestVerifier(t, newCertVerifier(t))
 
 	clientID := "bios-host"
 	challenge, err := verifier.GenerateChallenge(clientID)
@@ -946,7 +876,7 @@ func TestVerify_RejectsNonUEFIBoot(t *testing.T) {
 	reportData := createValidReport(t, clientID, challenge.Nonce, fixturePCR14())
 	reportData = stripEventLogEntries(t, reportData)
 
-	result, err := verifier.VerifyReport(clientID, reportData)
+	result, err := verifier.VerifyReportFrom(clientID, "", reportData)
 	if err == nil {
 		t.Fatal("expected rejection: event log carries no UEFI evidence")
 	}
@@ -966,16 +896,7 @@ func stripEventLogEntries(t *testing.T, reportData []byte) []byte {
 
 	bare := buildTestEventLog(nil)
 
-	// Walk to the length field:
-	// the BPF event array before it is variable, and the wire may carry
-	// mandatory section after the log, so neither end is fixed distance
-	// from it
 	off := types.FixedReportSize
-	if len(reportData) < off+4 {
-		t.Fatalf("report of %d bytes stops before event_count", len(reportData))
-	}
-	eventCount := binary.LittleEndian.Uint32(reportData[off : off+4])
-	off += 4 + int(eventCount)*types.ExecEventSize
 	if len(reportData) < off+4 {
 		t.Fatalf("report of %d bytes stops before event_log_size", len(reportData))
 	}
@@ -1002,7 +923,19 @@ func TestVerify_BootEnrollmentGateRefusesTOFUFirstUse(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.NonceLifetime = 1 * time.Second
 
-	result, err := attestUnderConfig(t, cfg, "boot-enrollment-refused")
+	verifier := NewVerifier(cfg, newCertVerifier(t))
+	if err := verifier.AddPolicy(DefaultPolicy()); err != nil {
+		t.Fatalf("AddPolicy(DefaultPolicy): %v", err)
+	}
+	challenge, err := verifier.GenerateChallenge("boot-enrollment-refused")
+	if err != nil {
+		t.Fatalf("GenerateChallenge: %v", err)
+	}
+	reportData := createValidReport(t, "boot-enrollment-refused",
+		challenge.Nonce, fixturePCR14())
+
+	result, err := verifier.VerifyReportFrom("boot-enrollment-refused", "",
+		reportData)
 	if err == nil {
 		t.Fatal("expected rejection: boot baseline not enrolled")
 	}
@@ -1014,6 +947,14 @@ func TestVerify_BootEnrollmentGateRefusesTOFUFirstUse(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "boot baseline not enrolled") {
 		t.Fatalf("expected the enrollment-gate error, got: %v", err)
+	}
+	counts := verifier.metrics.Rejections.Values()
+	refused := types.VerifyResultString(types.VerifyPolicyRequirement)
+	if got := counts[refused]; got != 1 {
+		t.Fatalf("policy_requirement rejections = %d, want 1", got)
+	}
+	if got := counts["baseline_error"]; got != 0 {
+		t.Fatalf("baseline_error rejections = %d, want 0", got)
 	}
 }
 
@@ -1037,12 +978,9 @@ func TestVerify_BootEnrollmentGateOptOutAllowsTOFU(t *testing.T) {
 func attestUnderConfig(t *testing.T, cfg VerifierConfig, clientID string) (*types.VerifyResult, error) {
 	t.Helper()
 
-	verifier := NewVerifier(cfg, newCertStore(t))
+	verifier := NewVerifier(cfg, newCertVerifier(t))
 	if err := verifier.AddPolicy(DefaultPolicy()); err != nil {
 		t.Fatalf("AddPolicy(DefaultPolicy): %v", err)
-	}
-	if err := verifier.SetActivePolicy("default"); err != nil {
-		t.Fatalf("SetActivePolicy(default): %v", err)
 	}
 
 	challenge, err := verifier.GenerateChallenge(clientID)
@@ -1051,26 +989,25 @@ func attestUnderConfig(t *testing.T, cfg VerifierConfig, clientID string) (*type
 	}
 
 	reportData := createValidReport(t, clientID, challenge.Nonce, fixturePCR14())
-	return verifier.VerifyReport(clientID, reportData)
+	return verifier.VerifyReportFrom(clientID, "", reportData)
 }
 
 // Client whose PCR14 baseline is on record must be visible through ClientInfo
 // even when the nonce store holds no history for it:
 // the monotonic counter starts at zero after a verifier restart with the
-// in-memory nonce backend, and the Privacy CA flow records nothing in the AIK store
-// (the certificate presented per attestation is the trust anchor).
+// in-memory nonce backend.
 // Such client is listed by ListClients but the per-client lookup reported it as not found.
 func TestClientInfo_BaselineOnlyClientIsFound(t *testing.T) {
 	baselines := NewBaselineStore()
 	cfg := DefaultConfig()
 	cfg.BaselineStore = baselines
-	verifier := NewVerifier(cfg, store.NewMemoryStore())
+	verifier := NewVerifier(cfg, nil)
 
 	var pcr14 [types.HashSize]byte
 	pcr14[0] = 0x42
 	baselines.CheckAndUpdate("restart-survivor", pcr14)
 
-	info, found := verifier.ClientInfo("restart-survivor")
+	info, found := clientInfoOf(t, verifier, "restart-survivor")
 	if !found {
 		t.Fatal("client with a stored baseline reported as not found")
 	}
@@ -1085,17 +1022,11 @@ func TestClientInfo_BaselineOnlyClientIsFound(t *testing.T) {
 // Enrolling or deleting a key with mokutil changes the measured variable,
 // which is what moves the register.
 func mokEventLog(mok []byte) []byte {
-	sbPayload := encodeUEFIVariableData(efiGlobalVariableGUID, "SecureBoot", []byte{0x01})
-	sbDigest := sha256.Sum256(sbPayload)
 	mokDigest := sha256.Sum256(mok)
 
 	return buildTestEventLog([]EventLogEntry{
-		{
-			PCRIndex:  7,
-			EventType: EvEFIVariableDriverConfig,
-			Digests:   map[uint16][]byte{AlgSHA256: sbDigest[:]},
-			EventData: sbPayload,
-		},
+		secureBootEntry([]byte{0x01}),
+		separatorEntry(),
 		{
 			PCRIndex:  14,
 			EventType: EvIPL,
@@ -1126,8 +1057,8 @@ func mokPCR14Baseline(mok []byte) [types.HashSize]byte {
 // agrees with itself -- the only thing that can catch the change is the register
 // the client pinned on the round before.
 func TestVerify_MOKChangeIsRefusedAgainstThePinnedRegister(t *testing.T) {
-	aikStore := newCertStore(t)
-	verifier := createTestVerifier(t, aikStore)
+	aikVerifier := newCertVerifier(t)
+	verifier := createTestVerifier(t, aikVerifier)
 
 	clientID := "mok-client"
 
@@ -1136,7 +1067,7 @@ func TestVerify_MOKChangeIsRefusedAgainstThePinnedRegister(t *testing.T) {
 		t.Fatalf("GenerateChallenge failed: %v", err)
 	}
 	report1 := createValidReport(t, clientID, challenge1.Nonce, fixturePCR14())
-	result1, err := verifier.VerifyReport(clientID, report1)
+	result1, err := verifier.VerifyReportFrom(clientID, "", report1)
 	if err != nil || result1.Result != types.VerifyOK {
 		t.Fatalf("first attestation failed: %v (result=%d)", err, result1.Result)
 	}
@@ -1155,7 +1086,7 @@ func TestVerify_MOKChangeIsRefusedAgainstThePinnedRegister(t *testing.T) {
 	report2 := createValidReportWithEventLog(t, clientID, challenge2.Nonce, moved,
 		productionPCRMask, productionFlags, fixtureAgentHash(), mokEventLog(mok))
 
-	result2, err := verifier.VerifyReport(clientID, report2)
+	result2, err := verifier.VerifyReportFrom(clientID, "", report2)
 	if result2.Result != types.VerifyIntegrityMismatch {
 		t.Fatalf("SECURITY: a MOK change was accepted\n"+
 			"  expected: FAIL_INTEGRITY_MISMATCH (%d)\n"+

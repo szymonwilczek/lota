@@ -45,12 +45,12 @@ func TestRSASSAVerifier_ValidSignature(t *testing.T) {
 		t.Fatalf("Failed to create test signature: %v", err)
 	}
 
-	err = verifier.VerifyQuoteSignature(attestData, signature, &testKeyPair.PublicKey)
+	err = verifier.VerifyQuoteSignature(attestData, signature, &testKeyPair.PublicKey, crypto.SHA256)
 	if err != nil {
 		t.Fatalf("Signature verification failed: %v", err)
 	}
 
-	t.Log("✓ Valid RSASSA signature correctly verified")
+	t.Log("Valid RSASSA signature correctly verified")
 }
 
 func TestRSASSAVerifier_InvalidSignature(t *testing.T) {
@@ -68,12 +68,12 @@ func TestRSASSAVerifier_InvalidSignature(t *testing.T) {
 	// corrupt signature
 	signature[0] ^= 0xFF
 
-	err := verifier.VerifyQuoteSignature(attestData, signature, &testKeyPair.PublicKey)
+	err := verifier.VerifyQuoteSignature(attestData, signature, &testKeyPair.PublicKey, crypto.SHA256)
 	if err == nil {
 		t.Fatal("SECURITY VIOLATION: Invalid signature was accepted!")
 	}
 
-	t.Logf("✓ Correctly rejected corrupted signature: %v", err)
+	t.Logf("Correctly rejected corrupted signature: %v", err)
 }
 
 func TestRSASSAVerifier_WrongKey(t *testing.T) {
@@ -92,12 +92,12 @@ func TestRSASSAVerifier_WrongKey(t *testing.T) {
 	signature, _ := rsa.SignPKCS1v15(rand.Reader, testKeyPair, crypto.SHA256, hash[:])
 
 	// verify with wrong key
-	err := verifier.VerifyQuoteSignature(attestData, signature, &wrongKey.PublicKey)
+	err := verifier.VerifyQuoteSignature(attestData, signature, &wrongKey.PublicKey, crypto.SHA256)
 	if err == nil {
 		t.Fatal("SECURITY VIOLATION: Signature verified with wrong key!")
 	}
 
-	t.Logf("✓ Correctly rejected signature from wrong AIK: %v", err)
+	t.Logf("Correctly rejected signature from wrong AIK: %v", err)
 }
 
 func TestRSASSAVerifier_ModifiedAttestData(t *testing.T) {
@@ -115,12 +115,12 @@ func TestRSASSAVerifier_ModifiedAttestData(t *testing.T) {
 	// modify the attestation data
 	modifiedData := []byte("MODIFIED attestation data")
 
-	err := verifier.VerifyQuoteSignature(modifiedData, signature, &testKeyPair.PublicKey)
+	err := verifier.VerifyQuoteSignature(modifiedData, signature, &testKeyPair.PublicKey, crypto.SHA256)
 	if err == nil {
 		t.Fatal("SECURITY VIOLATION: Modified data accepted with original signature!")
 	}
 
-	t.Logf("✓ Correctly detected data modification: %v", err)
+	t.Logf("Correctly detected data modification: %v", err)
 }
 
 func TestRSASSAVerifier_NilKey(t *testing.T) {
@@ -128,12 +128,12 @@ func TestRSASSAVerifier_NilKey(t *testing.T) {
 
 	verifier := NewRSASSAVerifier()
 
-	err := verifier.VerifyQuoteSignature([]byte("data"), []byte("sig"), nil)
+	err := verifier.VerifyQuoteSignature([]byte("data"), []byte("sig"), nil, crypto.SHA256)
 	if err == nil {
 		t.Error("Expected error for nil key")
 	}
 
-	t.Logf("✓ Correctly handled nil key: %v", err)
+	t.Logf("Correctly handled nil key: %v", err)
 }
 
 func TestRSAPSSVerifier_ValidSignature(t *testing.T) {
@@ -156,12 +156,12 @@ func TestRSAPSSVerifier_ValidSignature(t *testing.T) {
 	}
 
 	// verify
-	err = verifier.VerifyQuoteSignature(attestData, signature, &testKeyPair.PublicKey)
+	err = verifier.VerifyQuoteSignature(attestData, signature, &testKeyPair.PublicKey, crypto.SHA256)
 	if err != nil {
 		t.Fatalf("PSS signature verification failed: %v", err)
 	}
 
-	t.Log("✓ Valid RSASSA-PSS signature correctly verified")
+	t.Log("Valid RSASSA-PSS signature correctly verified")
 }
 
 func TestRSAPSSVerifier_InvalidSignature(t *testing.T) {
@@ -177,12 +177,12 @@ func TestRSAPSSVerifier_InvalidSignature(t *testing.T) {
 	// corrupt signature
 	signature[len(signature)-1] ^= 0xFF
 
-	err := verifier.VerifyQuoteSignature(attestData, signature, &testKeyPair.PublicKey)
+	err := verifier.VerifyQuoteSignature(attestData, signature, &testKeyPair.PublicKey, crypto.SHA256)
 	if err == nil {
 		t.Fatal("SECURITY: Invalid PSS signature was accepted!")
 	}
 
-	t.Logf("✓ Correctly rejected corrupted PSS signature")
+	t.Logf("Correctly rejected corrupted PSS signature")
 }
 
 func TestVerifyReportSignature_ValidReport(t *testing.T) {
@@ -207,7 +207,7 @@ func TestVerifyReportSignature_ValidReport(t *testing.T) {
 		t.Fatalf("Report signature verification failed: %v", err)
 	}
 
-	t.Log("✓ Report signature correctly verified")
+	t.Log("Report signature correctly verified")
 }
 
 func TestVerifyReportSignature_NoSignature(t *testing.T) {
@@ -221,7 +221,7 @@ func TestVerifyReportSignature_NoSignature(t *testing.T) {
 		t.Fatal("SECURITY: Report without signature was accepted!")
 	}
 
-	t.Logf("✓ Correctly rejected unsigned report: %v", err)
+	t.Logf("Correctly rejected unsigned report: %v", err)
 }
 
 func TestVerifyReportSignature_NoAttestData(t *testing.T) {
@@ -236,7 +236,7 @@ func TestVerifyReportSignature_NoAttestData(t *testing.T) {
 		t.Fatal("SECURITY: Report without attest data was accepted!")
 	}
 
-	t.Logf("✓ Correctly rejected report without attest data: %v", err)
+	t.Logf("Correctly rejected report without attest data: %v", err)
 }
 
 func TestVerifyReportSignature_PSSSignature(t *testing.T) {
@@ -263,7 +263,7 @@ func TestVerifyReportSignature_PSSSignature(t *testing.T) {
 		t.Fatalf("PSS report signature verification failed: %v", err)
 	}
 
-	t.Log("✓ Report with PSS signature correctly verified")
+	t.Log("Report with PSS signature correctly verified")
 }
 
 func TestVerifyReportSignature_SHA384FromQuoteSigMetadata(t *testing.T) {
@@ -289,7 +289,7 @@ func TestVerifyReportSignature_SHA384FromQuoteSigMetadata(t *testing.T) {
 		t.Fatalf("SHA-384 report signature verification failed: %v", err)
 	}
 
-	t.Log("✓ Report with SHA-384 quote-signature metadata correctly verified")
+	t.Log("Report with SHA-384 quote-signature metadata correctly verified")
 }
 
 func TestVerifyReportSignature_SHA512FromQuoteSigMetadata(t *testing.T) {
@@ -315,7 +315,7 @@ func TestVerifyReportSignature_SHA512FromQuoteSigMetadata(t *testing.T) {
 		t.Fatalf("SHA-512 report signature verification failed: %v", err)
 	}
 
-	t.Log("✓ Report with SHA-512 quote-signature metadata correctly verified")
+	t.Log("Report with SHA-512 quote-signature metadata correctly verified")
 }
 
 func TestVerifyReportSignature_PCRHashAlgMismatchStillVerifies(t *testing.T) {
@@ -411,33 +411,7 @@ func TestParseRSAPublicKey_RejectsSmallKey(t *testing.T) {
 		t.Fatal("SECURITY: 1024-bit RSA key was accepted!")
 	}
 
-	t.Logf("✓ Correctly rejected small key: %v", err)
-}
-
-func TestAIKFingerprint(t *testing.T) {
-	t.Log("TEST: AIK fingerprint generation")
-
-	fp := AIKFingerprint(&testKeyPair.PublicKey)
-
-	// fingerprint should be 64 hex chars (256 bits = 32 bytes)
-	if len(fp) != 64 {
-		t.Errorf("Fingerprint length: got %d, want 64", len(fp))
-	}
-
-	// same key should produce same fingerprint
-	fp2 := AIKFingerprint(&testKeyPair.PublicKey)
-	if fp != fp2 {
-		t.Error("Same key produced different fingerprints!")
-	}
-
-	// different key should produce different fingerprint
-	otherKey, _ := rsa.GenerateKey(rand.Reader, 2048)
-	fp3 := AIKFingerprint(&otherKey.PublicKey)
-	if fp == fp3 {
-		t.Error("Different keys produced same fingerprint!")
-	}
-
-	t.Logf("✓ AIK fingerprint: %s", fp)
+	t.Logf("Correctly rejected small key: %v", err)
 }
 
 func BenchmarkRSASSAVerify(b *testing.B) {
@@ -450,7 +424,7 @@ func BenchmarkRSASSAVerify(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		verifier.VerifyQuoteSignature(attestData, signature, &testKeyPair.PublicKey)
+		verifier.VerifyQuoteSignature(attestData, signature, &testKeyPair.PublicKey, crypto.SHA256)
 	}
 }
 
@@ -467,7 +441,7 @@ func BenchmarkRSASSAVerifyParallel(b *testing.B) {
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			verifier.VerifyQuoteSignature(attestData, signature, &testKeyPair.PublicKey)
+			verifier.VerifyQuoteSignature(attestData, signature, &testKeyPair.PublicKey, crypto.SHA256)
 		}
 	})
 }
@@ -483,6 +457,6 @@ func BenchmarkRSAPSSVerify(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		verifier.VerifyQuoteSignature(attestData, signature, &testKeyPair.PublicKey)
+		verifier.VerifyQuoteSignature(attestData, signature, &testKeyPair.PublicKey, crypto.SHA256)
 	}
 }

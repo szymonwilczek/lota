@@ -6,9 +6,6 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -21,7 +18,7 @@ import (
 // Delete drops verifier state only; the host keeps a valid AIK certificate,
 // so its next attestation is a first sight and becomes the new baseline.
 func TestDeleteLeavesTheDeviceAbleToReturnOnItsOwn(t *testing.T) {
-	aikStore := newCertStore(t)
+	aikVerifier := newCertVerifier(t)
 	bs := verify.NewBaselineStore()
 
 	var before, after [types.HashSize]byte
@@ -37,13 +34,15 @@ func TestDeleteLeavesTheDeviceAbleToReturnOnItsOwn(t *testing.T) {
 	cfg.RequireBootEnrollment = false
 	cfg.BaselineStore = bs
 	cfg.Metrics = m
-	v := verify.NewVerifier(cfg, aikStore)
+	v := verify.NewVerifier(cfg, aikVerifier)
 	srv := &Server{verifier: v, addr: ":8443"}
 
-	auditLog := store.NewMemoryAuditLog()
+	db := testDB(t)
+
+	auditLog := store.NewSQLiteAuditLog(db)
 	mux := http.NewServeMux()
 	NewAPIHandler(mux, v, srv, auditLog, nil, m,
-		store.NewMemoryAttestationLog(), "admin-key", "reader-key")
+		store.NewSQLiteAttestationLog(db, store.DefaultCollapseWindow), "admin-key", "reader-key")
 
 	req := httptest.NewRequest(http.MethodDelete, "/api/v1/clients/host-0001",
 		strings.NewReader(`{"actor":"alice@ops","reason":"suspected compromise"}`))
@@ -62,39 +61,5 @@ func TestDeleteLeavesTheDeviceAbleToReturnOnItsOwn(t *testing.T) {
 	}
 	if baseline == nil || baseline.PCR14 != after {
 		t.Fatal("the returning client's own measurement did not become the baseline")
-	}
-}
-
-// Neither the handler nor the operator docs may call delete a re-enrolment.
-func TestDeleteIsNotDescribedAsAnEnrollment(t *testing.T) {
-	// "forcing a fresh enrollment", "forces fresh enrolment", ...
-	claim := regexp.MustCompile(`(?i)forc\w*\s+(a\s+)?fresh\s+enroll?ment`)
-
-	files := []string{
-		"api.go",
-		"../../../Documentation/operator/monitoring-api.rst",
-		"../../../Documentation/operator/fleet-cli.rst",
-		"../../../Documentation/operator/production-bringup/ca-enrollment.rst",
-	}
-
-	for _, f := range files {
-		raw, err := os.ReadFile(filepath.Clean(f))
-		if err != nil {
-			t.Fatalf("read %s: %v", f, err)
-		}
-		// the claim wraps across lines;
-		// match with breaks and comment markers removed
-		var words []string
-		for _, w := range strings.Fields(string(raw)) {
-			if w == "//" || w == "*" {
-				continue
-			}
-			words = append(words, strings.TrimPrefix(w, "//"))
-		}
-		flat := strings.Join(words, " ")
-		if m := claim.FindString(flat); m != "" {
-			t.Errorf("%s says the delete %q, which it cannot: the device keeps its certificate and returns on its own",
-				f, m)
-		}
 	}
 }

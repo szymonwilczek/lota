@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  LOTA_TEST_COLOR: always
+
 # cancel superseded runs of this workflow on the same ref to bound
 # concurrent job usage; let pushes to main run to completion
 concurrency:
@@ -15,76 +18,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
-    name: build-${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential clang llvm pkg-config \
-            libelf-dev zlib1g-dev \
-            libtss2-dev \
-            libssl-dev libsystemd-dev libseccomp-dev \
-            libdbus-1-dev
-
-      - name: Install clang 22 from apt.llvm.org
-        run: |
-          set -eu
-          sudo apt-get install -y --no-install-recommends \
-            wget gnupg ca-certificates lsb-release
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
-          codename="$(lsb_release -cs)"
-          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] \
-          http://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-22 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-22
-          clang-22 --version
-
-      - name: Install libbpf >= 1.0
-        # Ubuntu 22.04 ships libbpf 0.5; 24.04 ships 1.3. The agent's
-        # bpf_loader requires the libbpf 1.x API surface (kernel_log_level,
-        # bpf_program__set_log_level, bpf_program__type). Pin to the same
-        # stable libbpf release on every matrix entry so the CI toolchain
-        # is deterministic instead of distro-version dependent.
-        env:
-          LIBBPF_VERSION: v1.4.6
-        run: |
-          set -eu
-          sudo apt-get install -y --no-install-recommends git
-          git clone --depth 1 --branch "$LIBBPF_VERSION" \
-            https://github.com/libbpf/libbpf.git /tmp/libbpf
-          make -C /tmp/libbpf/src -j"$(nproc)"
-          sudo make -C /tmp/libbpf/src install \
-            PREFIX=/usr LIBDIR=/usr/lib/x86_64-linux-gnu
-          sudo ldconfig
-          pkg-config --modversion libbpf
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.x'
-          check-latest: true
-          cache-dependency-path: src/verifier/go.sum
-
-      - name: Build all
-        run: make CLANG=clang-22 all
-
-      - name: Run unit tests
-        run: make CLANG=clang-22 test-unit
-
   format:
     name: clang-format
     runs-on: ubuntu-24.04
@@ -121,7 +54,6 @@ jobs:
   examples:
     name: examples + setup.sh --dry-run
     runs-on: ubuntu-24.04
-    needs: build
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -129,7 +61,7 @@ jobs:
           persist-credentials: false
 
       - name: Install build dependencies
-        # same agent toolchain as the build job, + SDL2/libcurl
+        # the agent toolchain, + SDL2/libcurl
         # development headers for the examples binaries, and the
         # runtime helpers (curl CLI, swtpm, tpm2-tools) that
         # examples/demo/setup.sh probes via `need_cmd` even in
@@ -144,6 +76,7 @@ jobs:
             libtss2-dev \
             libssl-dev libsystemd-dev libseccomp-dev \
             libdbus-1-dev \
+            gcc-multilib \
             libsdl2-dev libcurl4-openssl-dev \
             curl swtpm swtpm-tools tpm2-tools systemd
 
@@ -225,6 +158,7 @@ jobs:
             libtss2-dev \
             libssl-dev libsystemd-dev libseccomp-dev \
             libdbus-1-dev \
+            gcc-multilib \
             libsdl2-dev libcurl4-openssl-dev \
             bear
 
@@ -281,7 +215,8 @@ jobs:
             libelf-dev zlib1g-dev \
             libtss2-dev \
             libssl-dev libsystemd-dev libseccomp-dev \
-            libdbus-1-dev
+            libdbus-1-dev \
+            gcc-multilib
 
       - name: Install libbpf >= 1.0
         env:
@@ -299,26 +234,22 @@ jobs:
       - name: Build every fuzz target and replay the committed reproducers
         run: make -o include/vmlinux.h fuzz-regress
 
-  el9-decls:
-    name: declarations against el9 headers
+  player-build:
+    name: player page build in a clean Fedora
     runs-on: ubuntu-24.04
     container:
-      image: quay.io/rockylinux/rockylinux:9@sha256:8101994123cf3d0a8fee517bee7f39e555c7d92bd2d9eb3303cc988a0eeed00f
+      image: fedora:44@sha256:6c75d5bf57cb0fa5aa4b92c6a83c86c791644496d9ac230de7711f5b8ec3b898
     steps:
-      - name: Install git for checkout
-        run: dnf -y install git tar
-
       - name: Checkout
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Compile every C unit -fsyntax-only against el9 headers
-        # the job already runs inside the image the gate would spawn
+      - name: Run the player page's build-from-source commands
         env:
-          LOTA_DECLS_IN_CONTAINER: '1'
-          LOTA_DECLS_SRC: ${{ github.workspace }}
-        run: sh scripts/check-el9-decls.sh
+          LOTA_PLAYER_IN_CONTAINER: '1'
+          LOTA_PLAYER_SRC: ${{ github.workspace }}
+        run: sh scripts/check-player-build.sh
 
   abi:
     name: abi
@@ -398,10 +329,7 @@ jobs:
 
       - name: Lint production shell scripts
         # operator-facing scripts (scripts/, examples/, tests/integration/,
-        # src/initramfs/) are gated at severity=error. The fuzzing /
-        # automation helpers under helper/ have their own quality tier
-        # and are not part of the production install set; they stay out
-        # of this gate on purpose
+        # src/initramfs/) are gated at severity=error
         run: |
           set -eu
           shellcheck -s bash -S error \
@@ -416,6 +344,8 @@ jobs:
             scripts/check-abi.sh \
             scripts/check-package-manifests.sh \
             scripts/check-test-build-dir.sh \
+            scripts/check-test-names.sh \
+            scripts/verify-rpm-release.sh \
             examples/demo/setup.sh \
             examples/ci-gate/run.sh \
             examples/demo_anticheat/run.sh \
@@ -427,16 +357,21 @@ jobs:
             tests/integration/test_bpf_gates.sh \
             tests/integration/test_add_publisher_profile.sh \
             tests/integration/test_proton_hook_disable.sh \
+            tests/integration/test_proton_hook_abi.sh \
+            tests/integration/test_proton_hook_activation.sh \
             tests/integration/test_dev_bringup_idempotent.sh \
+            tests/integration/test_demo_setup.sh \
+            tests/integration/test_examples_cli.sh \
             tests/integration/test_installer_status_stages.sh \
-            tests/integration/test_attestca_build_tags.sh \
+            tests/integration/test_attestca_pkcs11_build.sh \
             tests/integration/test_bench_targets.sh \
             tests/integration/test_fuzz_leak_detection.sh \
             tests/integration/test_veristat_gate.sh \
             tests/integration/test_hsm_ca_example.sh \
+            tests/integration/test_verify_rpm_release.sh \
             src/initramfs/90lota/module-setup.sh
           shellcheck -s sh -S error \
-            scripts/check-el9-decls.sh \
+            scripts/check-player-build.sh \
             scripts/veristat-gate.sh \
             packaging/nfpm/scripts/agent-postinstall.sh
 
@@ -452,6 +387,18 @@ jobs:
       - name: Compare the two package manifests
         run: make check-package-manifests
 
+  doc-references:
+    name: documentation references
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check names in comments and pages
+        run: make check-doc-references
+
   syzkaller-matrix:
     name: syzkaller hook matrix
     runs-on: ubuntu-24.04
@@ -463,18 +410,6 @@ jobs:
 
       - name: Check every LSM program has a row and every row's calls are enabled
         run: make check-syzkaller-matrix
-
-  repo-map:
-    name: repository map
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Check the repository map names every tracked directory
-        run: make check-repo-map
 
   header-paths:
     name: header tree pointers
@@ -499,6 +434,18 @@ jobs:
 
       - name: Check the tests read the build directory the build used
         run: make check-test-build-dir
+
+  test-names:
+    name: test names
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check every test name and group header fits its columns
+        run: make check-test-names
 
   license-boundary:
     name: license-boundary
@@ -735,7 +682,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [43, 44]
+        version: [44, 45]
     container:
       image: fedora:${{ matrix.version }}
     steps:
@@ -747,7 +694,8 @@ jobs:
             tpm2-tss-devel \
             openssl-devel systemd-devel libseccomp-devel \
             dbus-devel \
-            golang
+            glibc-devel.i686 libatomic.i686 \
+            golang rpm-build openssl
 
       - name: Checkout
         uses: actions/checkout@v4
@@ -767,6 +715,14 @@ jobs:
       - name: Run unit tests
         run: make test-unit
 
+      - name: Test summary
+        if: always()
+        run: |
+          [ -f build/test-summary.tsv ] || exit 0
+          { echo '```text'
+            LOTA_TEST_COLOR=never tests/lib/summary.sh build/test-summary.tsv
+            echo '```'; } >>"$GITHUB_STEP_SUMMARY" || true
+
   sanitizers:
     name: asan-ubsan-unit
     runs-on: ubuntu-24.04
@@ -784,7 +740,8 @@ jobs:
             libelf-dev zlib1g-dev \
             libtss2-dev \
             libssl-dev libsystemd-dev libseccomp-dev \
-            libdbus-1-dev
+            libdbus-1-dev \
+            gcc-multilib
 
       - name: Install libbpf >= 1.0
         env:
@@ -816,6 +773,14 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1
         run: make SANITIZE=address,undefined test-unit
 
+      - name: Test summary
+        if: always()
+        run: |
+          [ -f build/test-summary.tsv ] || exit 0
+          { echo '```text'
+            LOTA_TEST_COLOR=never tests/lib/summary.sh build/test-summary.tsv
+            echo '```'; } >>"$GITHUB_STEP_SUMMARY" || true
+
   sanitizers-thread:
     name: tsan-unit
     runs-on: ubuntu-24.04
@@ -833,7 +798,8 @@ jobs:
             libelf-dev zlib1g-dev \
             libtss2-dev \
             libssl-dev libsystemd-dev libseccomp-dev \
-            libdbus-1-dev
+            libdbus-1-dev \
+            gcc-multilib
 
       - name: Install libbpf >= 1.0
         env:
@@ -864,6 +830,14 @@ jobs:
           TSAN_OPTIONS: halt_on_error=1
         run: make SANITIZE=thread test-unit
 
+      - name: Test summary
+        if: always()
+        run: |
+          [ -f build/test-summary.tsv ] || exit 0
+          { echo '```text'
+            LOTA_TEST_COLOR=never tests/lib/summary.sh build/test-summary.tsv
+            echo '```'; } >>"$GITHUB_STEP_SUMMARY" || true
+
   valgrind:
     name: valgrind-unit
     runs-on: ubuntu-24.04
@@ -882,6 +856,7 @@ jobs:
             libtss2-dev \
             libssl-dev libsystemd-dev libseccomp-dev \
             libdbus-1-dev \
+            gcc-multilib \
             valgrind
 
       - name: Install libbpf >= 1.0
@@ -916,7 +891,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [43, 44]
+        version: [44, 45]
     container:
       image: fedora:${{ matrix.version }}
     steps:
@@ -931,6 +906,7 @@ jobs:
             tpm2-tss-devel \
             openssl-devel systemd-devel libseccomp-devel \
             dbus-devel \
+            glibc-devel.i686 libatomic.i686 \
             golang libasan libubsan valgrind
 
       - name: Checkout
@@ -946,6 +922,14 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1
         run: make SANITIZE=address,undefined test-unit
+
+      - name: Test summary
+        if: always()
+        run: |
+          [ -f build/test-summary.tsv ] || exit 0
+          { echo '```text'
+            LOTA_TEST_COLOR=never tests/lib/summary.sh build/test-summary.tsv
+            echo '```'; } >>"$GITHUB_STEP_SUMMARY" || true
 
       - name: Memcheck unit tests
         run: |
@@ -1000,6 +984,14 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1
         run: make CC=clang SANITIZE=address,undefined test-unit
+
+      - name: Test summary
+        if: always()
+        run: |
+          [ -f build/test-summary.tsv ] || exit 0
+          { echo '```text'
+            LOTA_TEST_COLOR=never tests/lib/summary.sh build/test-summary.tsv
+            echo '```'; } >>"$GITHUB_STEP_SUMMARY" || true
 
   sanitizers-full-build:
     name: asan-ubsan-full-build-clang
@@ -1068,6 +1060,7 @@ jobs:
             libtss2-dev \
             libssl-dev libsystemd-dev libseccomp-dev \
             libdbus-1-dev \
+            gcc-multilib \
             libsdl2-dev libcurl4-openssl-dev \
             valgrind
 

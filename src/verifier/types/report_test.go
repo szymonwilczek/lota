@@ -18,9 +18,9 @@ import (
 // Test report matching C struct layout
 // IMPORTANT: Any misalignment causes verification failures
 func createTestReportBytes() []byte {
-	// fixed struct plus the two variable-section length prefixes;
+	// fixed struct plus the event log length prefix;
 	// mandatory ESRT section is appended at the end
-	buf := make([]byte, FixedReportSize+8)
+	buf := make([]byte, FixedReportSize+4)
 	offset := 0
 
 	// Header (32 bytes)
@@ -30,7 +30,8 @@ func createTestReportBytes() []byte {
 	offset += 4
 	binary.LittleEndian.PutUint32(buf[offset:], MinReportSize) // report_size
 	offset += 4
-	binary.LittleEndian.PutUint32(buf[offset:], FlagTPMQuoteOK|FlagModuleSig) // flags
+	binary.LittleEndian.PutUint32(buf[offset:],
+		FlagBPFActive|FlagModuleSig) // flags
 	offset += 4
 
 	// TPM Evidence (2860 bytes)
@@ -73,19 +74,6 @@ func createTestReportBytes() []byte {
 		buf[offset+i] = byte(0xAA ^ i)
 	}
 	offset += NonceSize
-	// hardware_id (32 bytes) - SHA-256 of EK public key
-	for i := 0; i < HardwareIDSize; i++ {
-		buf[offset+i] = byte(0xDD ^ i)
-	}
-	offset += HardwareIDSize
-	// aik_generation (8)
-	binary.LittleEndian.PutUint64(buf[offset:], 1)
-	offset += 8
-	// prev_aik_public (512) + size
-	copy(buf[offset:], []byte("PREV_AIK_PUBLIC_KEY"))
-	offset += MaxAIKPubSize
-	binary.LittleEndian.PutUint16(buf[offset:], 0)
-	offset += 2
 	// quote_sig_alg (2 bytes)
 	binary.LittleEndian.PutUint16(buf[offset:], 0x0014) // TPM2_ALG_RSASSA
 	offset += 2
@@ -115,45 +103,13 @@ func createTestReportBytes() []byte {
 	binary.LittleEndian.PutUint32(buf[offset:], 2) // unit_count
 	offset += 4
 	copy(buf[offset:], "intel_iommu=on") // cmdline
-	offset += CmdlineParamMax
 
-	// BPF Summary (24 bytes)
-	binary.LittleEndian.PutUint32(buf[offset:], 100) // total_exec_events
-	offset += 4
-	binary.LittleEndian.PutUint32(buf[offset:], 50) // unique_binaries
-	offset += 4
-	binary.LittleEndian.PutUint64(buf[offset:], 1699999000) // first_event_ts
-	offset += 8
-	binary.LittleEndian.PutUint64(buf[offset:], 1700000000) // last_event_ts
-
-	// mandatory trailing ESRT section
-	// all-zero means present == false
-	buf = append(buf, make([]byte, ESRTWireSize)...)
+	// mandatory ESRT and MOK list sections
+	// all-zero means present == false and an empty list
+	buf = append(buf, make([]byte, ESRTWireSize+MokListSizeLen)...)
 	binary.LittleEndian.PutUint32(buf[8:12], uint32(len(buf))) // report_size
 
 	return buf
-}
-
-// TestParseReport_OversizedEventCountRejected pins the BPF event_count bound.
-// event_count is attacker-controlled u32; parser must reject count whose byte
-// span cannot fit the buffer without overflowing the size computation.
-//
-// createTestReportBytes() lays event_count as the u32 right after the fixed struct,
-// followed by event_log_size and the mandatory ESRT section, all zero in the valid baseline.
-func TestParseReport_OversizedEventCountRejected(t *testing.T) {
-	data := createTestReportBytes()
-	binary.LittleEndian.PutUint32(data[FixedReportSize:], 0xFFFFFFFF)
-
-	report, err := ParseReport(data)
-	if err == nil {
-		t.Fatalf("oversized event_count accepted: report=%+v", report)
-	}
-	if !errors.Is(err, ErrInvalidSize) {
-		t.Fatalf("oversized event_count: got %v, want ErrInvalidSize", err)
-	}
-	if report != nil {
-		t.Fatal("ParseReport returned non-nil report with error")
-	}
 }
 
 func TestParseReport_ValidReport(t *testing.T) {
@@ -177,11 +133,12 @@ func TestParseReport_ValidReport(t *testing.T) {
 		if report.Header.ReportSize != MinReportSize {
 			t.Errorf("ReportSize: got %d, want %d", report.Header.ReportSize, MinReportSize)
 		}
-		if report.Header.Flags != (FlagTPMQuoteOK | FlagModuleSig) {
+		want := FlagBPFActive | FlagModuleSig
+		if report.Header.Flags != want {
 			t.Errorf("Flags: got 0x%08X, want 0x%08X",
-				report.Header.Flags, FlagTPMQuoteOK|FlagModuleSig)
+				report.Header.Flags, want)
 		}
-		t.Log("✓ Header parsed correctly")
+		t.Log("Header parsed correctly")
 	})
 
 	t.Run("TPMEvidence", func(t *testing.T) {
@@ -213,7 +170,7 @@ func TestParseReport_ValidReport(t *testing.T) {
 					i, report.TPM.Nonce[i], expected)
 			}
 		}
-		t.Log("✓ TPM evidence parsed correctly")
+		t.Log("TPM evidence parsed correctly")
 	})
 
 	t.Run("SystemMeasurement", func(t *testing.T) {
@@ -237,17 +194,7 @@ func TestParseReport_ValidReport(t *testing.T) {
 		if report.System.IOMMU.Flags != 0x07 {
 			t.Errorf("IOMMU.Flags: got 0x%02X, want 0x07", report.System.IOMMU.Flags)
 		}
-		t.Log("✓ System measurement parsed correctly")
-	})
-
-	t.Run("BPFSummary", func(t *testing.T) {
-		if report.BPF.TotalExecEvents != 100 {
-			t.Errorf("TotalExecEvents: got %d, want 100", report.BPF.TotalExecEvents)
-		}
-		if report.BPF.UniqueBinaries != 50 {
-			t.Errorf("UniqueBinaries: got %d, want 50", report.BPF.UniqueBinaries)
-		}
-		t.Log("✓ BPF summary parsed correctly")
+		t.Log("System measurement parsed correctly")
 	})
 }
 
@@ -262,7 +209,7 @@ func TestParseReport_InvalidMagic(t *testing.T) {
 		t.Fatal("Expected error for invalid magic")
 	}
 
-	t.Logf("✓ Correctly rejected invalid magic: %v", err)
+	t.Logf("Correctly rejected invalid magic: %v", err)
 }
 
 func TestParseReport_InvalidVersion(t *testing.T) {
@@ -276,7 +223,7 @@ func TestParseReport_InvalidVersion(t *testing.T) {
 		t.Fatal("Expected error for invalid version")
 	}
 
-	t.Logf("✓ Correctly rejected incompatible version: %v", err)
+	t.Logf("Correctly rejected incompatible version: %v", err)
 }
 
 func TestParseReport_TruncatedData(t *testing.T) {
@@ -301,7 +248,7 @@ func TestParseReport_TruncatedData(t *testing.T) {
 			if err == nil {
 				t.Errorf("Expected error for %d-byte report", tc.length)
 			} else {
-				t.Logf("✓ Correctly rejected %d-byte truncated report", tc.length)
+				t.Logf("Correctly rejected %d-byte truncated report", tc.length)
 			}
 		})
 	}
@@ -322,7 +269,7 @@ func TestParseReport_TruncatedData(t *testing.T) {
 // production reports.
 func TestParseReport_FieldOffsetsMatchCLayout(t *testing.T) {
 	// Offsets derived from struct lota_tpm_evidence in include/attestation.h
-	// Report version 2 carries no ek_certificate
+	// The report carries no ek_certificate
 	const (
 		tpmBase          = 16
 		offPCRValues     = tpmBase
@@ -336,11 +283,7 @@ func TestParseReport_FieldOffsetsMatchCLayout(t *testing.T) {
 		offAIKCert       = offAIKPublicSize + 2
 		offAIKCertSize   = offAIKCert + MaxAIKCertSize
 		offNonce         = offAIKCertSize + 2
-		offHardwareID    = offNonce + NonceSize
-		offAIKGeneration = offHardwareID + HardwareIDSize
-		offPrevAIKPublic = offAIKGeneration + 8
-		offPrevAIKSize   = offPrevAIKPublic + MaxAIKPubSize
-		offQuoteSigAlg   = offPrevAIKSize + 2
+		offQuoteSigAlg   = offNonce + NonceSize
 		offQuoteHashAlg  = offQuoteSigAlg + 2
 		tpmEnd           = offQuoteHashAlg + 2
 
@@ -348,7 +291,7 @@ func TestParseReport_FieldOffsetsMatchCLayout(t *testing.T) {
 		offAgentHash  = offKernelHash + HashSize
 		offKernelPath = offAgentHash + HashSize
 		offIOMMU      = offKernelPath + MaxKernelPath
-		offBPFTotal   = offIOMMU + 4 + 4 + 4 + CmdlineParamMax
+		offFixedEnd   = offIOMMU + 4 + 4 + 4 + CmdlineParamMax
 	)
 
 	// layout must close exactly on the published constants
@@ -358,8 +301,8 @@ func TestParseReport_FieldOffsetsMatchCLayout(t *testing.T) {
 			t.Fatalf("%s: got %d, want %d", msg, got, want)
 		}
 	}
-	assertEqual(tpmEnd-tpmBase, 5466, "TPM evidence section")
-	assertEqual(offBPFTotal+24, FixedReportSize, "fixed section")
+	assertEqual(tpmEnd-tpmBase, 4912, "TPM evidence section")
+	assertEqual(offFixedEnd, FixedReportSize, "fixed section")
 
 	// byte-slice fields: write a marker, parse, require it in the field
 	sliceCases := []struct {
@@ -374,8 +317,6 @@ func TestParseReport_FieldOffsetsMatchCLayout(t *testing.T) {
 		{"TPM.AIKPublic", offAIKPublic, 16, func(r *AttestationReport) []byte { return r.TPM.AIKPublic[:16] }},
 		{"TPM.AIKCertificate", offAIKCert, 16, func(r *AttestationReport) []byte { return r.TPM.AIKCertificate[:16] }},
 		{"TPM.Nonce", offNonce, NonceSize, func(r *AttestationReport) []byte { return r.TPM.Nonce[:] }},
-		{"TPM.HardwareID", offHardwareID, HardwareIDSize, func(r *AttestationReport) []byte { return r.TPM.HardwareID[:] }},
-		{"TPM.PrevAIKPublic", offPrevAIKPublic, 16, func(r *AttestationReport) []byte { return r.TPM.PrevAIKPublic[:16] }},
 		{"System.KernelHash", offKernelHash, HashSize, func(r *AttestationReport) []byte { return r.System.KernelHash[:] }},
 		{"System.AgentHash", offAgentHash, HashSize, func(r *AttestationReport) []byte { return r.System.AgentHash[:] }},
 		{"System.KernelPath", offKernelPath, 8, func(r *AttestationReport) []byte { return r.System.KernelPath[:8] }},
@@ -411,11 +352,8 @@ func TestParseReport_FieldOffsetsMatchCLayout(t *testing.T) {
 		binary.LittleEndian.PutUint16(data[offAttestSize:], 0x0202)
 		binary.LittleEndian.PutUint16(data[offAIKPublicSize:], 499)
 		binary.LittleEndian.PutUint16(data[offAIKCertSize:], 0x0404)
-		binary.LittleEndian.PutUint64(data[offAIKGeneration:], 0x0505050505050505)
-		binary.LittleEndian.PutUint16(data[offPrevAIKSize:], 0x0006)
 		binary.LittleEndian.PutUint16(data[offQuoteSigAlg:], TPMAlgRSASSA)
 		binary.LittleEndian.PutUint16(data[offQuoteHashAlg:], TPMAlgSHA256)
-		binary.LittleEndian.PutUint32(data[offBPFTotal:], 0x07070707)
 
 		report, err := ParseReport(data)
 		if err != nil {
@@ -431,11 +369,8 @@ func TestParseReport_FieldOffsetsMatchCLayout(t *testing.T) {
 			{"TPM.AttestSize", uint64(report.TPM.AttestSize), 0x0202},
 			{"TPM.AIKPublicSize", uint64(report.TPM.AIKPublicSize), 499},
 			{"TPM.AIKCertSize", uint64(report.TPM.AIKCertSize), 0x0404},
-			{"TPM.AIKGeneration", report.TPM.AIKGeneration, 0x0505050505050505},
-			{"TPM.PrevAIKSize", uint64(report.TPM.PrevAIKSize), 0x0006},
 			{"TPM.QuoteSigAlg", uint64(report.TPM.QuoteSigAlg), uint64(TPMAlgRSASSA)},
 			{"TPM.QuoteSigHashAlg", uint64(report.TPM.QuoteSigHashAlg), uint64(TPMAlgSHA256)},
-			{"BPF.TotalExecEvents", uint64(report.BPF.TotalExecEvents), 0x07070707},
 		}
 		for _, c := range checks {
 			if c.got != c.want {
@@ -487,7 +422,7 @@ func TestChallenge_Serialize(t *testing.T) {
 			flags, ChallengeFlagBootCommitmentV1)
 	}
 
-	t.Log("✓ Challenge serialization correct")
+	t.Log("Challenge serialization correct")
 }
 
 func TestVerifyResult_Serialize(t *testing.T) {
@@ -516,7 +451,7 @@ func TestVerifyResult_Serialize(t *testing.T) {
 		t.Errorf("ValidUntil: got %d, want 1700003600", validUntil)
 	}
 
-	t.Log("✓ VerifyResult serialization correct")
+	t.Log("VerifyResult serialization correct")
 }
 
 // Table-driven tests for flags
@@ -525,17 +460,22 @@ func TestReportFlags(t *testing.T) {
 		name       string
 		flags      uint32
 		iommuOK    bool
-		tpmOK      bool
 		moduleSig  bool
 		lockdown   bool
 		secureBoot bool
 	}{
-		{"AllOff", 0, false, false, false, false, false},
-		{"IOMMUOnly", FlagIOMMUOK, true, false, false, false, false},
-		{"AllSecurityOn", FlagModuleSig | FlagLockdown | FlagSecureBoot, false, false, true, true, true},
+		{"AllOff", 0, false, false, false, false},
+		{"IOMMUOnly", FlagIOMMUOK, true, false, false, false},
 		{
-			"Production", FlagIOMMUOK | FlagTPMQuoteOK | FlagModuleSig | FlagLockdown | FlagSecureBoot,
-			true, true, true, true, true,
+			"AllSecurityOn",
+			FlagModuleSig | FlagLockdown | FlagSecureBoot,
+			false, true, true, true,
+		},
+		{
+			"Production",
+			FlagIOMMUOK | FlagModuleSig | FlagLockdown |
+				FlagSecureBoot,
+			true, true, true, true,
 		},
 	}
 
@@ -543,9 +483,6 @@ func TestReportFlags(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if (tc.flags&FlagIOMMUOK != 0) != tc.iommuOK {
 				t.Errorf("IOMMU flag mismatch")
-			}
-			if (tc.flags&FlagTPMQuoteOK != 0) != tc.tpmOK {
-				t.Errorf("TPM flag mismatch")
 			}
 			if (tc.flags&FlagModuleSig != 0) != tc.moduleSig {
 				t.Errorf("ModuleSig flag mismatch")
@@ -559,7 +496,28 @@ func TestReportFlags(t *testing.T) {
 		})
 	}
 
-	t.Log("✓ All flag combinations verified")
+	t.Log("All flag combinations verified")
+}
+
+func TestPolicyKeys(t *testing.T) {
+	all := FlagStrictMmap | FlagStrictExec | FlagStrictModules |
+		FlagBlockAnonExec | FlagBlockPtrace
+
+	if got := PolicyKeys(all); got != nil {
+		t.Errorf("keys outside enforce mode = %v, want none", got)
+	}
+	if got := PolicyKeys(FlagEnforce); got != nil {
+		t.Errorf("enforce with no key = %v, want none", got)
+	}
+
+	got := PolicyKeys(FlagEnforce | FlagStrictMmap | FlagBlockPtrace)
+	want := []string{"strict_mmap", "block_ptrace"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("PolicyKeys = %v, want %v", got, want)
+	}
+	if got := PolicyKeys(FlagEnforce | all); len(got) != 5 {
+		t.Errorf("every key = %v, want five", got)
+	}
 }
 
 // Endianness test
@@ -582,7 +540,7 @@ func TestEndianness(t *testing.T) {
 		t.Errorf("uint64 endianness:\n  got:  %x\n  want: %x", buf, expected)
 	}
 
-	t.Log("✓ Little-endian encoding correct")
+	t.Log("Little-endian encoding correct")
 }
 
 // Benchmark parsing
@@ -600,7 +558,7 @@ func BenchmarkParseReport(b *testing.B) {
 // before the section is truncated, not an older agent
 func TestParseReport_RejectsMissingESRT(t *testing.T) {
 	full := createTestReportBytes()
-	truncated := full[:len(full)-ESRTWireSize]
+	truncated := full[:len(full)-MokListSizeLen-ESRTWireSize]
 	binary.LittleEndian.PutUint32(truncated[8:12], uint32(len(truncated)))
 
 	report, err := ParseReport(truncated)
@@ -612,7 +570,7 @@ func TestParseReport_RejectsMissingESRT(t *testing.T) {
 	}
 
 	// one byte short of the section is refused just the same
-	short := full[:len(full)-1]
+	short := full[:len(full)-MokListSizeLen-1]
 	binary.LittleEndian.PutUint32(short[8:12], uint32(len(short)))
 	if _, err := ParseReport(short); !errors.Is(err, ErrInvalidSize) {
 		t.Fatalf("report one byte short of the ESRT section: got %v, want ErrInvalidSize", err)
@@ -631,7 +589,7 @@ func TestParseReport_ESRT(t *testing.T) {
 	// createTestReportBytes() already carries all-zero ESRT section
 	// overwrite it rather than appending second one
 	data := createTestReportBytes()
-	copy(data[len(data)-ESRTWireSize:], esrt)
+	copy(data[len(data)-MokListSizeLen-ESRTWireSize:], esrt)
 
 	report, err := ParseReport(data)
 	if err != nil {
@@ -664,7 +622,7 @@ func TestParseReport_ESRT_NotPresent(t *testing.T) {
 	// createTestReportBytes() already carries all-zero ESRT section
 	// overwrite it rather than appending second one
 	data := createTestReportBytes()
-	copy(data[len(data)-ESRTWireSize:], esrt)
+	copy(data[len(data)-MokListSizeLen-ESRTWireSize:], esrt)
 
 	report, err := ParseReport(data)
 	if err != nil {
@@ -675,5 +633,100 @@ func TestParseReport_ESRT_NotPresent(t *testing.T) {
 	}
 	if report.ESRT.Present {
 		t.Error("expected ESRT.Present false")
+	}
+}
+
+// MOK list section is mandatory: a list is copied out, no list is size 0,
+// and a report that stops before or inside the section is truncated
+func TestParseReport_MokList(t *testing.T) {
+	base := createTestReportBytes()
+
+	report, err := ParseReport(base)
+	if err != nil {
+		t.Fatalf("ParseReport failed: %v", err)
+	}
+	if report.MokList != nil {
+		t.Errorf("empty section: got %x, want nil", report.MokList)
+	}
+
+	list := []byte("synthetic-mok-list")
+	data := append([]byte(nil), base...)
+	binary.LittleEndian.PutUint32(data[len(data)-MokListSizeLen:], uint32(len(list)))
+	data = append(data, list...)
+	binary.LittleEndian.PutUint32(data[8:12], uint32(len(data)))
+
+	report, err = ParseReport(data)
+	if err != nil {
+		t.Fatalf("ParseReport failed: %v", err)
+	}
+	if !bytes.Equal(report.MokList, list) {
+		t.Errorf("MokList: got %q, want %q", report.MokList, list)
+	}
+
+	if _, err := ParseReport(data[:len(data)-1]); !errors.Is(err, ErrInvalidSize) {
+		t.Errorf("list one byte short: got %v, want ErrInvalidSize", err)
+	}
+	if _, err := ParseReport(base[:len(base)-1]); !errors.Is(err, ErrInvalidSize) {
+		t.Errorf("no length prefix: got %v, want ErrInvalidSize", err)
+	}
+
+	// a size past the end does not wrap the bounds check
+	huge := append([]byte(nil), base...)
+	binary.LittleEndian.PutUint32(huge[len(huge)-MokListSizeLen:], 0xFFFFFFFF)
+	if _, err := ParseReport(huge); !errors.Is(err, ErrInvalidSize) {
+		t.Errorf("oversized list: got %v, want ErrInvalidSize", err)
+	}
+}
+
+func reportWithSections(t *testing.T, logSize, mokSize int) []byte {
+	t.Helper()
+	base := createTestReportBytes()
+	data := append([]byte(nil), base[:FixedReportSize]...)
+	data = binary.LittleEndian.AppendUint32(data, uint32(logSize))
+	data = append(data, make([]byte, logSize)...)
+	data = append(data, make([]byte, ESRTWireSize)...)
+	data = binary.LittleEndian.AppendUint32(data, uint32(mokSize))
+	data = append(data, make([]byte, mokSize)...)
+	binary.LittleEndian.PutUint32(data[8:12], uint32(len(data)))
+	return data
+}
+
+func TestParseReport_SectionLimits(t *testing.T) {
+	const logSize = 300 * 1024
+	data := reportWithSections(t, logSize, 0)
+	if len(data) > MaxReportWireSize {
+		t.Fatalf("300 KiB event log: %d bytes, over the frame cap %d",
+			len(data), MaxReportWireSize)
+	}
+	report, err := ParseReport(data)
+	if err != nil {
+		t.Fatalf("300 KiB event log: %v", err)
+	}
+	if len(report.EventLog) != logSize {
+		t.Fatalf("EventLog: got %d bytes, want %d",
+			len(report.EventLog), logSize)
+	}
+
+	full := reportWithSections(t, MaxEventLogSize, MaxMokListSize)
+	if len(full) != MaxReportWireSize {
+		t.Fatalf("both sections full: %d bytes, frame cap %d",
+			len(full), MaxReportWireSize)
+	}
+	if _, err := ParseReport(full); err != nil {
+		t.Fatalf("both sections full: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name         string
+		log, mokList int
+	}{
+		{"event log over its limit", MaxEventLogSize + 1, 0},
+		{"MOK list over its limit", 0, MaxMokListSize + 1},
+	} {
+		_, err := ParseReport(reportWithSections(t, tc.log, tc.mokList))
+		if !errors.Is(err, ErrInvalidSize) {
+			t.Errorf("%s: got %v, want ErrInvalidSize",
+				tc.name, err)
+		}
 	}
 }

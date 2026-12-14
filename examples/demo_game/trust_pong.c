@@ -1,20 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (C) 2026 Szymon Wilczek */
 /*
- * trust_pong - LOTA gaming SDK reference demo.
+ * trust_pong - LOTA gaming SDK demo.
  *
- * Single-window SDL2 game (paddle vs back wall, score on bounce) that
- * exercises the gaming SDK at startup and then mirrors the verdict
- * the demo server publishes for the trust-pong game id. The game
- * deliberately does not produce its own heartbeats: that work lives
- * in demo_anticheat. trust_pong only consumes the server's state so
- * the reviewer sees the end-to-end pipeline without having to read
- * two heartbeat producers.
- *
- * Cold-launch contract: when the agent is missing, the server is
- * down, or the policy is wrong, the game still opens its window and
- * shows the OFFLINE / UNTRUSTED banner. It never segfaults on a
- * failed handshake.
+ * An SDL2 paddle game that shows the verdict demo_server holds for
+ * its game id. Heartbeats come from demo_anticheat; the game polls
+ * /state.
  */
 
 #include <ctype.h>
@@ -34,11 +25,9 @@
 #include "ui.h"
 
 #define POLL_INTERVAL_MS 750
-/* consecutive UNTRUSTED heartbeats that end the session */
+/* UNTRUSTED heartbeats, with no TRUSTED between them, that freeze the game */
 #define UNTRUSTED_FREEZE_STREAK 2
 #define POLL_TIMEOUT_MS 600
-#define DEFAULT_NONCE_URL "http://127.0.0.1:7443/nonce"
-#define DEFAULT_STATE_URL "http://127.0.0.1:7443/state"
 #define DEFAULT_GAME_ID "trust-pong"
 #define DEFAULT_AGENT_SOCKET NULL
 
@@ -56,7 +45,9 @@ struct game_state {
 
 struct verdict_snapshot {
 	enum ui_verdict verdict;
-	unsigned int seq; /* bumped per published verdict, not per frame */
+	/* verdict_seq and updated_at_unix of the verdict, 0 without one */
+	long long verdict_seq;
+	long long updated_at;
 	char reason[160];
 };
 
@@ -74,7 +65,8 @@ struct response_buf {
 
 /* published together under g_poll_lock: a snapshot is one verdict */
 static enum ui_verdict g_poll_verdict = UI_VERDICT_CHECKING;
-static unsigned int g_poll_seq;
+static long long g_poll_verdict_seq;
+static long long g_poll_updated_at;
 static char g_poll_reason[160];
 static pthread_mutex_t g_poll_lock;
 static atomic_bool g_poll_stop = false;
@@ -135,15 +127,28 @@ static char *extract_string(const char *body, const char *key)
 	return out;
 }
 
+/* 0 when the key is missing or not a number */
+static long long extract_int(const char *body, const char *key)
+{
+	if (!body || !key)
+		return 0;
+	char needle[64];
+	int n = snprintf(needle, sizeof(needle), "\"%s\"", key);
+	if (n <= 0 || (size_t)n >= sizeof(needle))
+		return 0;
+	const char *p = strstr(body, needle);
+	if (!p)
+		return 0;
+	p += n;
+	while (*p && (isspace((unsigned char)*p) || *p == ':'))
+		p++;
+	return strtoll(p, NULL, 10);
+}
+
 /*
- * Initial trust handshake: GET nonce + session id from the demo
- * server, ask the agent for a token bound to that nonce, drop the
- * token payload because the heartbeat producer will mint signed
- * heartbeats on its own. The handshake exists to validate that the
- * agent is reachable and that the server is online before the
- * SDL2 window opens. Failure is non-fatal: the game launches with
- * the OFFLINE banner and switches to the live verdict once a
- * heartbeat lands.
+ * Checks that the server answers /nonce and the agent reports attested; the
+ * nonce goes unused.
+ * On failure main() publishes OFFLINE; the poller's first answer replaces it.
  */
 static int initial_handshake(const struct cli_opts *opts, CURL *curl)
 {
@@ -191,12 +196,6 @@ static int initial_handshake(const struct cli_opts *opts, CURL *curl)
 	free(nonce_b64);
 	free(session);
 
-	/*
-	 * Agent reachability check via the gaming SDK. The token itself
-	 * is intentionally discarded: trust_pong does not own the
-	 * heartbeat channel, demo_anticheat does. We only need to prove
-	 * the agent is up before the SDL2 window opens.
-	 */
 	struct lota_connect_opts copts = {
 		.struct_size = sizeof(copts),
 		.socket_path = opts->socket_path,
@@ -237,11 +236,13 @@ static enum ui_verdict verdict_from_label(const char *state)
 	return UI_VERDICT_OFFLINE;
 }
 
-static void publish_verdict(enum ui_verdict v, const char *reason)
+static void publish_verdict(enum ui_verdict v, const char *reason,
+			    long long verdict_seq, long long updated_at)
 {
 	pthread_mutex_lock(&g_poll_lock);
 	g_poll_verdict = v;
-	g_poll_seq++;
+	g_poll_verdict_seq = verdict_seq;
+	g_poll_updated_at = updated_at;
 	if (reason) {
 		strncpy(g_poll_reason, reason, sizeof(g_poll_reason) - 1);
 		g_poll_reason[sizeof(g_poll_reason) - 1] = '\0';
@@ -255,7 +256,8 @@ static void snapshot_verdict(struct verdict_snapshot *out)
 {
 	pthread_mutex_lock(&g_poll_lock);
 	out->verdict = g_poll_verdict;
-	out->seq = g_poll_seq;
+	out->verdict_seq = g_poll_verdict_seq;
+	out->updated_at = g_poll_updated_at;
 	memcpy(out->reason, g_poll_reason, sizeof(out->reason));
 	pthread_mutex_unlock(&g_poll_lock);
 }
@@ -269,7 +271,8 @@ static void *poll_thread(void *arg)
 	struct poll_args *args = arg;
 	CURL *curl = curl_easy_init();
 	if (!curl) {
-		publish_verdict(UI_VERDICT_OFFLINE, "curl_easy_init failed");
+		publish_verdict(UI_VERDICT_OFFLINE, "curl_easy_init failed", 0,
+				0);
 		return NULL;
 	}
 	curl_easy_setopt(curl, CURLOPT_URL, args->url);
@@ -283,11 +286,14 @@ static void *poll_thread(void *arg)
 		CURLcode rc = curl_easy_perform(curl);
 		if (rc != CURLE_OK) {
 			publish_verdict(UI_VERDICT_OFFLINE,
-					curl_easy_strerror(rc));
+					curl_easy_strerror(rc), 0, 0);
 		} else {
 			char *state = extract_string(body.data, "state");
 			char *license = extract_string(body.data, "license");
 			char *why = extract_string(body.data, "reason");
+			long long seq = extract_int(body.data, "verdict_seq");
+			long long at =
+				extract_int(body.data, "updated_at_unix");
 			char detail[160];
 
 			/* the reason, when present, replaces the license */
@@ -299,7 +305,8 @@ static void *poll_thread(void *arg)
 					 state ? state : "?",
 					 license ? " license=" : "",
 					 license ? license : "");
-			publish_verdict(verdict_from_label(state), detail);
+			publish_verdict(verdict_from_label(state), detail, seq,
+					at);
 			free(state);
 			free(license);
 			free(why);
@@ -443,10 +450,12 @@ int main(int argc, char **argv)
 		if (initial_handshake(&opts, handshake) != 0) {
 			publish_verdict(
 				UI_VERDICT_OFFLINE,
-				"handshake failed - check agent + server");
+				"handshake failed - check agent + server", 0,
+				0);
 		} else {
 			publish_verdict(UI_VERDICT_CHECKING,
-					"awaiting first heartbeat verdict");
+					"awaiting first heartbeat verdict", 0,
+					0);
 		}
 		curl_easy_cleanup(handshake);
 	}
@@ -480,7 +489,8 @@ int main(int argc, char **argv)
 	};
 
 	bool quit = false;
-	unsigned int counted_seq = 0;
+	long long counted_seq = 0;
+	long long counted_at = 0;
 	while (!quit) {
 		SDL_Event ev;
 		while (SDL_PollEvent(&ev)) {
@@ -493,9 +503,11 @@ int main(int argc, char **argv)
 		struct verdict_snapshot snap;
 		snapshot_verdict(&snap);
 
-		/* count each verdict once, not once per frame */
-		if (snap.seq != counted_seq) {
-			counted_seq = snap.seq;
+		/* a restarted server numbers its verdicts from 1 again */
+		if (snap.verdict_seq && (snap.verdict_seq != counted_seq ||
+					 snap.updated_at != counted_at)) {
+			counted_seq = snap.verdict_seq;
+			counted_at = snap.updated_at;
 			if (snap.verdict == UI_VERDICT_UNTRUSTED) {
 				g.untrusted_streak++;
 				if (!g.frozen &&

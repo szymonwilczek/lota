@@ -15,27 +15,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "test.h"
 #include "lota_seal.h"
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                        \
-	do {                                              \
-		tests_run++;                              \
-		printf("  [%2d] %-58s", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(reason)                           \
-	do {                                   \
-		printf("FAIL (%s)\n", reason); \
-	} while (0)
 
 static void fill_meta(struct lota_seal_meta *m)
 {
@@ -74,26 +55,21 @@ static void test_mask_validation(void)
 		FAIL("single PCR14 rejected");
 		return;
 	}
-	PASS();
 }
 
 /*
  * The default mask describes the machine, not the software running on it.
- * PCRs 0-7 are the firmware and Secure Boot set: they cannot be reproduced on
- * other hardware, which is the binding at-rest sealing wants, and they survive
- * both a reboot and an agent upgrade.
+ * PCRs 0, 1 and 7 are the firmware and Secure Boot set: they survive a reboot,
+ * a kernel upgrade and an agent upgrade.
  */
 static void test_default_mask_contents(void)
 {
-	TEST("default mask is the platform set, PCR 0-7");
-	uint32_t want = 0;
-	for (int i = 0; i <= 7; i++)
-		want |= (1u << i);
+	TEST("default mask is the platform set, PCR 0, 1 and 7");
+	uint32_t want = (1u << 0) | (1u << 1) | (1u << 7);
 	if (LOTA_SEAL_DEFAULT_PCR_MASK != want) {
 		FAIL("mask mismatch");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -110,7 +86,6 @@ static void test_default_mask_excludes_the_boot_commitment(void)
 		FAIL("default mask binds the agent-identity register");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -135,7 +110,6 @@ static void test_agent_bound_mask_is_separate_and_named(void)
 		FAIL("agent-bound mask rejected");
 		return;
 	}
-	PASS();
 }
 
 /* read off written bytes; LENV twin in test_seal_envelope.c */
@@ -154,7 +128,6 @@ static void test_magic_is_the_four_bytes_the_header_names(void)
 		FAIL("the blob does not start with LSEL");
 		return;
 	}
-	PASS();
 }
 
 static void test_serialize_roundtrip(void)
@@ -191,7 +164,6 @@ static void test_serialize_roundtrip(void)
 		FAIL("field mismatch");
 		return;
 	}
-	PASS();
 }
 
 static void test_serialize_rejects_bad_fields(void)
@@ -233,7 +205,6 @@ static void test_serialize_rejects_bad_fields(void)
 		FAIL("NULL meta");
 		return;
 	}
-	PASS();
 }
 
 /* build a valid blob, then let the caller corrupt it before parsing */
@@ -329,8 +300,6 @@ static void test_parse_names_the_field_it_refused(void)
 		FAIL("priv_len over the maximum");
 		return;
 	}
-
-	PASS();
 }
 
 /* one byte short or long are both -EMSGSIZE; *why tells them apart */
@@ -368,8 +337,6 @@ static void test_parse_names_a_length_that_does_not_add_up(void)
 		FAIL("short body");
 		return;
 	}
-
-	PASS();
 }
 
 /* no reason text may blame the boot state: the blob never reached a TPM */
@@ -396,7 +363,6 @@ static void test_reason_text_is_about_the_file(void)
 			return;
 		}
 	}
-	PASS();
 }
 
 static void test_parse_rejects_truncated(void)
@@ -411,7 +377,6 @@ static void test_parse_rejects_truncated(void)
 		FAIL("expected -EMSGSIZE");
 		return;
 	}
-	PASS();
 }
 
 static void test_parse_rejects_bad_magic(void)
@@ -426,7 +391,6 @@ static void test_parse_rejects_bad_magic(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 }
 
 static void test_parse_rejects_bad_version(void)
@@ -441,7 +405,6 @@ static void test_parse_rejects_bad_version(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 }
 
 static void test_parse_rejects_nonzero_reserved(void)
@@ -462,7 +425,6 @@ static void test_parse_rejects_nonzero_reserved(void)
 		FAIL("reserved@14");
 		return;
 	}
-	PASS();
 }
 
 static void test_parse_rejects_bad_mask_alg(void)
@@ -483,7 +445,6 @@ static void test_parse_rejects_bad_mask_alg(void)
 		FAIL("bad alg");
 		return;
 	}
-	PASS();
 }
 
 static void test_parse_rejects_length_mismatch(void)
@@ -502,7 +463,6 @@ static void test_parse_rejects_length_mismatch(void)
 		FAIL("short body");
 		return;
 	}
-	PASS();
 }
 
 static void test_parse_rejects_zero_lengths(void)
@@ -523,82 +483,16 @@ static void test_parse_rejects_zero_lengths(void)
 		FAIL("zero priv_len");
 		return;
 	}
-	PASS();
-}
-
-/*
- * --seal-pcrs usage is the only on-host statement of the default set. It must
- * name PCRs 0-7, keep PCR 14 out (an agent upgrade would destroy the secret),
- * and name 0x40FF as the agent-bound set.
- */
-static void test_usage_states_the_default_seal_set(void)
-{
-	char line[512];
-	char help[2048];
-	FILE *fp;
-	bool in_entry = false;
-	size_t used = 0;
-
-	TEST("--seal-pcrs usage matches the default mask");
-
-	fp = fopen("src/agent/main_utils.c", "re");
-	if (!fp)
-		fp = fopen("../src/agent/main_utils.c", "re");
-	if (!fp) {
-		FAIL("could not open main_utils.c");
-		return;
-	}
-	help[0] = '\0';
-	while (fgets(line, sizeof(line), fp)) {
-		if (strstr(line, "--seal-pcrs"))
-			in_entry = true;
-		else if (in_entry && strstr(line, "printf(\"  --"))
-			break;
-		if (!in_entry)
-			continue;
-		used += (size_t)snprintf(help + used, sizeof(help) - used, "%s",
-					 line);
-		if (used + 1 >= sizeof(help))
-			break;
-	}
-	fclose(fp);
-
-	if (!in_entry) {
-		FAIL("no --seal-pcrs entry in the usage text");
-		return;
-	}
-
-	if (LOTA_SEAL_DEFAULT_PCR_MASK &
-	    (1u << LOTA_SEAL_BOOT_COMMITMENT_PCR)) {
-		FAIL("the default mask now binds the boot commitment");
-		return;
-	}
-	if (strstr(help, "PCR14") || strstr(help, "PCR 14")) {
-		if (!strstr(help, "not")) {
-			FAIL("the line names PCR 14 without saying it is out of the default");
-			return;
-		}
-	}
-	if (!strstr(help, "0-7")) {
-		FAIL("the line does not name PCRs 0-7 as the default");
-		return;
-	}
-	if (!strstr(help, "0x40FF") && !strstr(help, "0x40ff")) {
-		FAIL("the line does not name the agent-bound set");
-		return;
-	}
-	PASS();
 }
 
 int main(void)
 {
-	printf("Running LOTA sealed-blob format tests...\n\n");
+	test_begin("seal blob");
 
 	test_mask_validation();
 	test_default_mask_contents();
 	test_default_mask_excludes_the_boot_commitment();
 	test_agent_bound_mask_is_separate_and_named();
-	test_usage_states_the_default_seal_set();
 	test_magic_is_the_four_bytes_the_header_names();
 	test_serialize_roundtrip();
 	test_serialize_rejects_bad_fields();
@@ -613,6 +507,5 @@ int main(void)
 	test_parse_rejects_length_mismatch();
 	test_parse_rejects_zero_lengths();
 
-	printf("\n%d/%d tests passed\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

@@ -16,10 +16,12 @@
  * anywhere the tree builds.
  */
 
+#include <errno.h>
 #include <stdint.h>
-#include <stdio.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
+#include "test.h"
 #include "../include/lota.h"
 #include "../src/agent/bpf_loader.h"
 
@@ -30,26 +32,6 @@
 #ifndef LEGACY_BPF_OBJ
 #define LEGACY_BPF_OBJ "build/legacy_integrity_map.bpf.o"
 #endif
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-58s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
 
 /* The object this tree builds is the one the agent was compiled against. */
 static void test_the_trees_object_matches_this_build(void)
@@ -67,8 +49,6 @@ static void test_the_trees_object_matches_this_build(void)
 		FAIL("the tree's object does not carry the struct it is built with");
 	else if (key_size != sizeof(uint32_t))
 		FAIL("the tree's object does not key the map on a u32");
-	else
-		PASS();
 }
 
 /* The wider value is what makes the read overrun the agent's struct. */
@@ -85,8 +65,6 @@ static void test_a_wider_value_is_seen_for_what_it_is(void)
 		FAIL("the fixture object could not be read");
 	else if (value_size <= sizeof(struct integrity_data))
 		FAIL("the fixture does not carry the wider value it exists for");
-	else
-		PASS();
 }
 
 /*
@@ -98,8 +76,6 @@ static void test_a_wider_value_is_refused(void)
 	TEST("an object whose map does not match this agent is refused");
 	if (bpf_loader_check_object_integrity_layout(LEGACY_BPF_OBJ) >= 0)
 		FAIL("an object that overruns the agent's struct was accepted");
-	else
-		PASS();
 }
 
 static void test_a_matching_object_is_accepted(void)
@@ -107,8 +83,6 @@ static void test_a_matching_object_is_accepted(void)
 	TEST("an object whose map matches this agent is accepted");
 	if (bpf_loader_check_object_integrity_layout(TREE_BPF_OBJ) < 0)
 		FAIL("the object this agent was built with was refused");
-	else
-		PASS();
 }
 
 /*
@@ -120,20 +94,45 @@ static void test_an_absent_map_is_refused(void)
 	TEST("an object carrying no integrity map is refused");
 	if (bpf_loader_check_object_integrity_layout("/dev/null") >= 0)
 		FAIL("an object with no integrity map was accepted");
-	else
-		PASS();
+}
+
+/*
+ * Out of descriptors, the object cannot be opened: the errno says so,
+ * the one a corrupt object never returns.
+ */
+static void test_an_unopened_object_names_its_errno(void)
+{
+	struct rlimit saved, low;
+	int ret;
+
+	TEST("an object that cannot be opened returns the open's errno");
+	if (getrlimit(RLIMIT_NOFILE, &saved) != 0) {
+		FAIL("getrlimit");
+		return;
+	}
+	low = saved;
+	low.rlim_cur = 3;
+	if (setrlimit(RLIMIT_NOFILE, &low) != 0) {
+		FAIL("setrlimit");
+		return;
+	}
+	ret = bpf_loader_check_object_integrity_layout(TREE_BPF_OBJ);
+	setrlimit(RLIMIT_NOFILE, &saved);
+
+	if (ret != -EMFILE)
+		FAIL("descriptor exhaustion did not return -EMFILE");
 }
 
 int main(void)
 {
-	printf("=== enforcement object integrity map layout tests ===\n\n");
+	test_begin("integrity map layout");
 
 	test_the_trees_object_matches_this_build();
 	test_a_wider_value_is_seen_for_what_it_is();
 	test_a_wider_value_is_refused();
 	test_a_matching_object_is_accepted();
+	test_an_unopened_object_names_its_errno();
 	test_an_absent_map_is_refused();
 
-	printf("\n=== %d/%d passed ===\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

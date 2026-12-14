@@ -3,21 +3,19 @@
 /*
  * LOTA attestation-CA enrollment client - wire codec.
  *
- * Encodes the agent's BeginRequest/CompleteRequest and decodes the CA's
- * ChallengeReply/ResultReply. The byte layout mirrors src/attestca/wire:
- * a magic/version preamble followed by big-endian, length-prefixed
- * fields, each bounded before it is copied.
+ * The layout mirrors src/attestca/wire: a magic and version, then big-endian
+ * fields.
  */
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdbool.h>
 #include <string.h>
 #include <unistd.h>
 
 #include "enroll.h"
 #include "lota_enroll.h"
 
-/* Bounded big-endian reader over a decoded frame body. */
 struct rd {
 	const uint8_t *buf;
 	size_t len;
@@ -44,7 +42,6 @@ static int rd_u32(struct rd *r, uint32_t *out)
 	return 0;
 }
 
-/* Read a u16-length-prefixed field, bounded by max, into dst. */
 static int rd_bytes16(struct rd *r, uint8_t *dst, size_t max, size_t *out_len)
 {
 	uint16_t n;
@@ -61,6 +58,17 @@ static int rd_bytes16(struct rd *r, uint8_t *dst, size_t max, size_t *out_len)
 	return 0;
 }
 
+static bool enroll_version_supported(uint16_t version)
+{
+	return version == LOTA_ENROLL_VERSION;
+}
+
+/* trailing bytes are fields of a newer frame; refused, not dropped */
+static int rd_end(const struct rd *r)
+{
+	return r->pos == r->len ? 0 : -EBADMSG;
+}
+
 static int rd_preamble(struct rd *r)
 {
 	uint32_t magic;
@@ -75,16 +83,13 @@ static int rd_preamble(struct rd *r)
 	ret = rd_u16(r, &version);
 	if (ret < 0)
 		return ret;
-	/* CA mirrors the request's version;
-	 * replies carry no version-specific fields, so all are acceptable here */
-	if (version != LOTA_ENROLL_VERSION &&
-	    version != LOTA_ENROLL_VERSION_TOKEN &&
-	    version != LOTA_ENROLL_VERSION_EK_CHAIN)
+
+	/* the CA mirrors the request: anything else is a newer CA */
+	if (!enroll_version_supported(version))
 		return -EPROTONOSUPPORT;
 	return 0;
 }
 
-/* Bounded big-endian writer. */
 struct wr {
 	uint8_t *buf;
 	size_t max;
@@ -121,7 +126,7 @@ static int wr_bytes16(struct wr *w, const uint8_t *data, size_t len)
 		return ret;
 	if (w->pos + len > w->max)
 		return -ENOSPC;
-	/* empty field is a length and nothing else; data may be NULL */
+	/* data may be NULL for an empty field */
 	if (len > 0)
 		memcpy(w->buf + w->pos, data, len);
 	w->pos += len;
@@ -136,13 +141,7 @@ static int wr_preamble(struct wr *w, uint16_t version)
 	return wr_u16(w, version);
 }
 
-/*
- * Total length of the DER certificate starting at buf, or 0 when those bytes
- * do not begin one that fits. Only the definite-length constructed SEQUENCE
- * an X.509 certificate is encoded as is accepted; an indefinite length,
- * a length wider than four bytes and a body running past the blob all end
- * the walk.
- */
+/* length of a definite-length SEQUENCE in len, or 0; long form up to 4 bytes */
 static size_t der_cert_len(const uint8_t *buf, size_t len)
 {
 	size_t hdr, body;
@@ -207,7 +206,6 @@ ssize_t enroll_encode_begin(uint8_t *out, size_t out_max,
 {
 	struct wr w = { .buf = out, .max = out_max, .pos = 0 };
 	size_t chain_bytes = 0;
-	uint16_t version;
 	int ret;
 
 	if (!out || !ek_cert || !aik_public)
@@ -233,22 +231,7 @@ ssize_t enroll_encode_begin(uint8_t *out, size_t out_max,
 	if (chain_bytes > LOTA_ENROLL_MAX_EK_CHAIN_BYTES)
 		return -EMSGSIZE;
 
-	/*
-	 * what the request carries selects the version:
-	 * untenanted request carries neither and is version 1,
-	 * tenant request carries a token and is version 2,
-	 * device presenting its manufacturer intermediates is version 3.
-	 * All three are current modes, so a host with no chain still speaks
-	 * to a CA that predates the field.
-	 */
-	if (ek_chain_len > 0)
-		version = LOTA_ENROLL_VERSION_EK_CHAIN;
-	else if (token_len > 0)
-		version = LOTA_ENROLL_VERSION_TOKEN;
-	else
-		version = LOTA_ENROLL_VERSION;
-
-	ret = wr_preamble(&w, version);
+	ret = wr_preamble(&w, LOTA_ENROLL_VERSION);
 	if (ret < 0)
 		return ret;
 	ret = wr_bytes16(&w, ek_cert, ek_cert_len);
@@ -257,21 +240,16 @@ ssize_t enroll_encode_begin(uint8_t *out, size_t out_max,
 	ret = wr_bytes16(&w, aik_public, aik_public_len);
 	if (ret < 0)
 		return ret;
-	/* version 3 carries the token field whether or not it holds one */
-	if (token_len > 0 || version == LOTA_ENROLL_VERSION_EK_CHAIN) {
-		ret = wr_bytes16(&w, token, token_len);
+	ret = wr_bytes16(&w, token, token_len);
+	if (ret < 0)
+		return ret;
+	ret = wr_u16(&w, (uint16_t)ek_chain_len);
+	if (ret < 0)
+		return ret;
+	for (size_t i = 0; ek_chain && i < ek_chain_len; i++) {
+		ret = wr_bytes16(&w, ek_chain[i].der, ek_chain[i].len);
 		if (ret < 0)
 			return ret;
-	}
-	if (version == LOTA_ENROLL_VERSION_EK_CHAIN) {
-		ret = wr_u16(&w, (uint16_t)ek_chain_len);
-		if (ret < 0)
-			return ret;
-		for (size_t i = 0; i < ek_chain_len; i++) {
-			ret = wr_bytes16(&w, ek_chain[i].der, ek_chain[i].len);
-			if (ret < 0)
-				return ret;
-		}
 	}
 	return (ssize_t)w.pos;
 }
@@ -333,7 +311,7 @@ int enroll_decode_challenge(const uint8_t *body, size_t len,
 			 &out->enc_secret_len);
 	if (ret < 0)
 		return ret;
-	return 0;
+	return rd_end(&r);
 }
 
 int enroll_token_from_file(const char *path, char *out, size_t out_size)
@@ -369,8 +347,7 @@ int enroll_token_from_file(const char *path, char *out, size_t out_size)
 		ret = -EMSGSIZE;
 		goto out;
 	}
-	/* printable, non-whitespace ASCII only:
-	 * CA hashes the exact bytes, so transport or shell could mangle is refused */
+	/* the CA hashes the exact bytes; refuse what a shell could mangle */
 	for (size_t i = 0; i < len; i++) {
 		if (buf[i] <= 0x20 || buf[i] >= 0x7F)
 			goto out;
@@ -410,27 +387,14 @@ int enroll_decode_result(const uint8_t *body, size_t len,
 	if (ret < 0)
 		return ret;
 	out->device_id[dev_len] = '\0';
-	return 0;
+	return rd_end(&r);
 }
 
-/*
- * The sentence an operator is shown for a refusal the CA sent.
- *
- * Enrollment is the first thing a machine does, so a refusal here arrives
- * with no other context: the message has to name what was refused and what
- * to do about it.
- * Returns NULL for a status this build has no sentence for.
- */
 const char *lota_enroll_status_text(unsigned int status)
 {
-	/*
-	 * No default arm: a status added to the enumeration without a sentence
-	 * fails the build. A value outside it -- a CA newer than this agent
-	 * -- falls past the switch to the NULL below.
-	 */
+	/* no default: -Wswitch fails the build for a status with no sentence */
 	switch ((enum lota_enroll_status)status) {
 	case LOTA_ENROLL_STATUS_OK:
-		/* not a refusal; the caller never asks about it */
 		return NULL;
 	case LOTA_ENROLL_STATUS_BAD_REQUEST:
 		return "the CA could not read this request. The agent and the "

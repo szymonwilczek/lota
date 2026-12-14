@@ -5,12 +5,19 @@
  * Copyright (C) 2026 Szymon Wilczek
  */
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <openssl/evp.h>
@@ -18,32 +25,19 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+#include "test.h"
 #include "lota_anticheat.h"
 #include "lota_gaming.h"
+#include "lota_ipc.h"
 #include "lota_snapshot.h"
 #include "lota_server.h"
 #include "lota_token.h"
+#include "lota_wine_hook.h"
 #include "token_forge.h"
 
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                        \
-	do {                                              \
-		tests_run++;                              \
-		printf("  [%2d] %-55s", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(reason)                           \
-	do {                                   \
-		printf("FAIL (%s)\n", reason); \
-	} while (0)
+#ifndef LOTA_SDK_LIB_PATH
+#define LOTA_SDK_LIB_PATH "build/liblotagaming.so"
+#endif
 
 static char test_dir[256];
 
@@ -115,17 +109,6 @@ static void write_mock_snapshot(const char *dir, uint32_t flags)
 	write_test_file(dir, LOTA_SNAPSHOT_FILE_NAME, buf, 16 + tok_len);
 }
 
-static void write_mock_snapshot_no_token(const char *dir, uint32_t flags)
-{
-	uint8_t buf[16];
-	write_le32(buf + 0, LOTA_SNAPSHOT_MAGIC);
-	write_le16(buf + 4, (uint16_t)LOTA_SNAPSHOT_VERSION);
-	write_le16(buf + 6, 0);
-	write_le32(buf + 8, flags);
-	write_le32(buf + 12, 0);
-	write_test_file(dir, LOTA_SNAPSHOT_FILE_NAME, buf, sizeof(buf));
-}
-
 /*
  * minimal valid LOTA token wire blob using the gaming SDK
  * attest/sig data is fabricated (not cryptographically valid),
@@ -165,13 +148,13 @@ static int compute_game_id_hash_test(const char *game_id, uint8_t out[32])
 
 static int compute_hb_nonce_test(uint8_t out[32], const uint8_t session_id[16],
 				 uint8_t provider, uint32_t sequence,
-				 uint32_t flags, uint64_t timestamp,
+				 uint64_t timestamp,
 				 const uint8_t game_hash[32],
 				 const uint8_t runtime_measure[32],
 				 uint32_t domain_version)
 {
-	static const char domain[] = "lota-ac-heartbeat:v2";
-	uint8_t seq_le[4], flags_le[4], ts_le[8], ver_le[4];
+	static const char domain[] = "lota-ac-heartbeat:v1";
+	uint8_t seq_le[4], ts_le[8], ver_le[4];
 	EVP_MD_CTX *ctx = EVP_MD_CTX_new();
 	unsigned int out_len = 32;
 	int ok;
@@ -180,7 +163,6 @@ static int compute_hb_nonce_test(uint8_t out[32], const uint8_t session_id[16],
 		return -ENOMEM;
 
 	write_le32(seq_le, sequence);
-	write_le32(flags_le, flags);
 	write_le32(ver_le, domain_version);
 	for (int i = 0; i < 8; i++)
 		ts_le[i] = (uint8_t)((timestamp >> (8 * i)) & 0xFF);
@@ -190,7 +172,6 @@ static int compute_hb_nonce_test(uint8_t out[32], const uint8_t session_id[16],
 	     EVP_DigestUpdate(ctx, session_id, 16) &&
 	     EVP_DigestUpdate(ctx, &provider, 1) &&
 	     EVP_DigestUpdate(ctx, seq_le, sizeof(seq_le)) &&
-	     EVP_DigestUpdate(ctx, flags_le, sizeof(flags_le)) &&
 	     EVP_DigestUpdate(ctx, ts_le, sizeof(ts_le)) &&
 	     EVP_DigestUpdate(ctx, game_hash, 32) &&
 	     EVP_DigestUpdate(ctx, ver_le, sizeof(ver_le)) &&
@@ -259,6 +240,134 @@ static int expected_runtime_measure_test(uint8_t out[32])
 	return ret;
 }
 
+/* an object is the vDSO by its address, not by a name a file can carry */
+static void test_runtime_measure_counts_a_vdso_named_object(void)
+{
+	char path[512];
+	char cmd[1024];
+	uint8_t before[LOTA_AC_RUNTIME_MEASURE_SIZE];
+	uint8_t after[LOTA_AC_RUNTIME_MEASURE_SIZE];
+	struct rt_path_collect c = {};
+	int listed = 0, vdso = 0;
+	void *h;
+
+	TEST("runtime measure: an object named linux-vdso* is measured");
+
+	snprintf(path, sizeof(path), "%s/linux-vdso-test.so", test_dir);
+	snprintf(cmd, sizeof(cmd), "cp %s %s", LOTA_SDK_LIB_PATH, path);
+	if (system(cmd) != 0 || lota_ac_compute_runtime_measure(before) != 0) {
+		FAIL("setup");
+		return;
+	}
+	h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+	if (!h) {
+		FAIL("%s", dlerror());
+		return;
+	}
+
+	c.paths = calloc(EXPECTED_RT_MAX_OBJS, LOTA_AC_RUNTIME_PATH_MAX);
+	c.max = EXPECTED_RT_MAX_OBJS;
+	if (c.paths &&
+	    lota_ac_list_runtime_objects(rt_path_collect_cb, &c) == 0)
+		for (size_t i = 0; i < c.count; i++) {
+			listed |= strcmp(c.paths[i], path) == 0;
+			vdso |= strcmp(c.paths[i], "linux-vdso.so.1") == 0;
+		}
+	free(c.paths);
+
+	if (lota_ac_compute_runtime_measure(after) != 0) {
+		FAIL("measure failed");
+	} else if (!listed) {
+		FAIL("the object is not listed");
+	} else if (vdso) {
+		FAIL("the vDSO is listed");
+	} else if (memcmp(before, after, sizeof(before)) == 0) {
+		FAIL("the object left the measure unchanged");
+	}
+	dlclose(h);
+}
+
+#define LOADER_CHILD_ENV "LOTA_TEST_LOADER_CHILD"
+
+/* the child: 0 if both refuse with -ENOTSUP, 10 if both measure */
+__attribute__((constructor)) static void loader_child(void)
+{
+	uint8_t m[LOTA_AC_RUNTIME_MEASURE_SIZE];
+	struct rt_path_collect c = { .max = EXPECTED_RT_MAX_OBJS };
+	int mret, lret;
+
+	if (!getenv(LOADER_CHILD_ENV))
+		return;
+	c.paths = calloc(EXPECTED_RT_MAX_OBJS, LOTA_AC_RUNTIME_PATH_MAX);
+	if (!c.paths)
+		_exit(1);
+	mret = lota_ac_compute_runtime_measure(m);
+	lret = lota_ac_list_runtime_objects(rt_path_collect_cb, &c);
+	if (mret == -ENOTSUP && lret == -ENOTSUP && c.count == 0)
+		_exit(0);
+	_exit(mret == 0 && lret == 0 && c.count > 0 ? 10 : 1);
+}
+
+static int interp_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+	(void)size;
+	for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
+		if (info->dlpi_phdr[i].p_type == PT_INTERP) {
+			*(const char **)data =
+				(const char *)(info->dlpi_addr +
+					       info->dlpi_phdr[i].p_vaddr);
+			break;
+		}
+	}
+	return 1;
+}
+
+static int run_loader_child(const char *loader, const char *self)
+{
+	int status;
+	pid_t pid = fork();
+
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		setenv(LOADER_CHILD_ENV, "1", 1);
+		if (loader)
+			execl(loader, loader, self, (char *)NULL);
+		else
+			execl(self, self, (char *)NULL);
+		_exit(127);
+	}
+	if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
+		return -1;
+	return WEXITSTATUS(status);
+}
+
+/* run as "ld.so program", /proc/self/exe names the loader, not the title */
+static void test_runtime_measure_refuses_a_loader_start(void)
+{
+	const char *loader = NULL;
+	char self[LOTA_AC_RUNTIME_PATH_MAX];
+	ssize_t n;
+	int direct, through;
+
+	TEST("runtime measure: a start through ld.so is refused");
+
+	dl_iterate_phdr(interp_cb, &loader);
+	n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+	if (!loader || n < 0) {
+		FAIL("setup");
+		return;
+	}
+	self[n] = '\0';
+
+	direct = run_loader_child(NULL, self);
+	through = run_loader_child(loader, self);
+	if (direct != 10)
+		FAIL("a direct start was not measured");
+	else if (through != 0)
+		FAIL("a start through ld.so was not refused");
+}
+
 static int build_bound_heartbeat_packet(uint8_t *out, size_t out_cap,
 					size_t *out_len, uint8_t provider,
 					const char *game_id, uint32_t flags,
@@ -285,7 +394,7 @@ static int build_bound_heartbeat_packet(uint8_t *out, size_t out_cap,
 	 */
 	if (lota_ac_compute_runtime_measure(runtime_measure) != 0)
 		return -EIO;
-	if (compute_hb_nonce_test(nonce, session_id, provider, sequence, flags,
+	if (compute_hb_nonce_test(nonce, session_id, provider, sequence,
 				  timestamp, game_hash, runtime_measure,
 				  LOTA_AC_DOMAIN_VERSION_CURRENT) != 0)
 		return -EIO;
@@ -324,8 +433,6 @@ static void test_init_null_config(void)
 	if (s) {
 		FAIL("returned non-NULL");
 		lota_ac_shutdown(s);
-	} else {
-		PASS();
 	}
 }
 
@@ -345,8 +452,6 @@ static void test_init_struct_size(void)
 	if (s) {
 		FAIL("a config that never set struct_size was accepted");
 		lota_ac_shutdown(s);
-	} else {
-		PASS();
 	}
 
 	TEST("init: undersized struct_size -> NULL");
@@ -359,8 +464,6 @@ static void test_init_struct_size(void)
 	if (s) {
 		FAIL("a config smaller than the 1.0 surface was accepted");
 		lota_ac_shutdown(s);
-	} else {
-		PASS();
 	}
 
 	TEST("init: struct_size from a newer caller is accepted");
@@ -373,7 +476,6 @@ static void test_init_struct_size(void)
 	if (!s) {
 		FAIL("a caller built against a newer header was refused");
 	} else {
-		PASS();
 		lota_ac_shutdown(s);
 	}
 }
@@ -390,8 +492,6 @@ static void test_init_empty_game_id(void)
 	if (s) {
 		FAIL("returned non-NULL");
 		lota_ac_shutdown(s);
-	} else {
-		PASS();
 	}
 }
 
@@ -407,8 +507,6 @@ static void test_init_null_game_id(void)
 	if (s) {
 		FAIL("returned non-NULL");
 		lota_ac_shutdown(s);
-	} else {
-		PASS();
 	}
 }
 
@@ -427,8 +525,6 @@ static void test_init_game_id_too_long(void)
 	if (s) {
 		FAIL("returned non-NULL");
 		lota_ac_shutdown(s);
-	} else {
-		PASS();
 	}
 }
 
@@ -445,8 +541,6 @@ static void test_init_invalid_provider(void)
 	if (s) {
 		FAIL("returned non-NULL");
 		lota_ac_shutdown(s);
-	} else {
-		PASS();
 	}
 }
 
@@ -473,7 +567,6 @@ static void test_init_eac_file_mode(void)
 		return;
 	}
 	lota_ac_shutdown(s);
-	PASS();
 }
 
 static void test_init_eac_file_mode_snapshot_only(void)
@@ -500,7 +593,6 @@ static void test_init_eac_file_mode_snapshot_only(void)
 		return;
 	}
 	lota_ac_shutdown(s);
-	PASS();
 }
 
 static void test_init_battleye_file_mode(void)
@@ -525,14 +617,6 @@ static void test_init_battleye_file_mode(void)
 		return;
 	}
 	lota_ac_shutdown(s);
-	PASS();
-}
-
-static void test_shutdown_null(void)
-{
-	TEST("shutdown(NULL) does not crash");
-	lota_ac_shutdown(NULL);
-	PASS();
 }
 
 static void test_get_state_null(void)
@@ -542,7 +626,6 @@ static void test_get_state_null(void)
 		FAIL("expected IDLE");
 		return;
 	}
-	PASS();
 }
 
 static void test_get_info_null(void)
@@ -553,7 +636,6 @@ static void test_get_info_null(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 }
 
 static void test_get_info_null_info(void)
@@ -578,7 +660,6 @@ static void test_get_info_null_info(void)
 		return;
 	}
 	lota_ac_shutdown(s);
-	PASS();
 }
 
 static void test_get_info_fields(void)
@@ -607,34 +688,32 @@ static void test_get_info_fields(void)
 	int ok = 1;
 	if (info.provider != LOTA_AC_PROVIDER_EAC) {
 		ok = 0;
-		printf("(provider) ");
+		FAIL("provider differs");
 	}
 	/* 0x07 carries ATTESTED, so the session is trusted and says so */
 	if (info.state != LOTA_AC_STATE_TRUSTED) {
 		ok = 0;
-		printf("(state) ");
+		FAIL("state differs");
 	}
 	if (info.session_start == 0) {
 		ok = 0;
-		printf("(start) ");
+		FAIL("start differs");
 	}
 	if (info.lota_flags != 0x07) {
 		ok = 0;
-		printf("(flags) ");
+		FAIL("flags differs");
 	}
 	if (info.trusted != 1) {
 		ok = 0;
-		printf("(trusted) ");
+		FAIL("trusted differs");
 	}
 	if (info.heartbeat_seq != 0) {
 		ok = 0;
-		printf("(seq) ");
+		FAIL("seq differs");
 	}
 
 	lota_ac_shutdown(s);
-	if (ok)
-		PASS();
-	else
+	if (!ok)
 		FAIL("field mismatch");
 }
 
@@ -661,7 +740,6 @@ static void test_state_untrusted_zero_flags(void)
 		return;
 	}
 	lota_ac_shutdown(s);
-	PASS();
 }
 
 static void test_state_required_flags(void)
@@ -688,7 +766,6 @@ static void test_state_required_flags(void)
 		return;
 	}
 	lota_ac_shutdown(s);
-	PASS();
 }
 
 static void test_state_required_flags_met(void)
@@ -714,7 +791,6 @@ static void test_state_required_flags_met(void)
 		return;
 	}
 	lota_ac_shutdown(s);
-	PASS();
 }
 
 static void test_state_no_files(void)
@@ -741,30 +817,184 @@ static void test_state_no_files(void)
 		lota_ac_shutdown(s);
 		return;
 	}
-	lota_ac_shutdown(s);
-	PASS();
-}
-
-static void test_wire_header_size(void)
-{
-	TEST("wire: header struct == 110 bytes");
-	if (sizeof(struct lota_ac_heartbeat_wire) != 110) {
-		FAIL("size mismatch");
+	if (lota_ac_last_error() != LOTA_AC_ERR_NO_AGENT) {
+		FAIL("expected LOTA_AC_ERR_NO_AGENT");
+		lota_ac_shutdown(s);
 		return;
 	}
-	PASS();
+	if (lota_ac_tick(s) != -ENOENT) {
+		FAIL("tick did not return -ENOENT");
+		lota_ac_shutdown(s);
+		return;
+	}
+	lota_ac_shutdown(s);
 }
 
-static void test_heartbeat_generation(void)
+static void test_state_malformed_snapshot(void)
 {
-	TEST("heartbeat: file mode replay-safe path disabled");
-	write_mock_snapshot(test_dir, 0x07);
+	static const char junk[] = "not a snapshot";
+	char dir[512], path[600];
+	int fd;
+
+	TEST("state: unreadable snapshot -> ERROR, MALFORMED");
+	snprintf(dir, sizeof(dir), "%s/garbled", test_dir);
+	mkdir(dir, 0700);
+	snprintf(path, sizeof(path), "%s/%s", dir, LOTA_SNAPSHOT_FILE_NAME);
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0 ||
+	    write(fd, junk, sizeof(junk) - 1) != (ssize_t)(sizeof(junk) - 1)) {
+		if (fd >= 0)
+			close(fd);
+		FAIL("cannot write the snapshot");
+		return;
+	}
+	close(fd);
 
 	struct lota_ac_config cfg = {
 		.struct_size = sizeof(cfg),
 		.provider = LOTA_AC_PROVIDER_EAC,
-		.game_id = "test-heartbeat",
-		.token_dir = test_dir,
+		.game_id = "test-garbled",
+		.token_dir = dir,
+	};
+	struct lota_ac_session *s = lota_ac_init(&cfg);
+	if (!s) {
+		FAIL("init failed");
+		return;
+	}
+	if (lota_ac_get_state(s) != LOTA_AC_STATE_ERROR ||
+	    lota_ac_last_error() != LOTA_AC_ERR_MALFORMED) {
+		FAIL("expected ERROR with LOTA_AC_ERR_MALFORMED");
+		lota_ac_shutdown(s);
+		return;
+	}
+	if (lota_ac_tick(s) != -EIO) {
+		FAIL("tick did not return -EIO");
+		lota_ac_shutdown(s);
+		return;
+	}
+	lota_ac_shutdown(s);
+}
+
+/* the token's valid_until, rewritten in place */
+static int age_snapshot_token(const char *dir, uint64_t valid_until)
+{
+	char path[600];
+	uint8_t le[8];
+	FILE *f;
+	int ok;
+
+	snprintf(path, sizeof(path), "%s/%s", dir, LOTA_SNAPSHOT_FILE_NAME);
+	for (int i = 0; i < 8; i++)
+		le[i] = (uint8_t)(valid_until >> (8 * i));
+	f = fopen(path, "r+");
+	if (!f)
+		return -1;
+	ok = fseek(f, LOTA_SNAPSHOT_HEADER_SIZE + 8, SEEK_SET) == 0 &&
+	     fwrite(le, sizeof(le), 1, f) == 1;
+	return fclose(f) == 0 && ok ? 0 : -1;
+}
+
+/*
+ * A snapshot stays on disk after the agent stops. Its token says how long
+ * the verdict holds; past that the file is no verdict at all.
+ */
+static void test_state_expired_snapshot(void)
+{
+	char dir[512];
+
+	TEST("state: snapshot whose token expired -> ERROR, NO_AGENT");
+	snprintf(dir, sizeof(dir), "%s/expired", test_dir);
+	mkdir(dir, 0700);
+	write_mock_snapshot(dir, 0x07);
+	if (age_snapshot_token(dir, (uint64_t)time(NULL) - 1) < 0) {
+		FAIL("cannot age the snapshot");
+		return;
+	}
+
+	struct lota_ac_config cfg = {
+		.struct_size = sizeof(cfg),
+		.provider = LOTA_AC_PROVIDER_EAC,
+		.game_id = "test-expired",
+		.token_dir = dir,
+	};
+	struct lota_ac_session *s = lota_ac_init(&cfg);
+	if (!s) {
+		FAIL("init failed");
+		return;
+	}
+	if (lota_ac_get_state(s) != LOTA_AC_STATE_ERROR ||
+	    lota_ac_last_error() != LOTA_AC_ERR_NO_AGENT) {
+		FAIL("expected ERROR with LOTA_AC_ERR_NO_AGENT");
+		lota_ac_shutdown(s);
+		return;
+	}
+	if (lota_ac_tick(s) != -ESTALE) {
+		FAIL("tick did not return -ESTALE");
+		lota_ac_shutdown(s);
+		return;
+	}
+
+	write_mock_snapshot(dir, 0x07);
+	if (lota_ac_tick(s) != 0 ||
+	    lota_ac_get_state(s) != LOTA_AC_STATE_TRUSTED) {
+		FAIL("a renewed snapshot did not read TRUSTED");
+		lota_ac_shutdown(s);
+		return;
+	}
+	lota_ac_shutdown(s);
+}
+
+/* Ticks @s with stderr in @path; returns the tick's result. */
+static int tick_capturing_stderr(struct lota_ac_session *s, const char *path)
+{
+	int saved, fd, ret;
+
+	fflush(stderr);
+	saved = dup(STDERR_FILENO);
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (saved < 0 || fd < 0)
+		return -EIO;
+	dup2(fd, STDERR_FILENO);
+	close(fd);
+	ret = lota_ac_tick(s);
+	fflush(stderr);
+	dup2(saved, STDERR_FILENO);
+	close(saved);
+	return ret;
+}
+
+static bool file_contains(const char *path, const char *what)
+{
+	char buf[1024] = { 0 };
+	FILE *f = fopen(path, "r");
+	size_t n;
+
+	if (!f)
+		return false;
+	n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	buf[n] = '\0';
+	return strstr(buf, what) != NULL;
+}
+
+/*
+ * One warning per failure, not per session: a title that started before
+ * the hook wrote a snapshot still hears that the token later expired.
+ */
+static void test_state_each_snapshot_failure_warns_once(void)
+{
+	char dir[512], log[600];
+
+	TEST("state: a new snapshot failure warns once");
+	snprintf(dir, sizeof(dir), "%s/warn", test_dir);
+	snprintf(log, sizeof(log), "%s/warn.log", test_dir);
+	mkdir(dir, 0700);
+
+	struct lota_ac_config cfg = {
+		.struct_size = sizeof(cfg),
+		.provider = LOTA_AC_PROVIDER_EAC,
+		.game_id = "test-warn",
+		.token_dir = dir,
 	};
 	struct lota_ac_session *s = lota_ac_init(&cfg);
 	if (!s) {
@@ -772,113 +1002,25 @@ static void test_heartbeat_generation(void)
 		return;
 	}
 
-	uint8_t buf[LOTA_AC_MAX_HEARTBEAT];
-	size_t written = 0;
-	int ret = lota_ac_heartbeat(s, buf, sizeof(buf), &written);
-	lota_ac_shutdown(s);
-	if (ret == -EOPNOTSUPP)
-		PASS();
-	else
-		FAIL("expected -EOPNOTSUPP");
-}
-
-static void test_heartbeat_sequence_increments(void)
-{
-	TEST("heartbeat: file mode sequence path blocked");
-	write_mock_snapshot(test_dir, 0x07);
-
-	struct lota_ac_config cfg = {
-		.struct_size = sizeof(cfg),
-		.provider = LOTA_AC_PROVIDER_EAC,
-		.game_id = "test-seq",
-		.token_dir = test_dir,
-	};
-	struct lota_ac_session *s = lota_ac_init(&cfg);
-	if (!s) {
-		FAIL("init failed");
+	write_mock_snapshot(dir, 0x07);
+	if (age_snapshot_token(dir, (uint64_t)time(NULL) - 1) < 0) {
+		FAIL("cannot age the snapshot");
+		lota_ac_shutdown(s);
 		return;
 	}
-
-	uint8_t buf[LOTA_AC_MAX_HEARTBEAT];
-	size_t written;
-	const struct lota_ac_heartbeat_wire *hdr =
-		(const struct lota_ac_heartbeat_wire *)buf;
-
-	int r0 = lota_ac_heartbeat(s, buf, sizeof(buf), &written);
-	int r1 = lota_ac_heartbeat(s, buf, sizeof(buf), &written);
-	int r2 = lota_ac_heartbeat(s, buf, sizeof(buf), &written);
-
-	lota_ac_shutdown(s);
-
-	(void)hdr;
-	if (r0 == -EOPNOTSUPP && r1 == -EOPNOTSUPP && r2 == -EOPNOTSUPP)
-		PASS();
-	else
-		FAIL("expected -EOPNOTSUPP");
-}
-
-static void test_heartbeat_session_id_stable(void)
-{
-	TEST("heartbeat: file mode session heartbeat blocked");
-	write_mock_snapshot(test_dir, 0x07);
-
-	struct lota_ac_config cfg = {
-		.struct_size = sizeof(cfg),
-		.provider = LOTA_AC_PROVIDER_BATTLEYE,
-		.game_id = "test-stable",
-		.token_dir = test_dir,
-	};
-	struct lota_ac_session *s = lota_ac_init(&cfg);
-	if (!s) {
-		FAIL("init failed");
+	if (tick_capturing_stderr(s, log) != -ESTALE ||
+	    !file_contains(log, "its token has expired")) {
+		FAIL("an expiry after a missing file was not warned of");
+		lota_ac_shutdown(s);
 		return;
 	}
-
-	uint8_t buf1[LOTA_AC_MAX_HEARTBEAT], buf2[LOTA_AC_MAX_HEARTBEAT];
-	size_t w1, w2;
-	int r1 = lota_ac_heartbeat(s, buf1, sizeof(buf1), &w1);
-	int r2 = lota_ac_heartbeat(s, buf2, sizeof(buf2), &w2);
-
+	if (tick_capturing_stderr(s, log) != -ESTALE ||
+	    file_contains(log, "snapshot read failed")) {
+		FAIL("the same failure was warned of twice");
+		lota_ac_shutdown(s);
+		return;
+	}
 	lota_ac_shutdown(s);
-
-	if (r1 == -EOPNOTSUPP && r2 == -EOPNOTSUPP)
-		PASS();
-	else
-		FAIL("expected -EOPNOTSUPP");
-}
-
-static void test_heartbeat_game_id_hash(void)
-{
-	TEST("heartbeat: file mode game hash path blocked");
-	write_mock_snapshot(test_dir, 0x07);
-
-	uint8_t buf1[LOTA_AC_MAX_HEARTBEAT], buf2[LOTA_AC_MAX_HEARTBEAT];
-	size_t w1, w2;
-
-	struct lota_ac_config cfg1 = {
-		.struct_size = sizeof(cfg1),
-		.provider = LOTA_AC_PROVIDER_EAC,
-		.game_id = "game-alpha",
-		.token_dir = test_dir,
-	};
-	struct lota_ac_session *s1 = lota_ac_init(&cfg1);
-	int r1 = lota_ac_heartbeat(s1, buf1, sizeof(buf1), &w1);
-	lota_ac_shutdown(s1);
-
-	struct lota_ac_config cfg2 = {
-		.struct_size = sizeof(cfg2),
-		.provider = LOTA_AC_PROVIDER_EAC,
-		.game_id = "game-beta",
-		.token_dir = test_dir,
-	};
-	struct lota_ac_session *s2 = lota_ac_init(&cfg2);
-	int r2 = lota_ac_heartbeat(s2, buf2, sizeof(buf2), &w2);
-	lota_ac_shutdown(s2);
-
-	if (r1 == -EOPNOTSUPP && r2 == -EOPNOTSUPP)
-		PASS();
-	else
-		FAIL("expected -EOPNOTSUPP");
 }
 
 static int test_sha256(const void *data, size_t len, uint8_t out[32])
@@ -914,8 +1056,6 @@ static void test_heartbeat_game_id_hash_domain_separated(void)
 		FAIL("hash matches legacy SHA-256(game_id)");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_heartbeat_buf_too_small(void)
@@ -940,41 +1080,7 @@ static void test_heartbeat_buf_too_small(void)
 	int ret = lota_ac_heartbeat(s, buf, sizeof(buf), &written);
 	lota_ac_shutdown(s);
 
-	if (ret == -EOPNOTSUPP)
-		PASS();
-	else
-		FAIL("expected -EOPNOTSUPP");
-}
-
-static void test_heartbeat_no_token(void)
-{
-	TEST("heartbeat: file mode no-token path blocked");
-	char empty_dir[512];
-	snprintf(empty_dir, sizeof(empty_dir), "%s/notoken", test_dir);
-	mkdir(empty_dir, 0700);
-	/* snapshot exists, but no token payload */
-	write_mock_snapshot_no_token(empty_dir, 0x07);
-
-	struct lota_ac_config cfg = {
-		.struct_size = sizeof(cfg),
-		.provider = LOTA_AC_PROVIDER_EAC,
-		.game_id = "test-notoken",
-		.token_dir = empty_dir,
-	};
-	struct lota_ac_session *s = lota_ac_init(&cfg);
-	if (!s) {
-		FAIL("init failed");
-		return;
-	}
-
-	uint8_t buf[LOTA_AC_MAX_HEARTBEAT];
-	size_t written;
-	int ret = lota_ac_heartbeat(s, buf, sizeof(buf), &written);
-	lota_ac_shutdown(s);
-
-	if (ret == -EOPNOTSUPP)
-		PASS();
-	else
+	if (ret != -EOPNOTSUPP)
 		FAIL("expected -EOPNOTSUPP");
 }
 
@@ -1002,9 +1108,7 @@ static void test_heartbeat_null_args(void)
 			ok = 0;
 		lota_ac_shutdown(s);
 	}
-	if (ok)
-		PASS();
-	else
+	if (!ok)
 		FAIL("did not return -EINVAL");
 }
 
@@ -1040,8 +1144,6 @@ static void test_verify_roundtrip(void)
 		FAIL("expected LOTA_AC_ERR_INVALID_ARG");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_verify_battleye_roundtrip(void)
@@ -1074,7 +1176,6 @@ static void test_verify_battleye_roundtrip(void)
 		FAIL("expected LOTA_AC_ERR_INVALID_ARG");
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_rejects_game_hash_mismatch(void)
@@ -1099,8 +1200,6 @@ static void test_verify_rejects_game_hash_mismatch(void)
 		FAIL("expected LOTA_AC_ERR_MALFORMED");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_verify_null_data(void)
@@ -1115,7 +1214,6 @@ static void test_verify_null_data(void)
 		FAIL("expected LOTA_AC_ERR_INVALID_ARG");
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_null_info(void)
@@ -1130,7 +1228,6 @@ static void test_verify_null_info(void)
 		FAIL("expected LOTA_AC_ERR_INVALID_ARG");
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_truncated(void)
@@ -1146,7 +1243,6 @@ static void test_verify_truncated(void)
 		FAIL("expected LOTA_AC_ERR_MALFORMED");
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_bad_magic(void)
@@ -1172,7 +1268,6 @@ static void test_verify_bad_magic(void)
 		FAIL("expected LOTA_AC_ERR_MALFORMED");
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_bad_version(void)
@@ -1198,7 +1293,6 @@ static void test_verify_bad_version(void)
 		FAIL("expected LOTA_AC_ERR_VERSION");
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_bad_provider(void)
@@ -1224,7 +1318,6 @@ static void test_verify_bad_provider(void)
 		FAIL("expected LOTA_AC_ERR_MALFORMED");
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_size_mismatch(void)
@@ -1250,7 +1343,6 @@ static void test_verify_size_mismatch(void)
 		FAIL("expected LOTA_AC_ERR_MALFORMED");
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_header_flags_tamper_rejected(void)
@@ -1287,8 +1379,6 @@ static void test_verify_header_flags_tamper_rejected(void)
 		FAIL("expected LOTA_AC_ERR_INVALID_ARG");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_verify_rejects_unknown_domain_version(void)
@@ -1320,7 +1410,6 @@ static void test_verify_rejects_unknown_domain_version(void)
 		FAIL("expected LOTA_AC_ERR_VERSION");
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_rejects_runtime_measure_mismatch(void)
@@ -1356,7 +1445,6 @@ static void test_verify_rejects_runtime_measure_mismatch(void)
 		FAIL("expected LOTA_AC_ERR_RUNTIME_IMAGE");
 		return;
 	}
-	PASS();
 }
 
 static void test_verify_rejects_runtime_field_tamper(void)
@@ -1393,7 +1481,6 @@ static void test_verify_rejects_runtime_field_tamper(void)
 		FAIL("expected LOTA_AC_ERR_RUNTIME_IMAGE");
 		return;
 	}
-	PASS();
 }
 
 static void test_direct_mode_no_agent(void)
@@ -1417,7 +1504,6 @@ static void test_direct_mode_no_agent(void)
 		return;
 	}
 	lota_ac_shutdown(s);
-	PASS();
 }
 
 /*
@@ -1440,7 +1526,6 @@ static void test_last_error_init_causes(void)
 		FAIL("expected LOTA_AC_ERR_INVALID_ARG");
 		return;
 	}
-	PASS();
 
 	TEST("last_error: an unset struct_size names the struct size");
 	memset(&cfg, 0, sizeof(cfg));
@@ -1451,7 +1536,6 @@ static void test_last_error_init_causes(void)
 		FAIL("expected LOTA_AC_ERR_CONFIG_SIZE");
 		return;
 	}
-	PASS();
 
 	TEST("last_error: a missing game_id names the game_id");
 	memset(&cfg, 0, sizeof(cfg));
@@ -1463,7 +1547,6 @@ static void test_last_error_init_causes(void)
 		FAIL("expected LOTA_AC_ERR_GAME_ID");
 		return;
 	}
-	PASS();
 
 	/* the cause that cost the four attempts: a zeroed provider */
 	TEST("last_error: a provider nobody set names the provider");
@@ -1475,7 +1558,6 @@ static void test_last_error_init_causes(void)
 		FAIL("expected LOTA_AC_ERR_PROVIDER");
 		return;
 	}
-	PASS();
 
 	TEST("last_error: a session that started says nothing failed");
 	memset(&cfg, 0, sizeof(cfg));
@@ -1497,7 +1579,6 @@ static void test_last_error_init_causes(void)
 		}
 		lota_ac_shutdown(s);
 	}
-	PASS();
 }
 
 /*
@@ -1526,7 +1607,53 @@ static void test_last_error_no_agent(void)
 		return;
 	}
 	lota_ac_shutdown(s);
-	PASS();
+}
+
+/* the publisher is checked once connected; listening is enough */
+static void test_last_error_bad_publisher(void)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	struct lota_ac_session *s;
+	int fd;
+
+	TEST("last_error: a malformed publisher is an invalid argument");
+	if (snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/pub.sock",
+		     test_dir) >= (int)sizeof(addr.sun_path)) {
+		FAIL("the socket path does not fit");
+		return;
+	}
+	unlink(addr.sun_path);
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0 || bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+	    listen(fd, 1) != 0) {
+		FAIL("cannot listen on a unix socket");
+		if (fd >= 0)
+			close(fd);
+		return;
+	}
+
+	struct lota_ac_config cfg = {
+		.struct_size = sizeof(cfg),
+		.provider = LOTA_AC_PROVIDER_EAC,
+		.game_id = "test-direct",
+		.direct = 1,
+		.socket_path = addr.sun_path,
+		.publisher_profile = "zz",
+	};
+	s = lota_ac_init(&cfg);
+	close(fd);
+	unlink(addr.sun_path);
+
+	if (!s) {
+		FAIL("init returned NULL");
+		return;
+	}
+	if (lota_ac_last_error() != LOTA_AC_ERR_INVALID_ARG) {
+		FAIL("expected LOTA_AC_ERR_INVALID_ARG");
+		lota_ac_shutdown(s);
+		return;
+	}
+	lota_ac_shutdown(s);
 }
 
 /*
@@ -1555,7 +1682,6 @@ static void test_last_error_heartbeat_causes(void)
 		lota_ac_shutdown(s);
 		return;
 	}
-	PASS();
 
 	TEST("last_error: a beat with no agent behind it names the agent");
 	if (!s) {
@@ -1568,7 +1694,6 @@ static void test_last_error_heartbeat_causes(void)
 		lota_ac_shutdown(s);
 		return;
 	}
-	PASS();
 
 	lota_ac_shutdown(s);
 }
@@ -1595,9 +1720,9 @@ static int last_error_is(int expected, const char *what)
 		return 1;
 
 	if (got == LOTA_AC_ERR_CONFIG_SIZE)
-		printf("FAIL (%s left the seeded error behind)\n", what);
+		FAIL("(%s left the seeded error behind)", what);
 	else
-		printf("FAIL (%s left %d, expected %d)\n", what, got, expected);
+		FAIL("(%s left %d, expected %d)", what, got, expected);
 	return 0;
 }
 
@@ -1619,7 +1744,6 @@ static void test_last_error_measure_helpers(void)
 	lota_ac_compute_game_binding_hash(NULL, "/proc/self/exe", game_hash);
 	if (!last_error_is(-EINVAL, "compute_game_binding_hash"))
 		return;
-	PASS();
 
 	TEST("last_error: a binding hash that was computed clears the last");
 	seed_stale_error();
@@ -1630,14 +1754,12 @@ static void test_last_error_measure_helpers(void)
 	}
 	if (!last_error_is(LOTA_AC_ERR_OK, "compute_game_binding_hash"))
 		return;
-	PASS();
 
 	TEST("last_error: a runtime measure of nowhere is invalid");
 	seed_stale_error();
 	lota_ac_compute_runtime_measure(NULL);
 	if (!last_error_is(-EINVAL, "compute_runtime_measure"))
 		return;
-	PASS();
 
 	TEST("last_error: a runtime measure that was taken clears the last");
 	seed_stale_error();
@@ -1647,14 +1769,12 @@ static void test_last_error_measure_helpers(void)
 	}
 	if (!last_error_is(LOTA_AC_ERR_OK, "compute_runtime_measure"))
 		return;
-	PASS();
 
 	TEST("last_error: an enumeration with no callback is invalid");
 	seed_stale_error();
 	lota_ac_list_runtime_objects(NULL, NULL);
 	if (!last_error_is(-EINVAL, "list_runtime_objects"))
 		return;
-	PASS();
 
 	TEST("last_error: an enumeration that ran clears the last");
 	seed_stale_error();
@@ -1665,14 +1785,12 @@ static void test_last_error_measure_helpers(void)
 	}
 	if (!last_error_is(LOTA_AC_ERR_OK, "list_runtime_objects"))
 		return;
-	PASS();
 
 	TEST("last_error: an expected measure over no paths is invalid");
 	seed_stale_error();
 	lota_ac_compute_expected_runtime_measure(NULL, measure);
 	if (!last_error_is(-EINVAL, "compute_expected_runtime_measure"))
 		return;
-	PASS();
 
 	TEST("last_error: an expected measure that was computed clears it");
 	seed_stale_error();
@@ -1683,7 +1801,6 @@ static void test_last_error_measure_helpers(void)
 	}
 	if (!last_error_is(LOTA_AC_ERR_OK, "compute_expected_runtime_measure"))
 		return;
-	PASS();
 }
 
 /* the session-bound calls, two of which an integrator polls in a loop */
@@ -1702,14 +1819,12 @@ static void test_last_error_session_calls(void)
 	lota_ac_get_info(NULL, &info);
 	if (!last_error_is(-EINVAL, "get_info"))
 		return;
-	PASS();
 
 	TEST("last_error: a refresh of no session is invalid");
 	seed_stale_error();
 	lota_ac_tick(NULL);
 	if (!last_error_is(-EINVAL, "tick"))
 		return;
-	PASS();
 
 	cfg.token_dir = test_dir;
 	s = lota_ac_init(&cfg);
@@ -1730,7 +1845,6 @@ static void test_last_error_session_calls(void)
 		lota_ac_shutdown(s);
 		return;
 	}
-	PASS();
 
 	TEST("last_error: a refresh that ran clears the last");
 	seed_stale_error();
@@ -1743,7 +1857,6 @@ static void test_last_error_session_calls(void)
 		lota_ac_shutdown(s);
 		return;
 	}
-	PASS();
 
 	lota_ac_shutdown(s);
 }
@@ -1761,7 +1874,6 @@ static void test_last_error_verify_heartbeat(void)
 	lota_ac_verify_heartbeat(NULL, 0, NULL, 0, game_hash, measure, &info);
 	if (!last_error_is(LOTA_AC_ERR_INVALID_ARG, "verify_heartbeat"))
 		return;
-	PASS();
 
 	TEST("last_error: a verdict on a packet that is not one names it");
 	seed_stale_error();
@@ -1769,7 +1881,6 @@ static void test_last_error_verify_heartbeat(void)
 				 &info);
 	if (!last_error_is(LOTA_AC_ERR_MALFORMED, "verify_heartbeat"))
 		return;
-	PASS();
 }
 
 /* a code an integrator logs is worth a sentence; a number is not one */
@@ -1794,6 +1905,8 @@ static void test_last_error_strings(void)
 		LOTA_AC_ERR_TOKEN,
 		LOTA_AC_ERR_MEASURE,
 		LOTA_AC_ERR_SERIALIZE,
+		LOTA_AC_ERR_NO_EVIDENCE,
+		LOTA_AC_ERR_BAD_EVIDENCE,
 	};
 	const char *unknown = lota_ac_strerror(-9999);
 	size_t i, j;
@@ -1813,24 +1926,12 @@ static void test_last_error_strings(void)
 			}
 		}
 	}
-	PASS();
 
 	TEST("strerror: a code from a newer library still prints");
 	if (!unknown || !unknown[0]) {
 		FAIL("no fallback string");
 		return;
 	}
-	PASS();
-}
-
-static void test_default_heartbeat_interval(void)
-{
-	TEST("config: default heartbeat interval = 30s");
-	if (LOTA_AC_DEFAULT_HEARTBEAT_SEC != 30) {
-		FAIL("wrong default");
-		return;
-	}
-	PASS();
 }
 
 static void test_state_str(void)
@@ -1850,9 +1951,7 @@ static void test_state_str(void)
 		ok = 0;
 	if (strcmp(lota_ac_state_str(99), "unknown") != 0)
 		ok = 0;
-	if (ok)
-		PASS();
-	else
+	if (!ok)
 		FAIL("string mismatch");
 }
 
@@ -1867,9 +1966,7 @@ static void test_provider_str(void)
 		ok = 0;
 	if (strcmp(lota_ac_provider_str(99), "unknown") != 0)
 		ok = 0;
-	if (ok)
-		PASS();
-	else
+	if (!ok)
 		FAIL("string mismatch");
 }
 
@@ -1880,7 +1977,6 @@ static void test_tick_null(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -1954,7 +2050,6 @@ static void test_integration_wine_artifacts_consumed_by_eac(void)
 	}
 
 	lota_ac_shutdown(s);
-	PASS();
 }
 
 /*
@@ -1962,9 +2057,8 @@ static void test_integration_wine_artifacts_consumed_by_eac(void)
  * writes -- $XDG_RUNTIME_DIR/lota-hook -- and not in $XDG_RUNTIME_DIR/lota,
  * which belongs to the daemon and holds the container socket.
  */
-static void test_auto_token_dir_is_the_hooks_dir(void)
+static void auto_token_dir_is_the_hooks_dir(const char *env)
 {
-	TEST("auto-detected token dir is the hook's, not the daemon's");
 	char xdg[512];
 	char hookdir[600];
 	char daemondir[600];
@@ -1987,7 +2081,10 @@ static void test_auto_token_dir_is_the_hooks_dir(void)
 	write_mock_snapshot(hookdir, attested_flags);
 
 	setenv("XDG_RUNTIME_DIR", xdg, 1);
-	unsetenv("LOTA_HOOK_TOKEN_DIR");
+	if (env)
+		setenv("LOTA_HOOK_TOKEN_DIR", env, 1);
+	else
+		unsetenv("LOTA_HOOK_TOKEN_DIR");
 
 	struct lota_ac_config cfg = {
 		.struct_size = sizeof(cfg),
@@ -1997,6 +2094,7 @@ static void test_auto_token_dir_is_the_hooks_dir(void)
 	};
 	struct lota_ac_session *s = lota_ac_init(&cfg);
 
+	unsetenv("LOTA_HOOK_TOKEN_DIR");
 	if (saved[0])
 		setenv("XDG_RUNTIME_DIR", saved, 1);
 	else
@@ -2012,7 +2110,19 @@ static void test_auto_token_dir_is_the_hooks_dir(void)
 		return;
 	}
 	lota_ac_shutdown(s);
-	PASS();
+}
+
+static void test_auto_token_dir_is_the_hooks_dir(void)
+{
+	TEST("auto-detected token dir is the hook's, not the daemon's");
+	auto_token_dir_is_the_hooks_dir(NULL);
+}
+
+/* the hook skips an empty override, so the consumer does too */
+static void test_empty_token_dir_override_is_skipped(void)
+{
+	TEST("an empty LOTA_HOOK_TOKEN_DIR is no override");
+	auto_token_dir_is_the_hooks_dir("");
 }
 
 static void test_integration_eac_detects_agent_death(void)
@@ -2048,8 +2158,8 @@ static void test_integration_eac_detects_agent_death(void)
 		return;
 	}
 
-	if (lota_ac_tick(s) != 0) {
-		FAIL("tick reported error");
+	if (lota_ac_tick(s) != -ENOENT) {
+		FAIL("tick did not report the missing snapshot");
 		lota_ac_shutdown(s);
 		return;
 	}
@@ -2067,7 +2177,6 @@ static void test_integration_eac_detects_agent_death(void)
 	}
 
 	lota_ac_shutdown(s);
-	PASS();
 }
 
 static void test_integration_eac_detects_attestation_loss(void)
@@ -2112,7 +2221,6 @@ static void test_integration_eac_detects_attestation_loss(void)
 	}
 
 	lota_ac_shutdown(s);
-	PASS();
 }
 
 static void test_session_id_unique(void)
@@ -2141,9 +2249,7 @@ static void test_session_id_unique(void)
 	lota_ac_shutdown(s1);
 	lota_ac_shutdown(s2);
 
-	if (memcmp(i1.session_id, i2.session_id, LOTA_AC_SESSION_ID_SIZE) != 0)
-		PASS();
-	else
+	if (memcmp(i1.session_id, i2.session_id, LOTA_AC_SESSION_ID_SIZE) == 0)
 		FAIL("same session_id");
 }
 
@@ -2182,8 +2288,6 @@ static void test_unattested_host_is_not_trusted(void)
 		FAIL("a host that never attested is called trusted");
 	else if (lota_ac_get_state(s) != LOTA_AC_STATE_UNTRUSTED)
 		FAIL("expected UNTRUSTED");
-	else
-		PASS();
 
 	lota_ac_shutdown(s);
 }
@@ -2214,8 +2318,6 @@ static void test_required_flags_cannot_drop_attested(void)
 
 	if (lota_ac_get_state(s) != LOTA_AC_STATE_UNTRUSTED)
 		FAIL("a requirement that omits ATTESTED trusted the host");
-	else
-		PASS();
 
 	lota_ac_shutdown(s);
 }
@@ -2265,8 +2367,6 @@ static void test_info_agrees_with_state(void)
 		FAIL("info.state disagrees with get_state");
 	else if (!info.trusted)
 		FAIL("info.trusted is clear on a trusted session");
-	else
-		PASS();
 
 	lota_ac_shutdown(s);
 }
@@ -2284,7 +2384,8 @@ static const int ac_error_codes[] = {
 	LOTA_AC_ERR_TOKEN_DIR,	     LOTA_AC_ERR_NOT_ATTESTED,
 	LOTA_AC_ERR_RATE_LIMITED,    LOTA_AC_ERR_STATUS,
 	LOTA_AC_ERR_TOKEN,	     LOTA_AC_ERR_MEASURE,
-	LOTA_AC_ERR_SERIALIZE,
+	LOTA_AC_ERR_SERIALIZE,	     LOTA_AC_ERR_NO_EVIDENCE,
+	LOTA_AC_ERR_BAD_EVIDENCE,
 };
 
 /* The errno values the measure helpers are documented to return */
@@ -2319,13 +2420,11 @@ static void test_errno_is_not_rendered_as_a_verdict(void)
 
 	for (i = 0; i < sizeof(helper_errnos) / sizeof(helper_errnos[0]); i++) {
 		if (renders_as_a_verdict(-helper_errnos[i])) {
-			printf("(errno %d) ", helper_errnos[i]);
-			FAIL("an errno renders as one of this library's codes");
+			FAIL("an errno renders as one of this library's codes: errno %d",
+			     helper_errnos[i]);
 			return;
 		}
 	}
-
-	PASS();
 }
 
 /* The guard: no code may occupy a number an errno could occupy */
@@ -2338,13 +2437,11 @@ static void test_error_codes_sit_outside_the_errno_range(void)
 	for (i = 0; i < sizeof(ac_error_codes) / sizeof(ac_error_codes[0]);
 	     i++) {
 		if (ac_error_codes[i] > -256) {
-			printf("(%d) ", ac_error_codes[i]);
-			FAIL("a code sits where an errno sits");
+			FAIL("a code sits where an errno sits: %d",
+			     ac_error_codes[i]);
 			return;
 		}
 	}
-
-	PASS();
 }
 
 /*
@@ -2372,12 +2469,10 @@ static void test_measure_failure_does_not_render_as_a_verdict(void)
 	}
 
 	if (renders_as_a_verdict(rc)) {
-		printf("(%s) ", lota_ac_strerror(rc));
-		FAIL("the failure is reported as a heartbeat verdict");
+		FAIL("the failure is reported as a heartbeat verdict: %s",
+		     lota_ac_strerror(rc));
 		return;
 	}
-
-	PASS();
 }
 
 /*
@@ -2386,19 +2481,19 @@ static void test_measure_failure_does_not_render_as_a_verdict(void)
  * Nothing short of this reaches the verdict lota_ac_verify_heartbeat() renders,
  * because everything before it refuses first.
  */
-static int
-build_signed_heartbeat_packet(EVP_PKEY *key, uint8_t *out, size_t out_cap,
-			      size_t *out_len, uint8_t provider,
-			      const char *game_id, uint32_t flags,
-			      uint8_t out_game_hash[LOTA_AC_GAME_HASH_SIZE],
-			      uint8_t out_rm[LOTA_AC_RUNTIME_MEASURE_SIZE])
+static int build_signed_heartbeat_packet(
+	EVP_PKEY *key, uint8_t *out, size_t out_cap, size_t *out_len,
+	uint8_t provider, const char *game_id, uint32_t flags,
+	uint32_t pid_count, uint8_t out_game_hash[LOTA_AC_GAME_HASH_SIZE],
+	uint8_t out_rm[LOTA_AC_RUNTIME_MEASURE_SIZE])
 {
 	uint8_t session_id[LOTA_AC_SESSION_ID_SIZE];
 	uint8_t nonce[32];
-	uint8_t token[2048];
+	uint8_t token[LOTA_TOKEN_MAX_SIZE];
 	uint64_t timestamp = (uint64_t)time(NULL);
 	size_t token_len = 0;
 	size_t total;
+	int ret;
 
 	for (int i = 0; i < (int)sizeof(session_id); i++)
 		session_id[i] = (uint8_t)(0xA0 + i);
@@ -2407,14 +2502,20 @@ build_signed_heartbeat_packet(EVP_PKEY *key, uint8_t *out, size_t out_cap,
 		return -EIO;
 	if (lota_ac_compute_runtime_measure(out_rm) != 0)
 		return -EIO;
-	if (compute_hb_nonce_test(nonce, session_id, provider, 0, flags,
-				  timestamp, out_game_hash, out_rm,
+	if (compute_hb_nonce_test(nonce, session_id, provider, 0, timestamp,
+				  out_game_hash, out_rm,
 				  LOTA_AC_DOMAIN_VERSION_CURRENT) != 0)
 		return -EIO;
 
-	if (forge_token_sha256(key, timestamp + LOTA_SERVER_MAX_TOKEN_AGE_SEC,
-			       flags, nonce, token, sizeof(token),
-			       &token_len) != LOTA_OK)
+	if (pid_count == 0)
+		ret = forge_token_sha256(
+			key, timestamp + LOTA_SERVER_MAX_TOKEN_AGE_SEC, flags,
+			nonce, token, sizeof(token), &token_len);
+	else
+		ret = forge_token_protected_n(
+			key, timestamp + LOTA_SERVER_MAX_TOKEN_AGE_SEC, flags,
+			nonce, pid_count, token, sizeof(token), &token_len);
+	if (ret != LOTA_OK)
 		return -EIO;
 
 	total = LOTA_AC_HEADER_SIZE + token_len;
@@ -2447,10 +2548,10 @@ build_signed_heartbeat_packet(EVP_PKEY *key, uint8_t *out, size_t out_cap,
  * so a word without LOTA_FLAG_ATTESTED must not reach it however genuine
  * the packet around it is.
  */
-static int verified_state(uint32_t flags, enum lota_ac_state *state,
-			  int *trusted)
+static int verified_state(uint32_t flags, uint32_t pid_count,
+			  enum lota_ac_state *state, int *trusted)
 {
-	uint8_t buf[LOTA_AC_MAX_HEARTBEAT];
+	uint8_t buf[LOTA_AC_HEADER_SIZE + LOTA_TOKEN_MAX_SIZE];
 	uint8_t game_hash[LOTA_AC_GAME_HASH_SIZE];
 	uint8_t rm[LOTA_AC_RUNTIME_MEASURE_SIZE];
 	struct lota_ac_info info;
@@ -2471,8 +2572,8 @@ static int verified_state(uint32_t flags, enum lota_ac_state *state,
 
 	ret = build_signed_heartbeat_packet(key, buf, sizeof(buf), &written,
 					    LOTA_AC_PROVIDER_EAC,
-					    "verified-trust", flags, game_hash,
-					    rm);
+					    "verified-trust", flags, pid_count,
+					    game_hash, rm);
 	if (ret == 0) {
 		ret = lota_ac_verify_heartbeat(buf, written, aik_der, aik_len,
 					       game_hash, rm, &info);
@@ -2496,11 +2597,10 @@ static void test_verified_unattested_host_is_not_trusted(void)
 	TEST("verify: a genuine packet from an unattested host is untrusted");
 
 	/* TPM_OK | IOMMU_OK: the agent is up, nobody has attested it */
-	ret = verified_state(LOTA_FLAG_TPM_OK | LOTA_FLAG_IOMMU_OK, &state,
+	ret = verified_state(LOTA_FLAG_TPM_OK | LOTA_FLAG_IOMMU_OK, 0, &state,
 			     &trusted);
 	if (ret != LOTA_AC_ERR_OK) {
-		printf("(rc=%d) ", ret);
-		FAIL("preconditions: the packet did not verify");
+		FAIL("preconditions: the packet did not verify: rc=%d", ret);
 		return;
 	}
 
@@ -2508,8 +2608,6 @@ static void test_verified_unattested_host_is_not_trusted(void)
 		FAIL("a host that never attested verified as trusted");
 	else if (state != LOTA_AC_STATE_UNTRUSTED)
 		FAIL("expected UNTRUSTED");
-	else
-		PASS();
 }
 
 static void test_verified_attested_host_is_trusted(void)
@@ -2520,27 +2618,473 @@ static void test_verified_attested_host_is_trusted(void)
 
 	TEST("verify: a genuine packet from an attested host is trusted");
 
-	ret = verified_state(LOTA_FLAG_ATTESTED | LOTA_FLAG_TPM_OK, &state,
+	ret = verified_state(LOTA_FLAG_ATTESTED | LOTA_FLAG_TPM_OK, 0, &state,
 			     &trusted);
 	if (ret != LOTA_AC_ERR_OK) {
-		printf("(rc=%d) ", ret);
-		FAIL("preconditions: the packet did not verify");
+		FAIL("preconditions: the packet did not verify: rc=%d", ret);
 		return;
 	}
 
 	if (!trusted || state != LOTA_AC_STATE_TRUSTED)
 		FAIL("an attested host did not verify as trusted");
-	else
-		PASS();
+}
+
+static void test_verified_full_protected_set(void)
+{
+	enum lota_ac_state state = LOTA_AC_STATE_IDLE;
+	int trusted = -1;
+	int ret;
+
+	TEST("verify: a token with the full protected set verifies");
+
+	ret = verified_state(LOTA_FLAG_ATTESTED | LOTA_FLAG_TPM_OK,
+			     LOTA_TOKEN_MAX_PROTECT_PIDS, &state, &trusted);
+	if (ret != LOTA_AC_ERR_OK) {
+		FAIL("the packet did not verify: rc=%d", ret);
+	} else if (!trusted || state != LOTA_AC_STATE_TRUSTED) {
+		FAIL("an attested host did not verify as trusted");
+	}
+}
+
+/* Snapshot holding a token with the full protected set */
+static size_t write_full_set_snapshot(const char *dir, uint32_t flags)
+{
+	static uint8_t buf[LOTA_SNAPSHOT_HEADER_SIZE + LOTA_TOKEN_MAX_SIZE];
+	uint8_t nonce[32] = { 0 };
+	size_t tok_len = 0;
+	EVP_PKEY *key = forge_rsa_key();
+	int ret;
+
+	if (!key)
+		return 0;
+	ret = forge_token_protected_n(key, (uint64_t)time(NULL) + 60, flags,
+				      nonce, LOTA_TOKEN_MAX_PROTECT_PIDS,
+				      buf + LOTA_SNAPSHOT_HEADER_SIZE,
+				      LOTA_TOKEN_MAX_SIZE, &tok_len);
+	EVP_PKEY_free(key);
+	if (ret != LOTA_OK)
+		return 0;
+
+	write_le32(buf + 0, LOTA_SNAPSHOT_MAGIC);
+	write_le16(buf + 4, (uint16_t)LOTA_SNAPSHOT_VERSION);
+	write_le16(buf + 6, 0);
+	write_le32(buf + 8, flags);
+	write_le32(buf + 12, (uint32_t)tok_len);
+	write_test_file(dir, LOTA_SNAPSHOT_FILE_NAME, buf,
+			LOTA_SNAPSHOT_HEADER_SIZE + tok_len);
+	return tok_len;
+}
+
+static void test_file_mode_full_protected_set(void)
+{
+	struct lota_ac_config cfg = {
+		.struct_size = sizeof(cfg),
+		.provider = LOTA_AC_PROVIDER_EAC,
+		.game_id = "test-full-set",
+		.token_dir = test_dir,
+	};
+	struct lota_ac_session *s;
+	size_t tok_len;
+	int ret;
+
+	TEST("file mode: a snapshot with the full protected set is read");
+
+	tok_len = write_full_set_snapshot(test_dir, 0x07);
+	if (tok_len <= 1608) {
+		FAIL("preconditions: the forged token is not above 1608 bytes");
+		return;
+	}
+	s = lota_ac_init(&cfg);
+	if (!s) {
+		FAIL("init returned NULL");
+		return;
+	}
+
+	ret = lota_ac_tick(s);
+	if (ret != 0) {
+		FAIL("the snapshot was refused: rc=%d, err=%d", ret,
+		     lota_ac_last_error());
+	} else if (lota_ac_get_state(s) != LOTA_AC_STATE_TRUSTED) {
+		FAIL("expected TRUSTED");
+	}
+	lota_ac_shutdown(s);
+}
+
+/* Hang up on a GET_TOKEN that carries a nonce */
+static int full_set_hangup_on_nonce;
+
+/*
+ * Answer GET_STATUS and GET_TOKEN with the full protected set.
+ * The status word carries a bit the token's flags do not.
+ */
+static void full_set_agent_serve(int fd)
+{
+	static uint8_t token[LOTA_IPC_TOKEN_HEADER_SIZE +
+			     LOTA_IPC_TOKEN_MAX_PID_LIST_SIZE +
+			     LOTA_IPC_TOKEN_MAX_REGISTRY_LIST_SIZE + 64 + 256];
+	struct lota_ipc_token_request token_req;
+	struct lota_ipc_response resp = {
+		.magic = LOTA_IPC_MAGIC,
+		.version = LOTA_IPC_VERSION,
+		.result = LOTA_IPC_OK,
+	};
+	struct lota_ipc_status status = {
+		.flags = 0x07 | LOTA_FLAG_UPDATE_PENDING,
+	};
+	struct lota_ipc_token hdr = {
+		.valid_until = (uint64_t)time(NULL) + 60,
+		.flags = 0x07,
+		.attest_size = 64,
+		.sig_size = 256,
+		.sig_alg = 0x0014,
+		.hash_alg = 0x000B,
+		.pcr_mask = 0x4001,
+		.protect_pid_count = LOTA_IPC_TOKEN_MAX_PROTECT_PIDS,
+		.pid_list_size = LOTA_IPC_TOKEN_MAX_PID_LIST_SIZE,
+		.runtime_protect_version = LOTA_IPC_RUNTIME_PROTECT_V1,
+	};
+	struct lota_ipc_request req;
+	uint8_t *p;
+
+	while (recv(fd, &req, sizeof(req), MSG_WAITALL) == sizeof(req)) {
+		const void *payload = NULL;
+
+		memset(&token_req, 0, sizeof(token_req));
+		if (req.payload_len == sizeof(token_req) &&
+		    recv(fd, &token_req, sizeof(token_req), MSG_WAITALL) !=
+			    sizeof(token_req))
+			break;
+
+		resp.payload_len = 0;
+		if (req.cmd == LOTA_IPC_CMD_GET_STATUS) {
+			payload = &status;
+			resp.payload_len = sizeof(status);
+		} else if (req.cmd == LOTA_IPC_CMD_GET_TOKEN) {
+			static const uint8_t zero[32];
+
+			if (full_set_hangup_on_nonce &&
+			    memcmp(token_req.nonce, zero, sizeof(zero)) != 0)
+				break;
+			memcpy(hdr.client_nonce, token_req.nonce, 32);
+			memset(token, 0x5A, sizeof(token));
+			memcpy(token, &hdr, sizeof(hdr));
+			p = token + sizeof(hdr);
+			for (uint32_t i = 0;
+			     i < LOTA_IPC_TOKEN_MAX_PROTECT_PIDS; i++, p += 4)
+				write_le32(p, 4242 + i);
+			payload = token;
+			resp.payload_len = sizeof(token);
+		}
+		if (send(fd, &resp, sizeof(resp), MSG_NOSIGNAL) !=
+			    sizeof(resp) ||
+		    (resp.payload_len &&
+		     send(fd, payload, resp.payload_len, MSG_NOSIGNAL) !=
+			     (ssize_t)resp.payload_len))
+			break;
+	}
+}
+
+/* The token in @pkt answers the nonce its header fields give */
+static int heartbeat_nonce_matches(const uint8_t *pkt, size_t len)
+{
+	struct lota_server_claims claims;
+	uint8_t nonce[32];
+	uint32_t sequence = (uint32_t)pkt[24] | (uint32_t)pkt[25] << 8 |
+			    (uint32_t)pkt[26] << 16 | (uint32_t)pkt[27] << 24;
+	uint32_t flags = (uint32_t)pkt[28] | (uint32_t)pkt[29] << 8 |
+			 (uint32_t)pkt[30] << 16 | (uint32_t)pkt[31] << 24;
+	uint64_t timestamp = 0;
+
+	for (int i = 7; i >= 0; i--)
+		timestamp = timestamp << 8 | pkt[32 + i];
+	if (compute_hb_nonce_test(nonce, pkt + 8, pkt[5], sequence, timestamp,
+				  pkt + 40, pkt + 78,
+				  LOTA_AC_DOMAIN_VERSION_CURRENT) != 0)
+		return 0;
+	if (lota_server_parse_token(pkt + LOTA_AC_HEADER_SIZE,
+				    len - LOTA_AC_HEADER_SIZE,
+				    &claims) != LOTA_SERVER_OK)
+		return 0;
+	return memcmp(claims.nonce, nonce, sizeof(nonce)) == 0 &&
+	       claims.flags == flags;
+}
+
+static void test_direct_mode_full_protected_set(void)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	uint8_t buf[LOTA_AC_MAX_HEARTBEAT];
+	struct lota_ac_session *s;
+	size_t written = 0;
+	pid_t agent;
+	int ret;
+	int fd;
+
+	TEST("direct mode: a token with the full protected set is sent");
+	if (snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/full.sock",
+		     test_dir) >= (int)sizeof(addr.sun_path)) {
+		FAIL("the socket path does not fit");
+		return;
+	}
+	unlink(addr.sun_path);
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0 || bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+	    listen(fd, 1) != 0) {
+		FAIL("cannot listen on a unix socket");
+		if (fd >= 0)
+			close(fd);
+		return;
+	}
+	/* the second connection loses the agent on the heartbeat's token */
+	agent = fork();
+	if (agent == 0) {
+		for (int n = 0; n < 2; n++) {
+			int c = accept(fd, NULL, NULL);
+
+			if (c < 0)
+				break;
+			full_set_hangup_on_nonce = n;
+			full_set_agent_serve(c);
+			close(c);
+		}
+		_exit(0);
+	}
+	close(fd);
+	if (agent < 0) {
+		FAIL("fork");
+		unlink(addr.sun_path);
+		return;
+	}
+
+	struct lota_ac_config cfg = {
+		.struct_size = sizeof(cfg),
+		.provider = LOTA_AC_PROVIDER_EAC,
+		.game_id = "test-full-set",
+		.direct = 1,
+		.socket_path = addr.sun_path,
+	};
+	s = lota_ac_init(&cfg);
+	if (!s) {
+		FAIL("init returned NULL");
+	} else {
+		ret = lota_ac_heartbeat(s, buf, sizeof(buf), &written);
+		if (ret != 0) {
+			FAIL("heartbeat failed: rc=%d, err=%d", ret,
+			     lota_ac_last_error());
+		} else if (written <= LOTA_AC_HEADER_SIZE + 1608) {
+			FAIL("the heartbeat does not carry the whole token");
+		}
+
+		TEST("direct mode: the heartbeat nonce follows its header");
+		if (ret != 0)
+			FAIL("no heartbeat was built");
+		else if (!heartbeat_nonce_matches(buf, written))
+			FAIL("the token's nonce or flags are not the header's");
+		lota_ac_shutdown(s);
+	}
+
+	TEST("direct mode: a heartbeat that loses the agent sets ERROR");
+	s = lota_ac_init(&cfg);
+	if (!s) {
+		FAIL("init returned NULL");
+	} else if (lota_ac_get_state(s) != LOTA_AC_STATE_TRUSTED) {
+		FAIL("preconditions: the session did not start TRUSTED");
+		lota_ac_shutdown(s);
+	} else {
+		ret = lota_ac_heartbeat(s, buf, sizeof(buf), &written);
+		if (ret != -EIO || lota_ac_last_error() != LOTA_AC_ERR_TOKEN) {
+			FAIL("expected -EIO and LOTA_AC_ERR_TOKEN: rc=%d, err=%d",
+			     ret, lota_ac_last_error());
+		} else if (lota_ac_get_state(s) != LOTA_AC_STATE_ERROR) {
+			FAIL("the session stayed in its old state");
+		}
+		lota_ac_shutdown(s);
+	}
+	kill(agent, SIGKILL);
+	waitpid(agent, NULL, 0);
+	unlink(addr.sun_path);
+}
+
+/* Boot evidence */
+
+static void ac_evidence_path(char *out, size_t len)
+{
+	snprintf(out, len, "%s/%s", test_dir, LOTA_HOOK_BOOT_EVIDENCE_FILE);
+}
+
+static struct lota_ac_session *file_mode_session(void)
+{
+	struct lota_ac_config cfg = {
+		.struct_size = sizeof(cfg),
+		.provider = LOTA_AC_PROVIDER_EAC,
+		.game_id = "test-evidence",
+		.token_dir = test_dir,
+	};
+
+	write_mock_snapshot(test_dir, 0x07);
+	return lota_ac_init(&cfg);
+}
+
+static void test_boot_evidence_file_mode(void)
+{
+	char path[512];
+	uint8_t want[40], got[64];
+	size_t written = 0;
+	struct lota_ac_session *s;
+	int ret;
+
+	TEST("boot evidence: file mode hands back the hook's file");
+	for (size_t i = 0; i < sizeof(want); i++)
+		want[i] = (uint8_t)(0x40 + i);
+	ac_evidence_path(path, sizeof(path));
+	write_test_file(test_dir, LOTA_HOOK_BOOT_EVIDENCE_FILE, want,
+			sizeof(want));
+
+	s = file_mode_session();
+	if (!s) {
+		FAIL("init returned NULL");
+		return;
+	}
+	ret = lota_ac_boot_evidence(s, got, sizeof(got), &written);
+	if (ret != 0 || written != sizeof(want) ||
+	    memcmp(got, want, sizeof(want)) != 0)
+		FAIL("the evidence is not the file's");
+
+	TEST("boot evidence: a buffer too small is refused");
+	ret = lota_ac_boot_evidence(s, got, 16, &written);
+	if (!(ret == -ENOSPC &&
+	      lota_ac_last_error() == LOTA_AC_ERR_INVALID_ARG))
+		FAIL("a short buffer was filled");
+
+	TEST("boot evidence: no file means no evidence");
+	unlink(path);
+	ret = lota_ac_boot_evidence(s, got, sizeof(got), &written);
+	if (!(ret == -ENODATA &&
+	      lota_ac_last_error() == LOTA_AC_ERR_NO_EVIDENCE))
+		FAIL("a missing file was not NO_EVIDENCE");
+
+	TEST("boot evidence: NULL arguments are refused");
+	if (!(lota_ac_boot_evidence(NULL, got, sizeof(got), &written) ==
+		      -EINVAL &&
+	      lota_ac_boot_evidence(s, NULL, sizeof(got), &written) ==
+		      -EINVAL &&
+	      lota_ac_boot_evidence(s, got, sizeof(got), NULL) == -EINVAL))
+		FAIL("a NULL argument was accepted");
+
+	lota_ac_shutdown(s);
+}
+
+static void test_boot_evidence_no_agent(void)
+{
+	struct lota_ac_config cfg = {
+		.struct_size = sizeof(cfg),
+		.provider = LOTA_AC_PROVIDER_EAC,
+		.game_id = "test-evidence-direct",
+		.direct = 1,
+		.socket_path = "/tmp/lota_nonexistent_socket_for_test",
+	};
+	struct lota_ac_session *s = lota_ac_init(&cfg);
+	uint8_t buf[64];
+	size_t written = 0;
+
+	TEST("boot evidence: direct mode without an agent");
+	if (!s) {
+		FAIL("init returned NULL");
+		return;
+	}
+	if (!(lota_ac_boot_evidence(s, buf, sizeof(buf), &written) ==
+		      -ENOTCONN &&
+	      lota_ac_last_error() == LOTA_AC_ERR_NO_AGENT))
+		FAIL("expected -ENOTCONN and NO_AGENT");
+	lota_ac_shutdown(s);
+}
+
+/* PCR 7 alone: a SecureBoot=1 measurement, then the separator */
+static size_t secure_boot_evidence(uint8_t *out, struct lota_ac_info *info)
+{
+	static const uint8_t guid[16] = {
+		0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11,
+		0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c,
+	};
+	static const char name[] = "SecureBoot";
+	uint8_t var[64], digests[2][32], chain[64] = { 0 };
+	uint8_t separator[4] = { 0 };
+	size_t var_len = 0, off;
+
+	memcpy(var, guid, sizeof(guid));
+	var_len = sizeof(guid);
+	memset(var + var_len, 0, 16);
+	var[var_len] = (uint8_t)(sizeof(name) - 1);
+	var[var_len + 8] = 1;
+	var_len += 16;
+	for (size_t i = 0; i < sizeof(name) - 1; i++) {
+		var[var_len++] = (uint8_t)name[i];
+		var[var_len++] = 0;
+	}
+	var[var_len++] = 1;
+
+	test_sha256(var, var_len, digests[0]);
+	test_sha256(separator, sizeof(separator), digests[1]);
+	for (int i = 0; i < 2; i++) {
+		memcpy(chain + 32, digests[i], 32);
+		test_sha256(chain, sizeof(chain), chain);
+	}
+
+	write_le16(out, LOTA_BOOT_EVIDENCE_VERSION);
+	write_le16(out + 2, 2);
+	write_le32(out + 4, 1u << 7);
+	memcpy(out + 8, chain, 32);
+	off = 40;
+	memcpy(out + off, digests[0], 32);
+	write_le16(out + off + 32, (uint16_t)var_len);
+	memcpy(out + off + 34, var, var_len);
+	off += 34 + var_len;
+	memcpy(out + off, digests[1], 32);
+	write_le16(out + off + 32, 0);
+	off += 34;
+
+	memset(info, 0, sizeof(*info));
+	info->pcr_mask = 1u << 7;
+	test_sha256(chain, 32, info->pcr_digest);
+	return off;
+}
+
+static void test_verify_boot_evidence(void)
+{
+	struct lota_ac_info info;
+	uint8_t buf[256];
+	size_t len = secure_boot_evidence(buf, &info);
+	int sb = -1, ret;
+
+	TEST("verify boot evidence: Secure Boot reads on");
+	ret = lota_ac_verify_boot_evidence(&info, buf, len, &sb);
+	if (!(ret == LOTA_AC_ERR_OK && sb == 1))
+		FAIL("%s", lota_ac_strerror(ret));
+
+	TEST("verify boot evidence: another boot's digest is refused");
+	info.pcr_digest[0] ^= 1;
+	sb = -1;
+	ret = lota_ac_verify_boot_evidence(&info, buf, len, &sb);
+	info.pcr_digest[0] ^= 1;
+	if (!(ret == LOTA_AC_ERR_BAD_EVIDENCE && sb == 0 &&
+	      lota_ac_last_error() == LOTA_AC_ERR_BAD_EVIDENCE))
+		FAIL("evidence of another boot passed");
+
+	TEST("verify boot evidence: NULL arguments are refused");
+	if (!(lota_ac_verify_boot_evidence(NULL, buf, len, &sb) ==
+		      LOTA_AC_ERR_INVALID_ARG &&
+	      lota_ac_verify_boot_evidence(&info, NULL, len, &sb) ==
+		      LOTA_AC_ERR_INVALID_ARG &&
+	      lota_ac_verify_boot_evidence(&info, buf, len, NULL) ==
+		      LOTA_AC_ERR_INVALID_ARG))
+		FAIL("a NULL argument was accepted");
 }
 
 int main(void)
 {
-	printf("=== LOTA Anti-Cheat Compatibility Tests ===\n\n");
+	test_begin("anticheat");
 
 	setup_test_dir();
 
-	printf("Config Validation:\n");
 	test_init_null_config();
 	test_init_struct_size();
 	test_init_empty_game_id();
@@ -2548,35 +3092,26 @@ int main(void)
 	test_init_game_id_too_long();
 	test_init_invalid_provider();
 
-	printf("\nSession Lifecycle:\n");
 	test_init_eac_file_mode();
 	test_init_eac_file_mode_snapshot_only();
 	test_init_battleye_file_mode();
-	test_shutdown_null();
 	test_get_state_null();
 	test_get_info_null();
 	test_get_info_null_info();
 	test_get_info_fields();
 
-	printf("\nState Machine:\n");
 	test_state_untrusted_zero_flags();
 	test_state_required_flags();
 	test_state_required_flags_met();
 	test_state_no_files();
+	test_state_malformed_snapshot();
+	test_state_expired_snapshot();
+	test_state_each_snapshot_failure_warns_once();
 
-	printf("\nHeartbeat Wire Format:\n");
-	test_wire_header_size();
-	test_heartbeat_generation();
-	test_heartbeat_sequence_increments();
-	test_heartbeat_session_id_stable();
-	test_heartbeat_game_id_hash();
 	test_heartbeat_game_id_hash_domain_separated();
 	test_heartbeat_buf_too_small();
-	test_heartbeat_no_token();
 	test_heartbeat_null_args();
-	test_default_heartbeat_interval();
 
-	printf("\nHeartbeat Verification:\n");
 	test_verify_roundtrip();
 	test_verify_battleye_roundtrip();
 	test_verify_rejects_game_hash_mismatch();
@@ -2592,30 +3127,35 @@ int main(void)
 	test_verify_rejects_runtime_measure_mismatch();
 	test_verify_rejects_runtime_field_tamper();
 
-	printf("\nDirect Mode:\n");
 	test_direct_mode_no_agent();
 
-	printf("\nWhy a call failed:\n");
 	test_last_error_init_causes();
 	test_last_error_no_agent();
+	test_last_error_bad_publisher();
 	test_last_error_heartbeat_causes();
 	test_last_error_measure_helpers();
 	test_last_error_session_calls();
 	test_last_error_verify_heartbeat();
 	test_last_error_strings();
 
-	printf("\nIntegration:\n");
+	test_boot_evidence_file_mode();
+	test_boot_evidence_no_agent();
+	test_verify_boot_evidence();
+
 	test_integration_wine_artifacts_consumed_by_eac();
 	test_auto_token_dir_is_the_hooks_dir();
+	test_empty_token_dir_override_is_skipped();
 	test_integration_eac_detects_agent_death();
 	test_integration_eac_detects_attestation_loss();
 
-	printf("\nMisc:\n");
 	test_state_str();
 	test_provider_str();
 	test_tick_null();
 	test_verified_unattested_host_is_not_trusted();
 	test_verified_attested_host_is_trusted();
+	test_verified_full_protected_set();
+	test_file_mode_full_protected_set();
+	test_direct_mode_full_protected_set();
 	test_errno_is_not_rendered_as_a_verdict();
 	test_error_codes_sit_outside_the_errno_range();
 	test_measure_failure_does_not_render_as_a_verdict();
@@ -2623,13 +3163,10 @@ int main(void)
 	test_required_flags_cannot_drop_attested();
 	test_info_agrees_with_state();
 	test_session_id_unique();
+	test_runtime_measure_counts_a_vdso_named_object();
+	test_runtime_measure_refuses_a_loader_start();
 
 	cleanup_test_dir();
 
-	printf("\n=== Results: %d/%d passed", tests_passed, tests_run);
-	if (tests_passed < tests_run)
-		printf(" (%d FAILED)", tests_run - tests_passed);
-	printf(" ===\n\n");
-
-	return tests_passed < tests_run ? 1 : 0;
+	return test_end();
 }

@@ -4,8 +4,9 @@
 #
 # tests/integration/test_trust_pong_freeze_streak.sh
 #
-# trust_pong freezes after two consecutive UNTRUSTED verdicts, as its
-# overlay and both demo READMEs promise; one flaky verdict must not.
+# trust_pong freezes after two consecutive UNTRUSTED heartbeats, as its
+# overlay and both demo READMEs promise; one flaky heartbeat must not,
+# however often it is polled.
 # Driven through the binary: the rule lives in the render loop.
 #
 # Requires:
@@ -17,6 +18,9 @@
 
 set -uo pipefail
 
+. "$(dirname "$0")/../lib/test.sh"
+test_begin "trust pong streak"
+
 export LC_ALL=C
 
 REPO_DIR=$(cd "$(dirname "$0")/../.." && pwd)
@@ -24,12 +28,12 @@ BUILD_DIR="${BUILD_DIR:-${LOTA_BUILD_DIR:-$REPO_DIR/build}}"
 GAME_BIN="${LOTA_TRUST_PONG:-$BUILD_DIR/examples/trust_pong}"
 
 if ! command -v python3 >/dev/null 2>&1; then
-    echo "[trust-pong] python3 not installed" >&2
-    exit 2
+    FAIL "python3 not installed"
+    test_end
 fi
 if [[ ! -x "$GAME_BIN" ]]; then
-    echo "[trust-pong] $GAME_BIN not built; run 'make examples'" >&2
-    exit 2
+    FAIL "%s not built; run 'make examples'" "$GAME_BIN"
+    test_end
 fi
 
 WORK_DIR=$(mktemp -d)
@@ -38,9 +42,11 @@ cleanup() {
     [[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null
     rm -rf "$WORK_DIR"
 }
-trap cleanup EXIT
+test_cleanup cleanup
 
-# One verdict per /state request; the last one repeats once exhausted.
+# One "<state> <verdict_seq> <updated_at_unix>" line per /state request;
+# the last one repeats once exhausted.
+# A new verdict_seq or updated_at_unix is a new heartbeat.
 cat >"$WORK_DIR/verdict_server.py" <<'PY'
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -62,11 +68,13 @@ class Handler(BaseHTTPRequestHandler):
         if not self.path.startswith("/state"):
             self.send_error(404)
             return
-        state = states[len(served)] if len(served) < len(states) else states[-1]
-        served.append(state)
+        line = states[len(served)] if len(served) < len(states) else states[-1]
+        state, seq, at = line.split()
+        served.append(line)
         with open(sys.argv[2], "a") as log:
-            log.write(state + "\n")
-        self._json('{"state":"%s","license":"lota-demo-CS2-clone"}' % state)
+            log.write(line + "\n")
+        self._json('{"state":"%s","license":"lota-demo-CS2-clone",'
+                   '"updated_at_unix":%s,"verdict_seq":%s}' % (state, at, seq))
 
     def do_POST(self):
         # refuse the nonce handshake; the client stays OFFLINE and polls
@@ -81,8 +89,6 @@ with open(sys.argv[3], "w") as f:
     f.write(str(httpd.server_address[1]))
 httpd.serve_forever()
 PY
-
-failures=0
 
 run_case() { # <label> <seconds> <state>...
     local label="$1" seconds="$2"
@@ -101,7 +107,7 @@ run_case() { # <label> <seconds> <state>...
         sleep 0.1
     done
     if [[ -z "$port" ]]; then
-        echo "[trust-pong] $label: verdict server never bound" >&2
+        FAIL "%s: verdict server never bound" "$label"
         return 1
     fi
 
@@ -117,35 +123,50 @@ run_case() { # <label> <seconds> <state>...
 served_count() { grep -c . "$WORK_DIR/$1/served"; }
 freeze_line() { grep 'session terminated after' "$WORK_DIR/$1/stderr"; }
 
+stderr_of() { sed -n '1,20p' "$WORK_DIR/$1/stderr"; }
+
 # one UNTRUSTED between TRUSTED ones: absorbed
-run_case one-untrusted 8 TRUSTED TRUSTED UNTRUSTED TRUSTED TRUSTED TRUSTED
+TEST "one UNTRUSTED response leaves the session running"
+run_case one-untrusted 8 "TRUSTED 1 1" "TRUSTED 2 2" "UNTRUSTED 3 3" \
+         "TRUSTED 4 4" "TRUSTED 5 5" "TRUSTED 6 6"
 if [[ $(served_count one-untrusted) -lt 4 ]]; then
-    echo "[trust-pong] one-untrusted: the client asked for $(served_count one-untrusted) verdicts, too few to judge" >&2
-    failures=$((failures + 1))
+    FAIL "the client asked for %d verdicts, too few to judge" \
+         "$(served_count one-untrusted)"
 elif freeze_line one-untrusted >/dev/null; then
-    echo "[trust-pong] FAIL: one UNTRUSTED response ended the session:" >&2
-    freeze_line one-untrusted >&2
-    failures=$((failures + 1))
-else
-    echo "[trust-pong] ok: one UNTRUSTED response leaves the session running"
+    FAIL "%s" "$(freeze_line one-untrusted)"
+fi
+
+# one UNTRUSTED heartbeat polled again and again: absorbed
+TEST "one UNTRUSTED heartbeat, polled again, is absorbed"
+run_case one-heartbeat 8 "TRUSTED 1 1" "UNTRUSTED 2 2"
+if [[ $(served_count one-heartbeat) -lt 4 ]]; then
+    FAIL "too few polls to judge"
+elif freeze_line one-heartbeat >/dev/null; then
+    FAIL "%s" "$(freeze_line one-heartbeat)"
 fi
 
 # two in a row: session ends
-run_case two-untrusted 8 TRUSTED UNTRUSTED UNTRUSTED TRUSTED TRUSTED TRUSTED
+TEST "two consecutive UNTRUSTED responses end the session"
+run_case two-untrusted 8 "TRUSTED 1 1" "UNTRUSTED 2 2" "UNTRUSTED 3 3" \
+         "TRUSTED 4 4" "TRUSTED 5 5" "TRUSTED 6 6"
 if ! freeze_line two-untrusted >/dev/null; then
-    echo "[trust-pong] FAIL: two consecutive UNTRUSTED responses did not end the session" >&2
-    sed -n '1,20p' "$WORK_DIR/two-untrusted/stderr" >&2
-    failures=$((failures + 1))
+    FAIL "%s" "$(stderr_of two-untrusted)"
 elif ! freeze_line two-untrusted | grep -q 'after 2 consecutive'; then
-    echo "[trust-pong] FAIL: the session ended on a streak that is not two:" >&2
-    freeze_line two-untrusted >&2
-    failures=$((failures + 1))
-else
-    echo "[trust-pong] ok: two consecutive UNTRUSTED responses end the session"
+    FAIL "a streak that is not two: %s" "$(freeze_line two-untrusted)"
 fi
 
-if [[ $failures -ne 0 ]]; then
-    echo "[trust-pong] $failures check(s) failed" >&2
-    exit 1
-fi
-echo "[trust-pong] PASS"
+# two in a row within one second: session ends
+TEST "two UNTRUSTED heartbeats in one second end the session"
+run_case same-second 8 "TRUSTED 1 1" "UNTRUSTED 2 2" "UNTRUSTED 3 2" \
+         "TRUSTED 4 3" "TRUSTED 5 3"
+freeze_line same-second | grep -q 'after 2 consecutive' ||
+    FAIL "%s" "$(stderr_of same-second)"
+
+# a restarted server numbers its verdicts from 1 again
+TEST "a heartbeat after a server restart is counted"
+run_case restart 8 "UNTRUSTED 1 10" "PENDING 0 0" "PENDING 0 0" \
+         "UNTRUSTED 1 12"
+freeze_line restart | grep -q 'after 2 consecutive' ||
+    FAIL "%s" "$(stderr_of restart)"
+
+test_end

@@ -16,35 +16,27 @@
  * A stage the run applied says so in words of its own, apart from a stage that
  * found nothing to do, so an upgrade transcript shows what the upgrade redid.
  *
+ * The summary of what a report carries, shown before enrollment, lists the
+ * sections of struct lota_attestation_report and nothing it does not carry.
+ *
  * A run that stops for a reboot quotes the stage's reason in a sentence of its
- * own, and stage notes mostly end in a full stop already.
+ * own, and stage notes mostly end in a full stop already. The checkpoint names
+ * the stages that wait for the boot, and says the run changed the boot chain
+ * only when it did: a floor configured before the run is not its change.
+ *
+ * --resume says what starts the agent after its reboot from the units that
+ * are enabled, and says so when nothing does.
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 
+#include "test.h"
 #include "../installer/install.h"
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-55s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
+#include "../installer/probe.h"
+#include "../installer/run.h"
 
 static char note[4096];
 
@@ -55,7 +47,7 @@ static int stage_named(const char *title)
 	for (i = 0; i < install_stage_count; i++)
 		if (strcmp(install_stages[i].title, title) == 0)
 			return i;
-	fprintf(stderr, "no stage titled '%s'\n", title);
+	FAIL("no stage titled '%s'", title);
 	exit(1);
 }
 
@@ -75,7 +67,7 @@ static int names_only(const int *deferred, int n)
 		for (j = 0; j < n; j++)
 			left |= deferred[j] == i;
 		if (says(install_stages[i].title) != left) {
-			FAIL(note);
+			FAIL("%s", note);
 			return 0;
 		}
 	}
@@ -94,11 +86,10 @@ static void test_one_deferred_stage_is_named_alone(void)
 	d[0] = stage_named("Kernel integrity floor on the cmdline");
 	install_unattended_checkpoint(note, sizeof(note), d, 1);
 	if (says("initramfs") || says("IMA")) {
-		FAIL(note);
+		FAIL("%s", note);
 		return;
 	}
-	if (names_only(d, 1))
-		PASS();
+	names_only(d, 1);
 }
 
 static void test_the_initramfs_stage_alone(void)
@@ -109,11 +100,10 @@ static void test_the_initramfs_stage_alone(void)
 	d[0] = stage_named("Boot-time PCR14 lock in the initramfs");
 	install_unattended_checkpoint(note, sizeof(note), d, 1);
 	if (says("integrity floor") || says("IMA")) {
-		FAIL(note);
+		FAIL("%s", note);
 		return;
 	}
-	if (names_only(d, 1))
-		PASS();
+	names_only(d, 1);
 }
 
 static void test_two_deferred_stages_are_both_named(void)
@@ -125,11 +115,10 @@ static void test_two_deferred_stages_are_both_named(void)
 	d[1] = stage_named("Kernel integrity floor on the cmdline");
 	install_unattended_checkpoint(note, sizeof(note), d, 2);
 	if (says("IMA")) {
-		FAIL(note);
+		FAIL("%s", note);
 		return;
 	}
-	if (names_only(d, 2))
-		PASS();
+	names_only(d, 2);
 }
 
 /*
@@ -149,10 +138,9 @@ static void test_a_deferral_is_not_success(void)
 
 		snprintf(msg, sizeof(msg), "exit %d, want %d", rc,
 			 EXIT_INSTALL_DEFERRED);
-		FAIL(msg);
+		FAIL("%s", msg);
 		return;
 	}
-	PASS();
 }
 
 static void test_the_codes_are_distinct(void)
@@ -169,7 +157,6 @@ static void test_the_codes_are_distinct(void)
 				FAIL("two outcomes share a code");
 				return;
 			}
-	PASS();
 }
 
 static void reboot_sentence_ends_once(const char *reason)
@@ -181,11 +168,9 @@ static void reboot_sentence_ends_once(const char *reason)
 	len = strlen(buf);
 	if (!strstr(buf, "Reboot is required") ||
 	    !strstr(buf, "hardware reset"))
-		FAIL(buf);
+		FAIL("%s", buf);
 	else if (len < 2 || buf[len - 1] != '.' || buf[len - 2] == '.')
-		FAIL(buf);
-	else
-		PASS();
+		FAIL("%s", buf);
 }
 
 static void test_a_reboot_reason_that_ends_in_a_stop(void)
@@ -207,23 +192,20 @@ static void test_an_applied_stage_says_so(void)
 
 	TEST("a stage applied in this run is not already satisfied");
 	if (r == UI_DONE || strcmp(ui_result_word(r), done) == 0) {
-		FAIL(ui_result_word(r));
+		FAIL("%s", ui_result_word(r));
 		return;
 	}
 	if (!strstr(ui_result_word(r), "applied")) {
-		FAIL(ui_result_word(r));
+		FAIL("%s", ui_result_word(r));
 		return;
 	}
-	PASS();
 }
 
 static void test_an_untouched_stage_keeps_its_word(void)
 {
 	TEST("a stage with nothing to do is still already satisfied");
 	if (install_stage_result(STAGE_DONE, 0) != UI_DONE)
-		FAIL(ui_result_word(install_stage_result(STAGE_DONE, 0)));
-	else
-		PASS();
+		FAIL("%s", ui_result_word(install_stage_result(STAGE_DONE, 0)));
 }
 
 static void test_applied_changes_only_a_satisfied_stage(void)
@@ -237,15 +219,279 @@ static void test_applied_changes_only_a_satisfied_stage(void)
 	for (i = 0; i < sizeof(other) / sizeof(other[0]); i++)
 		if (install_stage_result(other[i], 1) !=
 		    install_stage_result(other[i], 0)) {
-			FAIL(ui_result_word(install_stage_result(other[i], 1)));
+			FAIL("%s",
+			     ui_result_word(install_stage_result(other[i], 1)));
 			return;
 		}
-	PASS();
+}
+
+/*
+ * First place in s where closing punctuation runs straight into a capital,
+ * or NULL. A dotted name ("lota.conf") is not caught.
+ */
+static const char *run_together(const char *s)
+{
+	for (; s && s[0] && s[1]; s++) {
+		if (!strchr(".:;?!)", s[0]))
+			continue;
+		if (isupper((unsigned char)s[1]))
+			return s;
+	}
+	return NULL;
+}
+
+static void test_every_explanation_is_spaced(void)
+{
+	int bad = 0;
+
+	TEST("no stage explanation runs two sentences together");
+	for (int i = 0; i < install_stage_count; i++) {
+		const char *text = install_stages[i].explain;
+		const char *at = run_together(text);
+
+		if (!at)
+			continue;
+		/* enough either side of the join to find it in the source */
+		if (at - text > 12)
+			at -= 12;
+		FAIL("stage %d: ...%.30s...", i + 1, at);
+		bad++;
+	}
+	if (bad)
+		FAIL("%d explanation(s) above", bad);
+}
+
+static void test_every_title_is_spaced(void)
+{
+	TEST("no stage title runs two sentences together");
+	for (int i = 0; i < install_stage_count; i++) {
+		if (run_together(install_stages[i].title)) {
+			FAIL("%s", install_stages[i].title);
+			return;
+		}
+	}
+}
+
+/*
+ * A stage outside the boot chain that still probes pending after its apply
+ * has not worked, whatever an earlier stage did to the boot chain.
+ */
+static void test_the_report_summary_matches_the_report(void)
+{
+	static const char *const carried[] = {
+		"PCR values",
+		"quote",
+		"AIK public key",
+		"AIK certificate",
+		"Agent hash",
+		"kernel measurement digest",
+		"IOMMU",
+		"Security state flags",
+		"event log",
+		"ESRT",
+		"MOK list",
+		"TPM quote",
+		"LSM is loaded",
+		"bench mode",
+		"lost events",
+		"has none",
+		"empty when it cannot be read",
+		"ptrace rules",
+	};
+	static const char *const absent[] = { "recently executed", "PIDs",
+					      "endorsement key's public",
+					      "policy keys" };
+	size_t i;
+
+	TEST("the report summary lists the sections a report carries");
+	for (i = 0; i < sizeof(carried) / sizeof(carried[0]); i++)
+		if (!strstr(install_telemetry_summary, carried[i])) {
+			FAIL("%s", carried[i]);
+			return;
+		}
+	for (i = 0; i < sizeof(absent) / sizeof(absent[0]); i++)
+		if (strstr(install_telemetry_summary, absent[i])) {
+			FAIL("%s", absent[i]);
+			return;
+		}
+}
+
+static void test_only_a_boot_path_stage_waits_for_the_reboot(void)
+{
+	struct install_ctx ctx;
+	const struct stage *fence;
+	const struct stage *cmdline;
+
+	TEST("pending after apply waits for the reboot only on the boot path");
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.reboot_needed = 1;
+	fence = &install_stages[stage_named("SELinux fence on the TPM device")];
+	cmdline = &install_stages[stage_named(
+		"Kernel integrity floor on the cmdline")];
+	if (install_stage_after_apply(fence, &ctx, STAGE_PENDING) !=
+	    STAGE_PENDING) {
+		FAIL("a failed SELinux stage reads as waiting for the reboot");
+		return;
+	}
+	if (install_stage_after_apply(cmdline, &ctx, STAGE_PENDING) !=
+	    STAGE_REBOOT) {
+		FAIL("the cmdline stage does not wait for the reboot");
+		return;
+	}
+}
+
+static enum stage_state barrier_note(struct install_ctx *ctx)
+{
+	const struct stage *b =
+		&install_stages[stage_named("Reboot checkpoint")];
+
+	return b->probe(ctx, note, sizeof(note));
+}
+
+static void test_a_configured_floor_is_no_change(void)
+{
+	struct install_ctx ctx;
+	int floor = stage_named("Kernel integrity floor on the cmdline");
+
+	TEST("a floor set before this run is not named as a change");
+	memset(&ctx, 0, sizeof(ctx));
+	install_stage_waits_reboot(&ctx, floor);
+	if (barrier_note(&ctx) != STAGE_REBOOT) {
+		FAIL("the checkpoint does not wait for the reboot");
+		return;
+	}
+	if (says("changed") || !says(install_stages[floor].title) ||
+	    !says("is configured and takes effect on the next boot")) {
+		FAIL("%s", note);
+		return;
+	}
+}
+
+static void test_a_rebuilt_initramfs_is_a_change(void)
+{
+	struct install_ctx ctx;
+	int lock = stage_named("Boot-time PCR14 lock in the initramfs");
+	int floor = stage_named("Kernel integrity floor on the cmdline");
+	char want[256];
+
+	TEST("a run that rebuilt the initramfs names what waits");
+	memset(&ctx, 0, sizeof(ctx));
+	/* the lock probes DONE after dracut, the floor waits from before */
+	ctx.reboot_needed = 1;
+	ctx.boot_changed = 1u << lock;
+	install_stage_waits_reboot(&ctx, floor);
+	if (barrier_note(&ctx) != STAGE_REBOOT) {
+		FAIL("the checkpoint does not wait for the reboot");
+		return;
+	}
+	snprintf(want, sizeof(want), "This run changed the boot chain: '%s'.",
+		 install_stages[lock].title);
+	if (!says(want) || says("IMA")) {
+		FAIL("%s", note);
+		return;
+	}
+	snprintf(want, sizeof(want),
+		 "'%s' is configured and takes effect on the next boot.",
+		 install_stages[floor].title);
+	if (!says(want)) {
+		FAIL("%s", note);
+		return;
+	}
+}
+
+static void test_resume_names_what_starts_the_agent(void)
+{
+	struct probe_service_state st;
+	const char *say;
+
+	TEST("resume: an enabled service starts the agent with the boot");
+	memset(&st, 0, sizeof(st));
+	st.agent_enabled = 1;
+	st.socket_enabled = 1;
+	say = install_resume_start(&st);
+	if (!strstr(say, "starts with the boot") || strstr(say, "socket")) {
+		FAIL("%s", say);
+		return;
+	}
+
+	TEST("resume: a socket alone starts it on the first connection");
+	st.agent_enabled = 0;
+	say = install_resume_start(&st);
+	if (!strstr(say, "first connection to lota-agent.socket")) {
+		FAIL("%s", say);
+		return;
+	}
+
+	TEST("resume: with neither enabled nothing starts the agent");
+	st.socket_enabled = 0;
+	say = install_resume_start(&st);
+	if (!strstr(say, "Nothing starts the agent") ||
+	    !strstr(say, "sudo lota-install")) {
+		FAIL("%s", say);
+		return;
+	}
+}
+
+/* Set once the child says its TERM trap is in place */
+static int child_ready;
+
+static void sink_line(void *ud, const char *text)
+{
+	(void)ud;
+	if (strstr(text, "ready"))
+		child_ready = 1;
+}
+
+static void sink_status(void *ud, const char *label, int running,
+			enum ui_result r, double secs)
+{
+	(void)ud;
+	(void)label;
+	(void)running;
+	(void)r;
+	(void)secs;
+}
+
+static void sink_tick(void *ud)
+{
+	(void)ud;
+}
+
+static int abort_once_ready(void *ud)
+{
+	(void)ud;
+	return child_ready;
+}
+
+/* A child that answers the abort's SIGTERM with exit 0 has not finished */
+static void test_an_aborted_command_is_not_a_success(void)
+{
+	static const char *const argv[] = {
+		"sh", "-c",
+		"trap 'kill $!; exit 0' TERM; echo ready; sleep 5 & wait", NULL
+	};
+	const struct ui_sink sink = {
+		.line = sink_line,
+		.status = sink_status,
+		.tick = sink_tick,
+		.abort = abort_once_ready,
+	};
+	struct ui ui;
+	int rc;
+
+	TEST("a command the user aborted does not report 0");
+	memset(&ui, 0, sizeof(ui));
+	ui.sink = &sink;
+	rc = run_cmd(&ui, "abort", argv);
+	if (rc == 0) {
+		FAIL("the aborted command reads as done");
+		return;
+	}
 }
 
 int main(void)
 {
-	printf("\n=== lota-install: the unattended checkpoint ===\n");
+	test_begin("installer checkpoint");
 
 	test_one_deferred_stage_is_named_alone();
 	test_the_initramfs_stage_alone();
@@ -257,7 +503,14 @@ int main(void)
 	test_an_applied_stage_says_so();
 	test_an_untouched_stage_keeps_its_word();
 	test_applied_changes_only_a_satisfied_stage();
+	test_every_explanation_is_spaced();
+	test_every_title_is_spaced();
+	test_the_report_summary_matches_the_report();
+	test_only_a_boot_path_stage_waits_for_the_reboot();
+	test_a_configured_floor_is_no_change();
+	test_a_rebuilt_initramfs_is_a_change();
+	test_resume_names_what_starts_the_agent();
+	test_an_aborted_command_is_not_a_success();
 
-	printf("\nPassed: %d / %d\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

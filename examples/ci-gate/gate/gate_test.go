@@ -35,6 +35,7 @@ type tokenOpts struct {
 	nonce      [32]byte
 	signWith   *rsa.PrivateKey
 	corruptSig bool
+	noExpiry   bool // valid_until 0
 }
 
 func newGate(t *testing.T, key *rsa.PrivateKey, required uint32,
@@ -55,9 +56,12 @@ func mintToken(t *testing.T, opts tokenOpts) []byte {
 	t.Helper()
 
 	validUntil := uint64(time.Now().Add(opts.validFor).Unix())
+	if opts.noExpiry {
+		validUntil = 0
+	}
 	pcrMask := uint32(0x4083)
 	policyDigest := [32]byte{0xA1, 0xB2, 0xC3}
-	runtimeDigest := emptyRuntimeProtectDigest()
+	runtimeDigest := verifysdk.ComputeRuntimeProtectDigest(nil, nil)
 
 	pcrDigest := make([]byte, 32)
 	for i := range pcrDigest {
@@ -79,28 +83,12 @@ func mintToken(t *testing.T, opts tokenOpts) []byte {
 	}
 
 	token, err := verifysdk.SerializeToken(validUntil, opts.flags, opts.nonce,
-		0x0014, 0x000B, pcrMask, policyDigest, runtimeDigest, nil, attest, sig)
+		0x0014, 0x000B, pcrMask, policyDigest, runtimeDigest, 0, nil,
+		nil, attest, sig)
 	if err != nil {
 		t.Fatalf("serialize: %v", err)
 	}
 	return token
-}
-
-// emptyRuntimeProtectDigest is the canonical digest of an empty protected PID set,
-// which is what an agent with nothing under runtime protection puts in the token.
-// The v1 form of this helper is internal to the SDK,
-// so a caller minting synthetic tokens reproduces it;
-// caller verifying them never needs to.
-func emptyRuntimeProtectDigest() [32]byte {
-	h := sha256.New()
-	_, _ = h.Write([]byte("lota-runtime-protect-pids:v1\x00"))
-	var le [4]byte
-	binary.LittleEndian.PutUint32(le[:], 0)
-	_, _ = h.Write(le[:])
-
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
-	return out
 }
 
 // fakeTPMSAttest builds the TPMS_ATTEST layout the verifier parses,
@@ -285,8 +273,8 @@ func TestRelease_NonceIsSingleUse(t *testing.T) {
 	if !strings.Contains(resp.Reason, "not issued") {
 		t.Fatalf("reason %q", resp.Reason)
 	}
-	if g.nonces.outstanding() != 0 {
-		t.Fatalf("%d nonces outstanding", g.nonces.outstanding())
+	if n := len(g.nonces.issued); n != 0 {
+		t.Fatalf("%d nonces outstanding", n)
 	}
 }
 
@@ -383,6 +371,33 @@ func TestRelease_RefusesTokenOutlivingTheWindow(t *testing.T) {
 	}
 }
 
+func TestRelease_TokenWithoutExpiryNeedsNoLifeLimit(t *testing.T) {
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	for _, tc := range []struct {
+		maxLife time.Duration
+		want    int
+	}{{15 * time.Minute, http.StatusForbidden}, {0, http.StatusOK}} {
+		g := newGate(t, key, flagAttested, tc.maxLife)
+		nonce := requestNonce(t, g)
+		token := mintToken(t, tokenOpts{
+			flags:    flagAttested,
+			nonce:    nonce,
+			signWith: key,
+			noExpiry: true,
+		})
+
+		code, resp := postRelease(g, nonce, token)
+		if code != tc.want {
+			t.Fatalf("-max-token-life %s: status %d reason %q",
+				tc.maxLife, code, resp.Reason)
+		}
+		if code == http.StatusForbidden &&
+			!strings.Contains(resp.Reason, "never expires") {
+			t.Fatalf("reason %q", resp.Reason)
+		}
+	}
+}
+
 func TestRelease_RefusesExpiredNonce(t *testing.T) {
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
 	g := newGate(t, key, flagAttested, 15*time.Minute)
@@ -403,6 +418,34 @@ func TestRelease_RefusesExpiredNonce(t *testing.T) {
 	}
 	if !strings.Contains(resp.Reason, "expired") {
 		t.Fatalf("reason %q", resp.Reason)
+	}
+}
+
+// a nonce stays known for one TTL past its expiry, whatever is issued
+func TestNonceStore_ExpiredNonceStaysKnownForOneTTL(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	s := newNonceStore(time.Minute)
+	s.now = func() time.Time { return now }
+
+	for _, tc := range []struct {
+		late time.Duration
+		want error
+	}{
+		{90 * time.Second, errStaleNonce},
+		{150 * time.Second, errUnknownNonce},
+	} {
+		now = time.Unix(1_000_000, 0)
+		a, _, err := s.issue()
+		if err != nil {
+			t.Fatalf("issue: %v", err)
+		}
+		now = now.Add(tc.late)
+		if _, _, err := s.issue(); err != nil {
+			t.Fatalf("issue: %v", err)
+		}
+		if err := s.consume(a); !errors.Is(err, tc.want) {
+			t.Fatalf("%s late: %v, want %v", tc.late, err, tc.want)
+		}
 	}
 }
 
@@ -429,6 +472,25 @@ func TestRelease_RefusesMalformedInput(t *testing.T) {
 				t.Fatalf("body leaked a secret field: %s", w.Body.String())
 			}
 		})
+	}
+}
+
+func TestRelease_NonceCannotForgeAnAuditLine(t *testing.T) {
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	g := newGate(t, key, flagAttested, 15*time.Minute)
+	var audit bytes.Buffer
+	g.audit = log.New(&audit, "", 0)
+
+	nonce := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	body := `{"nonce":"` + nonce[:4] + `\r\n` + nonce[4:] + `","token":"AAAA"}`
+	w := httptest.NewRecorder()
+	g.routes().ServeHTTP(w, httptest.NewRequest(http.MethodPost,
+		"/release", strings.NewReader(body)))
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status %d", w.Code)
+	}
+	if n := strings.Count(audit.String(), "\n"); n != 1 {
+		t.Fatalf("audit wrote %d lines: %q", n, audit.String())
 	}
 }
 

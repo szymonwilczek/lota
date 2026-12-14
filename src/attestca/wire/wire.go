@@ -1,19 +1,16 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Szymon Wilczek
-// LOTA Attestation CA - enrollment wire protocol
-//
-// Four length-prefixed, big-endian messages carry one enrollment over a
-// TLS connection:
-//
-//	agent -> CA : BeginRequest    (EK cert + AIK TPMT_PUBLIC + token, v2)
-//	CA -> agent : ChallengeReply  (session id + credential blob + secret)
-//	agent -> CA : CompleteRequest (session id + activated secret)
-//	CA -> agent : ResultReply     (AIK certificate + device id)
-//
-// Every variable field is bounded so a peer cannot force an unbounded
-// allocation.
-// C agent mirrors this layout in include/lota_enroll.h
 
+// Package wire encodes the enrollment messages, each a length-prefixed
+// big-endian frame:
+//
+//	agent -> CA: BeginRequest    (EK cert, AIK TPMT_PUBLIC, token, EK chain)
+//	CA -> agent: ChallengeReply  (session id, credential blob, enc. secret)
+//	agent -> CA: CompleteRequest (session id, activated secret)
+//	CA -> agent: ResultReply     (AIK certificate, device id)
+//
+// An absent field is a zero length or count, and every variable field is
+// bounded. include/lota_enroll.h holds the same constants for the agent.
 package wire
 
 import (
@@ -25,26 +22,14 @@ import (
 )
 
 const (
-	// Magic identifies an enrollment frame
-	// ("LCAE", little-endian read in C, encoded
-	// big-endian here for a stable on-wire byte order)
+	// Magic, "LCAE", opens every message body
 	Magic uint32 = 0x4C434145
 
-	// Version1 frames carry no enrollment token.
-	// Version2 appends one to BeginRequest.
-	// Version3 appends the manufacturer intermediates the device holds and
-	// carries the token field even when it is empty.
-	// All three are current modes: untenanted enrollment is Version1,
-	// tenant enrollment presents its token and is Version2,
-	// and a device presenting an EK certificate chain is Version3.
-	// Agent picks by what it holds;
-	// CA mirrors the version of the request in its replies.
+	// Version1 is the only version frameVersion accepts.
 	Version1 uint16 = 1
-	Version2 uint16 = 2
-	Version3 uint16 = 3
 
-	// Version is the newest protocol version this package speaks.
-	Version = Version3
+	// Version is the version EncodeBegin writes.
+	Version = Version1
 
 	MaxEKCertSize      = 2048
 	MaxAIKPublicSize   = 1024
@@ -56,14 +41,11 @@ const (
 	MaxDeviceIDSize    = 128
 	MaxEnrollTokenSize = 128
 
-	// MaxEKChainCerts and MaxEKChainBytes bound the manufacturer
-	// intermediates a device presents with its EK leaf.
-	// Both are frame budget: eight certificates and 8 KB of them still leave
-	// the leaf, the AIK template and the token inside MaxFrameSize.
+	// count and total bytes of BeginRequest.EKChainDER
 	MaxEKChainCerts = 8
 	MaxEKChainBytes = 8192
 
-	// MaxFrameSize bounds a single decoded message body.
+	// MaxFrameSize bounds a frame body.
 	MaxFrameSize = 16 * 1024
 )
 
@@ -81,11 +63,13 @@ const (
 	StatusCRLStale       uint16 = 9 // EK issuer's CRLs all past NextUpdate
 )
 
+// Errors returned by the encoders, the decoders and ReadFrame/WriteFrame.
 var (
 	ErrBadMagic   = errors.New("enroll: bad frame magic")
 	ErrBadVersion = errors.New("enroll: unsupported protocol version")
 	ErrTooLarge   = errors.New("enroll: field exceeds bound")
 	ErrShort      = errors.New("enroll: frame truncated")
+	ErrTrailing   = errors.New("enroll: bytes after the frame body")
 )
 
 // BeginRequest is the agent's opening message.
@@ -93,19 +77,10 @@ type BeginRequest struct {
 	EKCertDER []byte
 	AIKPublic []byte // marshaled TPMT_PUBLIC
 
-	// Token is the optional enrollment token, carried by Version2 frames
-	// and later. EncodeBegin derives the frame version from its presence;
-	// DecodeBegin leaves it nil on a Version1 frame.
-	Token []byte
+	Token      []byte   // empty when absent
+	EKChainDER [][]byte // EK intermediates, empty when absent
 
-	// EKChainDER holds the manufacturer intermediates the device read out
-	// of its own TPM, leaf-ward first, carried by Version3 frames only.
-	// They are untrusted path material: they may complete a route to a
-	// pinned root, never widen the set of roots.
-	EKChainDER [][]byte
-
-	// Version is set by DecodeBegin to the version of the received frame
-	// so the server can mirror it in the replies.
+	// set by DecodeBegin; EncodeBegin always writes the constant Version
 	Version uint16
 }
 
@@ -116,10 +91,8 @@ type ChallengeReply struct {
 	CredentialBlob  []byte
 	EncryptedSecret []byte
 
-	// Version selects the version of the encoded frame and must be set:
-	// encoder refuses an unset field rather than guessing version.
-	// Server sets it to the version of the request it answers,
-	// so reply never carries a version the requesting agent did not use.
+	// the frame version; the encoder refuses one frameVersion does not
+	// accept, zero included
 	Version uint16
 }
 
@@ -128,9 +101,7 @@ type CompleteRequest struct {
 	SessionID string
 	Secret    []byte
 
-	// Version selects the version of the encoded frame and must be set
-	// (see ChallengeReply.Version)
-	// Agent keeps one version for whole exchange.
+	// as ChallengeReply.Version
 	Version uint16
 }
 
@@ -140,8 +111,7 @@ type ResultReply struct {
 	AIKCertDER []byte
 	DeviceID   string
 
-	// Version selects the version of the encoded frame and must be set
-	// (see ChallengeReply.Version)
+	// as ChallengeReply.Version
 	Version uint16
 }
 
@@ -150,19 +120,11 @@ type encoder struct {
 	err error
 }
 
-// frameVersion validates a message's Version field.
-// Unset field is refused: the version selects the frame layout, so guessing one
-// for a caller that never set it would encode a frame the caller did not ask for.
-// Every server reply mirrors the version of the request it answers, so real encode
-// path always has one to pass.
+// frameVersion is the only version check; zero is refused.
 func frameVersion(v uint16) (uint16, error) {
 	switch v {
 	case Version1:
 		return Version1, nil
-	case Version2:
-		return Version2, nil
-	case Version3:
-		return Version3, nil
 	default:
 		return 0, ErrBadVersion
 	}
@@ -188,8 +150,7 @@ func (e *encoder) bytes16(b []byte) {
 		return
 	}
 	n := len(b)
-	// every caller validates its fields against the Max* limits above, all far below 65535
-	// guard the length prefix so the conversion cannot overflow
+	// callers bound n far lower; this guards the uint16 conversion
 	if n < 0 || n > math.MaxUint16 {
 		e.err = ErrTooLarge
 		return
@@ -206,11 +167,7 @@ func (e *encoder) result() ([]byte, error) {
 	return e.buf, nil
 }
 
-// EncodeBegin serializes a BeginRequest.
-// Frame version follows what the request carries, because that is what the
-// versions differ by: an untenanted request has neither field and is Version1,
-// a tenant request carries a token and is Version2, and a device presenting
-// its manufacturer intermediates is Version3.
+// EncodeBegin serializes a BeginRequest as Version.
 func EncodeBegin(r *BeginRequest) ([]byte, error) {
 	if len(r.EKCertDER) > MaxEKCertSize || len(r.AIKPublic) > MaxAIKPublicSize ||
 		len(r.Token) > MaxEnrollTokenSize || len(r.EKChainDER) > MaxEKChainCerts {
@@ -226,32 +183,20 @@ func EncodeBegin(r *BeginRequest) ([]byte, error) {
 	if chainBytes > MaxEKChainBytes {
 		return nil, ErrTooLarge
 	}
-	version := Version1
-	switch {
-	case len(r.EKChainDER) > 0:
-		version = Version3
-	case len(r.Token) > 0:
-		version = Version2
-	}
-	e := newEncoder(version)
+
+	e := newEncoder(Version)
 	e.bytes16(r.EKCertDER)
 	e.bytes16(r.AIKPublic)
-	// Version3 carries the token field whether or not it holds one
-	if version >= Version2 {
-		e.bytes16(r.Token)
+	e.bytes16(r.Token)
+	n := len(r.EKChainDER)
+
+	// bounded above; this guards the uint16 conversion
+	if n < 0 || n > math.MaxUint16 {
+		return nil, ErrTooLarge
 	}
-	if version >= Version3 {
-		n := len(r.EKChainDER)
-		// bounded by MaxEKChainCerts above; guarded here the way bytes16
-		// guards its own length prefix, so the conversion cannot overflow
-		// whatever a future caller does
-		if n < 0 || n > math.MaxUint16 {
-			return nil, ErrTooLarge
-		}
-		e.u16(uint16(n))
-		for _, c := range r.EKChainDER {
-			e.bytes16(c)
-		}
+	e.u16(uint16(n))
+	for _, c := range r.EKChainDER {
+		e.bytes16(c)
 	}
 	return e.result()
 }
@@ -319,9 +264,9 @@ func newDecoder(b []byte) (*decoder, error) {
 	if binary.BigEndian.Uint32(b[0:4]) != Magic {
 		return nil, ErrBadMagic
 	}
-	v := binary.BigEndian.Uint16(b[4:6])
-	if v != Version1 && v != Version2 && v != Version3 {
-		return nil, ErrBadVersion
+	v, err := frameVersion(binary.BigEndian.Uint16(b[4:6]))
+	if err != nil {
+		return nil, err
 	}
 	return &decoder{buf: b, off: 6, version: v}, nil
 }
@@ -367,25 +312,22 @@ func DecodeBegin(b []byte) (*BeginRequest, error) {
 		return nil, err
 	}
 	req := &BeginRequest{EKCertDER: ekCert, AIKPublic: aikPub, Version: d.version}
-	if d.version >= Version2 {
-		req.Token, err = d.bytes16(MaxEnrollTokenSize)
-		if err != nil {
-			return nil, err
-		}
+	req.Token, err = d.bytes16(MaxEnrollTokenSize)
+	if err != nil {
+		return nil, err
 	}
-	if d.version >= Version3 {
-		req.EKChainDER, err = d.chain()
-		if err != nil {
-			return nil, err
-		}
+	req.EKChainDER, err = d.chain()
+	if err != nil {
+		return nil, err
+	}
+	if err := d.end(); err != nil {
+		return nil, err
 	}
 	return req, nil
 }
 
-// chain reads the count-prefixed list of manufacturer intermediates.
-// The peer is unauthenticated at this point and stays so: the count is
-// checked before a single element is allocated, and the elements are bounded
-// individually and in total.
+// chain reads the count-prefixed EK chain; the count is checked before
+// anything is allocated, the elements singly and in total.
 func (d *decoder) chain() ([][]byte, error) {
 	n, err := d.u16()
 	if err != nil {
@@ -410,6 +352,14 @@ func (d *decoder) chain() ([][]byte, error) {
 	return out, nil
 }
 
+// end refuses trailing bytes.
+func (d *decoder) end() error {
+	if d.off != len(d.buf) {
+		return ErrTrailing
+	}
+	return nil
+}
+
 // DecodeChallenge parses a ChallengeReply.
 func DecodeChallenge(b []byte) (*ChallengeReply, error) {
 	d, err := newDecoder(b)
@@ -430,6 +380,9 @@ func DecodeChallenge(b []byte) (*ChallengeReply, error) {
 	}
 	secret, err := d.bytes16(MaxEncSecretSize)
 	if err != nil {
+		return nil, err
+	}
+	if err := d.end(); err != nil {
 		return nil, err
 	}
 	return &ChallengeReply{
@@ -455,6 +408,9 @@ func DecodeComplete(b []byte) (*CompleteRequest, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := d.end(); err != nil {
+		return nil, err
+	}
 	return &CompleteRequest{SessionID: string(sid), Secret: secret, Version: d.version}, nil
 }
 
@@ -476,6 +432,9 @@ func DecodeResult(b []byte) (*ResultReply, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := d.end(); err != nil {
+		return nil, err
+	}
 	return &ResultReply{Status: status, AIKCertDER: cert, DeviceID: string(dev), Version: d.version}, nil
 }
 
@@ -485,8 +444,7 @@ func WriteFrame(w io.Writer, body []byte) error {
 		return ErrTooLarge
 	}
 	n := len(body)
-	// MaxFrameSize already bounds body well within uint32
-	// keep the explicit guard so the length-prefix conversion is provably safe
+	// bounded by MaxFrameSize; this guards the uint32 conversion
 	if n < 0 || n > math.MaxUint32 {
 		return ErrTooLarge
 	}

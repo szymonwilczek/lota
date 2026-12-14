@@ -178,12 +178,12 @@ uint8_t *forge_tpms_attest_mixed_banks(const uint8_t *extra_data,
 int forge_quote_nonce(uint64_t valid_until, uint32_t flags, uint32_t pcr_mask,
 		      const uint8_t nonce[32], const uint8_t policy_digest[32],
 		      const uint8_t runtime_protect_digest[32],
-		      uint64_t runtime_protect_epoch, uint8_t out[32])
+		      uint64_t stopped_ms, uint8_t out[32])
 {
 	return lota_compute_token_quote_nonce(valid_until, flags, pcr_mask,
 					      nonce, policy_digest,
 					      runtime_protect_digest,
-					      runtime_protect_epoch, out);
+					      stopped_ms, out);
 }
 
 /*
@@ -245,7 +245,8 @@ int forge_token(EVP_PKEY *key, uint16_t hash_alg, const EVP_MD *md,
 	uint8_t runtime_digest[32];
 	uint32_t pcr_mask = 0x4001;
 	uint8_t policy_digest[32] = { 0x11, 0x22, 0x33 };
-	if (lota_compute_runtime_protect_digest(NULL, 0, runtime_digest) != 0)
+	if (lota_compute_runtime_protect_digest(NULL, NULL, 0,
+						runtime_digest) != 0)
 		return LOTA_ERR_INVALID_ARG;
 	if (forge_quote_nonce(valid_until, flags, pcr_mask, nonce,
 			      policy_digest, runtime_digest, 0,
@@ -280,7 +281,6 @@ int forge_token(EVP_PKEY *key, uint16_t hash_alg, const EVP_MD *md,
 	memcpy(token.policy_digest, policy_digest, sizeof(token.policy_digest));
 	memcpy(token.runtime_protect_digest, runtime_digest,
 	       sizeof(token.runtime_protect_digest));
-	token.runtime_protect_epoch = 0;
 	token.protect_pid_count = 0;
 	token.protected_pids = NULL;
 	token.attest_data = attest;
@@ -311,20 +311,29 @@ int forge_token_sha256(EVP_PKEY *key, uint64_t valid_until, uint32_t flags,
 }
 
 /*
- * Same, but with one protected process and its image digest,
+ * Same, but with one protected process and its registry digest,
  * so the relying-party side has a v2 runtime measurement to recompute.
  */
-int forge_token_v2(EVP_PKEY *key, uint64_t valid_until, uint32_t flags,
-		   const uint8_t nonce[32], uint8_t *tokbuf, size_t tokbuf_size,
-		   size_t *tok_written)
+int forge_token_protected(EVP_PKEY *key, uint64_t valid_until, uint32_t flags,
+			  const uint8_t nonce[32], uint8_t *tokbuf,
+			  size_t tokbuf_size, size_t *tok_written)
+{
+	return forge_token_protected_n(key, valid_until, flags, nonce, 1,
+				       tokbuf, tokbuf_size, tok_written);
+}
+
+int forge_token_protected_n(EVP_PKEY *key, uint64_t valid_until, uint32_t flags,
+			    const uint8_t nonce[32], uint32_t pid_count,
+			    uint8_t *tokbuf, size_t tokbuf_size,
+			    size_t *tok_written)
 {
 	uint8_t exp_nonce[32];
 	uint8_t runtime_digest[32];
 	uint8_t policy_digest[32] = { 0x11, 0x22, 0x33 };
 	uint8_t pcr_digest[32];
 	uint32_t pcr_mask = 0x4001;
-	uint32_t pids[1] = { 4242 };
-	uint8_t image_digests[1][32];
+	uint32_t pids[LOTA_TOKEN_MAX_PROTECT_PIDS];
+	uint8_t registry_digests[LOTA_TOKEN_MAX_PROTECT_PIDS][32];
 	struct lota_token token;
 	size_t attest_len = 0;
 	size_t sig_len = 0;
@@ -332,11 +341,16 @@ int forge_token_v2(EVP_PKEY *key, uint64_t valid_until, uint32_t flags,
 	uint8_t *sig;
 	int ret;
 
-	memset(image_digests[0], 0x5A, sizeof(image_digests[0]));
+	if (pid_count == 0 || pid_count > LOTA_TOKEN_MAX_PROTECT_PIDS)
+		return LOTA_ERR_INVALID_ARG;
+	for (uint32_t i = 0; i < pid_count; i++) {
+		pids[i] = 4242 + i;
+		memset(registry_digests[i], 0x5A, sizeof(registry_digests[i]));
+	}
 	memset(pcr_digest, 0xDD, sizeof(pcr_digest));
 
-	if (lota_compute_runtime_protect_digest_v2(
-		    pids, (const uint8_t (*)[32])image_digests, 1,
+	if (lota_compute_runtime_protect_digest(
+		    pids, (const uint8_t (*)[32])registry_digests, pid_count,
 		    runtime_digest) != 0)
 		return LOTA_ERR_INVALID_ARG;
 	if (forge_quote_nonce(valid_until, flags, pcr_mask, nonce,
@@ -354,7 +368,7 @@ int forge_token_v2(EVP_PKEY *key, uint64_t valid_until, uint32_t flags,
 	}
 
 	memset(&token, 0, sizeof(token));
-	token.runtime_protect_version = LOTA_RUNTIME_PROTECT_V2;
+	token.runtime_protect_version = LOTA_RUNTIME_PROTECT_V1;
 	token.valid_until = valid_until;
 	token.flags = flags;
 	memcpy(token.nonce, nonce, 32);
@@ -364,10 +378,9 @@ int forge_token_v2(EVP_PKEY *key, uint64_t valid_until, uint32_t flags,
 	memcpy(token.policy_digest, policy_digest, sizeof(token.policy_digest));
 	memcpy(token.runtime_protect_digest, runtime_digest,
 	       sizeof(token.runtime_protect_digest));
-	token.runtime_protect_epoch = 0;
-	token.protect_pid_count = 1;
+	token.protect_pid_count = pid_count;
 	token.protected_pids = pids;
-	token.protected_image_digests = image_digests;
+	token.protected_registry_digests = registry_digests;
 	token.attest_data = attest;
 	token.attest_size = attest_len;
 	token.signature = sig;

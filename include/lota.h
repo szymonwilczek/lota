@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * LOTA - Linux Open Trusted Attestation
- * Common definitions shared between user-space and BPF
+ * LOTA definitions shared by user space and BPF.
  *
  * Copyright (C) 2026 Szymon Wilczek
  */
@@ -9,59 +8,39 @@
 #ifndef LOTA_H
 #define LOTA_H
 
-/*
- * For BPF programs, types come from vmlinux.h
- * For user-space, include linux/types.h
- * BPF programs should include vmlinux.h before this header!!!
- */
+/* A BPF object takes its types from vmlinux.h, included before this header. */
 #ifndef __BPF_PROGRAM__
 #include <linux/types.h>
 #include <stdbool.h>
 #endif
 
 /*
- * Attestation report wire version.
- * Major changes on breaking report layout change, which is a flag-day:
- * the verifier accepts exactly one version, so agents and verifiers cross
- * the boundary together.
- *
- * Major 2 dropped the always-empty ek_certificate field and made the trailing
- * ESRT section mandatory.
- * 2.1 removed the session token from the verifier's result, a credential no
- * host could present to anybody.
- *
- * The components are laid out as the verifier renders them, one byte each
- * below the major, so both halves read the same number the same way.
- * See Documentation/operator/protocol-versions.rst
+ * Attestation report wire version. The verifier accepts exactly one, so agents
+ * and verifiers cross a layout change together.
+ * See Documentation/admin-guide/protocol-versions.rst.
  */
-#define LOTA_VERSION_MAJOR 2
-#define LOTA_VERSION_MINOR 1
-#define LOTA_VERSION_PATCH 0
-#define LOTA_VERSION                                              \
-	((LOTA_VERSION_MAJOR << 16) | (LOTA_VERSION_MINOR << 8) | \
-	 LOTA_VERSION_PATCH)
+#define LOTA_REPORT_VERSION_MAJOR 1
+#define LOTA_REPORT_VERSION_MINOR 0
+#define LOTA_REPORT_VERSION_PATCH 0
+#define LOTA_REPORT_VERSION                  \
+	((LOTA_REPORT_VERSION_MAJOR << 16) | \
+	 (LOTA_REPORT_VERSION_MINOR << 8) | LOTA_REPORT_VERSION_PATCH)
 
-/* Magic number: "LOTA" in little-endian */
+/* "LOTA" in little-endian */
 #define LOTA_MAGIC 0x41544F4C
 
-/* Cryptographic constants */
-#define LOTA_HASH_SIZE 32 /* SHA-256 digest size */
-#define LOTA_NONCE_SIZE 32 /* Challenge nonce size */
-#define LOTA_MAX_SIG_SIZE 512 /* Max TPM signature size (RSA-4096) */
-#define LOTA_MAX_AIK_PUB_SIZE 512 /* Max AIK public key (DER SPKI format) */
-#define LOTA_MAX_AIK_CERT_SIZE 2048 /* Max AIK certificate size (DER X.509) */
-#define LOTA_MAX_EK_CERT_SIZE 2048 /* Max EK certificate size (DER X.509) */
-#define LOTA_HARDWARE_ID_SIZE 32 /* SHA-256 of EK public key */
+#define LOTA_HASH_SIZE 32 /* SHA-256 */
+#define LOTA_NONCE_SIZE 32
+#define LOTA_MAX_SIG_SIZE 512 /* RSA-4096 */
+#define LOTA_MAX_AIK_PUB_SIZE 512 /* DER SPKI */
+#define LOTA_MAX_AIK_CERT_SIZE 2048 /* DER X.509 */
 
-/* Number of PCRs to include in attestation */
 #define LOTA_PCR_COUNT 24
 
-/* Ring buffer constants */
-#define LOTA_RINGBUF_SIZE (256 * 1024) /* 256 KB */
+#define LOTA_RINGBUF_SIZE (256 * 1024)
 #define LOTA_MAX_PATH_LEN 256
 #define LOTA_MAX_COMM_LEN 16
 
-/* Event types for ring buffer */
 enum lota_event_type {
 	LOTA_EVENT_EXEC = 1, /* Binary execution */
 	LOTA_EVENT_EXEC_BLOCKED, /* Execution blocked by policy */
@@ -71,37 +50,37 @@ enum lota_event_type {
 	LOTA_EVENT_MMAP_BLOCKED, /* Executable mmap blocked by policy */
 	LOTA_EVENT_PTRACE, /* ptrace access attempt */
 	LOTA_EVENT_PTRACE_BLOCKED, /* ptrace access blocked by policy */
-	LOTA_EVENT_KILL_BLOCKED, /* signal delivery to protected task blocked */
+	/* refused signal or setrlimit, or a dump signal ending the process */
+	LOTA_EVENT_KILL_BLOCKED,
 	LOTA_EVENT_SETUID, /* Privilege escalation (setuid) */
 	LOTA_EVENT_ANON_EXEC, /* Anonymous executable mmap (JIT, shellcode) */
 	LOTA_EVENT_ANON_EXEC_BLOCKED, /* Anonymous executable mmap blocked */
 	LOTA_EVENT_KILL, /* signal delivery to protected task observed */
 	LOTA_EVENT_MOUNT_BLOCKED, /* mount that would shadow a trusted file */
-	LOTA_EVENT_KILL_GUARD_BLOCKED, /* write that would kill a guarded task */
+	LOTA_EVENT_KILL_GUARD_BLOCKED, /* write that kills a guarded task */
+	LOTA_EVENT_MAPPED_WRITE_BLOCKED, /* write to a pinned mapped library */
+	LOTA_EVENT_AGENT_MOVED, /* the agent was moved to another cgroup */
+	LOTA_EVENT_TRUSTED_WRITE_BLOCKED, /* write to a trusted library */
 };
 
 /* One past the last event type, so a per-type array covers every one */
-#define LOTA_EVENT_TYPE_COUNT (LOTA_EVENT_KILL_GUARD_BLOCKED + 1)
+#define LOTA_EVENT_TYPE_COUNT (LOTA_EVENT_TRUSTED_WRITE_BLOCKED + 1)
 
 /*
- * Event flags (struct lota_exec_event.flags).
+ * struct lota_exec_event.flags.
  *
- * PROTECTED marks an executable-mapping event whose task is in the
- * protected set, so the agent can trigger an event-driven re-measurement
- * of that process instead of waiting for the next periodic heartbeat.
+ * PROTECTED: executable mapping by a protected task; the agent re-measures it.
+ * INSIDE_INSTANCE: ptrace access between processes of one instance, recorded.
  */
 enum lota_event_flag {
 	LOTA_EVENT_FLAG_PROTECTED = (1U << 0),
+	LOTA_EVENT_FLAG_INSIDE_INSTANCE = (1U << 1),
 };
 
-/*
- * LOTA enforcement modes
- * Controls whether LSM hooks block or just monitor
- */
+/* Whether policy refuses or only logs. Integrity rules hold in every mode. */
 enum lota_mode {
-	LOTA_MODE_MONITOR = 0, /* Log only, allow everything */
-	LOTA_MODE_ENFORCE = 1, /* Block unauthorized operations */
-	LOTA_MODE_MAINTENANCE = 2, /* Temporarily allow all (for updates) */
+	LOTA_MODE_MONITOR = 0, /* Log what policy would refuse */
+	LOTA_MODE_ENFORCE = 1, /* Refuse what policy refuses */
 };
 
 /* Config map keys */
@@ -115,14 +94,11 @@ enum lota_mode {
 #define LOTA_CFG_MAX_ENTRIES 9
 
 /*
- * The purpose the kernel gives when it reads a file or a buffer on its own
- * behalf: enum kernel_read_file_id and enum kernel_load_data_id.
- * The two enums are generated from one list in include/linux/kernel_read_file.h
- * and share their numbering, so one set of values answers for both hooks.
+ * enum kernel_read_file_id and enum kernel_load_data_id, generated from one
+ * list in include/linux/kernel_read_file.h and sharing their numbering.
  *
- * Mirrored, so that what the gate asks about a purpose can be stated and tested
- * here instead of only in the hook, and so that it does not depend on which
- * kernel generated that header.
+ * Mirrored so the gate's rules can be tested here, whichever kernel generated
+ * vmlinux.h.
  */
 #define LOTA_KREAD_UNKNOWN 0
 #define LOTA_KREAD_FIRMWARE 1
@@ -134,64 +110,142 @@ enum lota_mode {
 #define LOTA_KREAD_MODULE_COMPRESSED 7
 #define LOTA_KREAD_MAX_KNOWN LOTA_KREAD_MODULE_COMPRESSED
 
-/*
- * Whether a purpose names a kernel module
+/**
+ * lota_kread_is_module() - Whether a purpose names a kernel module.
+ * @id: enum kernel_read_file_id, as LOTA_KREAD_*.
  *
- * A module reaches the kernel in one of two forms and the kernel reports which:
- * the image itself, from insmod of a plain .ko, or the compressed file handed
- * to finit_module(MODULE_INIT_COMPRESSED_FILE) for the kernel to expand.
- * The second is what modprobe produces on every distribution that compresses its
- * modules, so on a stock host every module load carries the compressed purpose
- * and none carries the plain one.
+ * finit_module(MODULE_INIT_COMPRESSED_FILE) reads under the compressed purpose,
+ * any other module read under the plain one.
+ *
+ * Return: 1 for a module purpose, 0 otherwise.
  */
 static inline int lota_kread_is_module(unsigned int id)
 {
 	return id == LOTA_KREAD_MODULE || id == LOTA_KREAD_MODULE_COMPRESSED;
 }
 
-/*
- * Whether this object has heard of the purpose at all.
+/**
+ * lota_kread_is_known() - Whether a purpose is on the list above.
+ * @id: as for lota_kread_is_module().
  *
- * A purpose above the list is one a later kernel added, and while strict module
- * loading is armed the gate has to treat it as a load it cannot classify.
- * The kernel can ask about a module in a form this object has no rule for,
- * and the absence of a rule must not read as consent.
+ * One above the list comes from a newer kernel and may be a module load, so
+ * lota_kread_denied() refuses it under strict module loading.
  *
- * The refusal is bounded by the configuration key, so a host that did not ask
- * for strict module loading keeps whatever the kernel does today.
+ * Return: 1 up to LOTA_KREAD_MAX_KNOWN, 0 above it.
  */
 static inline int lota_kread_is_known(unsigned int id)
 {
 	return id <= LOTA_KREAD_MAX_KNOWN;
 }
 
-/*
- * PTRACE_MODE_ATTACH from include/linux/ptrace.h.
+/**
+ * lota_kread_is_watched() - Whether the gate rules on a purpose.
+ * @id:        as for lota_kread_is_module().
+ * @from_file: kernel_read_file, else kernel_load_data. A certificate is watched
+ *             only in the second.
  *
- * Mirrored: the enforcement object builds against vmlinux.h, which carries types
- * and not the uapi-adjacent flag definitions.
+ * Return: 1 when the gate rules on @id, 0 when it passes unjudged.
  */
+static inline int lota_kread_is_watched(unsigned int id, int from_file)
+{
+	if (lota_kread_is_module(id))
+		return 1;
+
+	switch (id) {
+	case LOTA_KREAD_FIRMWARE:
+	case LOTA_KREAD_KEXEC_IMAGE:
+	case LOTA_KREAD_KEXEC_INITRAMFS:
+	case LOTA_KREAD_POLICY:
+		return 1;
+	case LOTA_KREAD_X509_CERTIFICATE:
+		return !from_file;
+	}
+	return 0;
+}
+
+/**
+ * lota_kread_denied() - Verdict on what the kernel takes in on its own behalf.
+ * @id:             as for lota_kread_is_module().
+ * @from_file:      kernel_read_file, else kernel_load_data.
+ * @policy_on:      The mode is enforce.
+ * @strict_modules: The strict_modules setting.
+ * @baseline_ok:    Module signature enforcement and lockdown are both on.
+ * @verity_allowed: The file's fs-verity digest is on the allow_verity list.
+ * @foreign_userns: The caller is outside the initial user namespace.
+ *
+ * Integrity holds in every mode:
+ *
+ *   - kexec replaces the measured kernel, and is refused;
+ *   - a user namespace other than the initial one takes in nothing watched;
+ *   - a module or firmware load needs module signature enforcement and
+ *     lockdown.
+ *
+ * strict_modules is policy and applies in enforce only:
+ *
+ *   - a module or firmware read from a file needs an allow_verity digest;
+ *   - one handed over from memory has no file to check, and is refused;
+ *   - a purpose not on the list is refused.
+ *
+ * An IMA policy read from a file is always allowed.
+ *
+ * Return: 1 to deny, 0 to allow.
+ */
+static inline int lota_kread_denied(unsigned int id, int from_file,
+				    int policy_on, int strict_modules,
+				    int baseline_ok, int verity_allowed,
+				    int foreign_userns)
+{
+	int strict = policy_on && strict_modules;
+	int payload = lota_kread_is_module(id) || id == LOTA_KREAD_FIRMWARE;
+
+	if (!lota_kread_is_known(id))
+		return strict;
+
+	if (!lota_kread_is_watched(id, from_file))
+		return 0;
+
+	if (from_file && id == LOTA_KREAD_POLICY)
+		return 0;
+
+	if (id == LOTA_KREAD_KEXEC_IMAGE || id == LOTA_KREAD_KEXEC_INITRAMFS)
+		return 1;
+
+	if (foreign_userns)
+		return 1;
+
+	if (payload && !baseline_ok)
+		return 1;
+
+	if (payload && strict)
+		return from_file ? !verity_allowed : 1;
+
+	return 0;
+}
+
+/* From include/linux/ptrace.h; vmlinux.h carries no macros. */
+#define LOTA_PTRACE_MODE_READ 0x01
 #define LOTA_PTRACE_MODE_ATTACH 0x02
 
-/* Whether an access asks to trace the target rather than only to read it */
+/**
+ * lota_ptrace_is_attach() - Whether an access asks to trace the target.
+ * @ptrace_mode: PTRACE_MODE_* bits the hook was given.
+ *
+ * Return: 1 when @ptrace_mode carries PTRACE_MODE_ATTACH, 0 otherwise.
+ */
 static inline int lota_ptrace_is_attach(unsigned int ptrace_mode)
 {
 	return (ptrace_mode & LOTA_PTRACE_MODE_ATTACH) != 0;
 }
 
-/*
- * The agent measures a protected process's live code from the kernel side,
- * and procfs charges that read a PTRACE_MODE_READ check: reading /proc/<pid>/exe
- * or /proc/<pid>/maps goes through this hook.
+/**
+ * lota_ptrace_agent_read_exempt() - Whether an access is the agent's own read.
+ * @ptrace_mode:    as for lota_ptrace_is_attach().
+ * @actor_is_agent: The caller is the agent.
  *
- * Denying it to the agent makes protecting a process and issuing a token for it
- * mutually exclusive -- the measurement cannot be taken, and a measurement that
- * is missing must never be issued as a trusted one, so GET_TOKEN fails closed.
+ * procfs checks the agent's reads of /proc/<pid>/exe and maps with
+ * PTRACE_MODE_READ. Refused, they leave a protected process unmeasured.
  *
- * Read access only. PTRACE_MODE_ATTACH stays denied to everyone including
- * the agent, so nothing here opens a debugger onto a protected task.
- * The caller identifies the agent by the task auth flag the rest of
- * the enforcement object trusts, not by a pid a caller could claim.
+ * Return: 1 for a read by the agent, 0 otherwise.
  */
 static inline int lota_ptrace_agent_read_exempt(unsigned int ptrace_mode,
 						int actor_is_agent)
@@ -199,39 +253,32 @@ static inline int lota_ptrace_agent_read_exempt(unsigned int ptrace_mode,
 	return actor_is_agent && !lota_ptrace_is_attach(ptrace_mode);
 }
 
-/*
- * The ptrace access verdict, stated here so the enforcement object and the tests
- * answer it the same way.
- * Returns 1 to deny, 0 to allow; the caller has already settled the agent read
- * exemption above.
+/**
+ * lota_ptrace_denied() - Verdict on a ptrace access.
+ * @ptrace_mode:         as for lota_ptrace_is_attach().
+ * @lota_mode:           LOTA_MODE_*.
+ * @block_ptrace:        The block_ptrace setting.
+ * @target_is_agent:     The target is the agent.
+ * @target_is_protected: Protected, and the actor is outside its instance.
  *
- * Three rules, in the order they are asked:
+ * The caller has settled the agent's read exemption.
  *
- *   - the agent itself is never a ptrace target, in any mode;
- *   - a process that asked for protection refuses both modes, except in
- *     maintenance, which is the mode that exists to lift the gates;
- *   - block_ptrace covers every other task, in enforce, and for an attach
- *     only.
+ * The agent and a protected process refuse both access modes in every
+ * enforcement mode: a token speaks for an isolated process measured by an
+ * intact agent.
  *
- * The third rule is a global over every task on the machine, so the access modes
- * part company there. An attach is what the key is named for and what it refuses.
- * A read is left to the kernel's own permission model, which already answers it:
- * reading another process's /proc is what lsof, ps, a profiler and a crash
- * handler do, same-uid access to it is ordinary, and yama's ptrace_scope covers
- * the attach case without reaching this far.
- * Refusing it for everyone breaks the desktop the agent runs on and protects
- * nothing -- the target the operator meant to protect is the second rule,
- * which is a set they opt into and which still refuses both.
+ * block_ptrace is policy over any other access: enforce only, and attach only.
+ * A read stays with the kernel's permission model, as tools such as lsof read
+ * other processes' /proc.
+ *
+ * Return: 1 to deny, 0 to allow.
  */
 static inline int lota_ptrace_denied(unsigned int ptrace_mode,
 				     unsigned int lota_mode, int block_ptrace,
 				     int target_is_agent,
 				     int target_is_protected)
 {
-	if (target_is_agent)
-		return 1;
-
-	if (lota_mode != LOTA_MODE_MAINTENANCE && target_is_protected)
+	if (target_is_agent || target_is_protected)
 		return 1;
 
 	if (lota_mode == LOTA_MODE_ENFORCE && block_ptrace &&
@@ -241,75 +288,221 @@ static inline int lota_ptrace_denied(unsigned int ptrace_mode,
 	return 0;
 }
 
-/*
- * SIGHUP from the signal numbers every Linux architecture LOTA builds for shares.
- *
- * Mirrored for the same reason as the ptrace flag above:
- * the enforcement object builds against vmlinux.h, which carries types
- * and not the uapi signal numbers.
- */
-#define LOTA_SIG_HUP 1
+/* longest /proc entry name lota_proc_entry_reads_mm() names, plus one */
+#define LOTA_PROC_NAME_MAX 16
 
-/*
- * The signal-delivery verdict, stated here so the enforcement object
- * and the tests answer it the same way.
- * Returns 1 to refuse the signal, 0 to deliver it.
- *
- * The caller has already settled who the sender is: a task signalling itself,
- * the agent, a task holding CAP_SYS_ADMIN over BPF, and a kernel-generated
- * signal all reach delivery without asking this.
- *
- * Three rules, in the order they are asked:
- *
- *   - only enforce refuses anything; monitor and maintenance deliver every
- *     signal, so an operator evaluating LOTA can stop the agent without
- *     spending the boot commitment;
- *   - a target nobody protects is nobody's business here;
- *   - a probe (sig 0) and the agent's own reload signal are delivered,
- *     since neither can end the target.
- *
- * Everything else reaching a protected target or the agent itself is refused,
- * so in enforce a local root cannot kill the agent and swap a tampered binary
- * in before the next attestation.
- */
-static inline int lota_signal_denied(int sig, unsigned int lota_mode,
-				     int target_is_agent,
-				     int target_is_protected)
+static inline int lota_name_is(const char *name, unsigned int len,
+			       const char *want)
 {
-	if (lota_mode != LOTA_MODE_ENFORCE)
+	unsigned int i;
+
+	for (i = 0; i < LOTA_PROC_NAME_MAX; i++) {
+		if (want[i] == '\0')
+			return i == len;
+		if (i >= len || name[i] != want[i])
+			return 0;
+	}
+	return 0;
+}
+
+/**
+ * lota_proc_entry_reads_mm() - Whether a /proc/<pid> entry reads memory.
+ * @name: entry name, need not be NUL-terminated.
+ * @len:  bytes in @name.
+ *
+ * mm_access() admits CAP_PERFMON past a refused READ ptrace check, so these
+ * opens are refused on their own, by the rules of the ptrace verdict. Entries
+ * that only name the process stay open.
+ *
+ * Return: 1 for an entry that reads memory, 0 otherwise.
+ */
+static inline int lota_proc_entry_reads_mm(const char *name, unsigned int len)
+{
+	return lota_name_is(name, len, "maps") ||
+	       lota_name_is(name, len, "smaps") ||
+	       lota_name_is(name, len, "smaps_rollup") ||
+	       lota_name_is(name, len, "numa_maps") ||
+	       lota_name_is(name, len, "pagemap") ||
+	       lota_name_is(name, len, "environ") ||
+	       lota_name_is(name, len, "auxv") ||
+	       lota_name_is(name, len, "map_files");
+}
+
+/* CLONE_THREAD from <linux/sched.h>, mirrored like the above */
+#define LOTA_CLONE_THREAD 0x00010000
+
+/**
+ * lota_clone_inherits_protection() - Whether a new task becomes protected.
+ * @clone_flags:       flags of the clone.
+ * @creator_protected: The creating task is protected.
+ *
+ * The child is marked before it first runs and stays marked across execve. A
+ * thread belongs to its leader and takes no mark of its own.
+ *
+ * Return: 1 when the child takes the mark, 0 otherwise.
+ */
+static inline int lota_clone_inherits_protection(unsigned long clone_flags,
+						 int creator_protected)
+{
+	return creator_protected && !(clone_flags & LOTA_CLONE_THREAD);
+}
+
+/**
+ * lota_clone_refused() - Whether a traced protected process may not clone.
+ * @creator_protected: The creating task is protected.
+ * @creator_traced:    The creating task has a tracer.
+ * @tracer_protected:  The tracer is inside the creator's instance.
+ *
+ * A tracer attached before the process was protected stays attached, and
+ * ptrace_init_task() links it to every child it asked for with no LSM hook.
+ *
+ * Return: 1 to refuse the clone, 0 to allow it.
+ */
+static inline int lota_clone_refused(int creator_protected, int creator_traced,
+				     int tracer_protected)
+{
+	return creator_protected && creator_traced && !tracer_protected;
+}
+
+/**
+ * lota_inside_instance() - Whether an access stays inside one instance.
+ * @actor_protected:  The actor is protected.
+ * @actor_root:       tgid of the root of the actor's instance.
+ * @actor_ticks:      start time of that root.
+ * @target_protected: The target is protected.
+ * @target_root:      tgid of the root of the target's instance.
+ * @target_ticks:     start time of that root.
+ *
+ * An instance is the tree one protected process started, named by that root's
+ * tgid and start time, so a recycled tgid names another instance. The
+ * wineserver ptraces processes it hosts, so being protected refuses no ptrace
+ * inside an instance: it is recorded, and only block_ptrace can refuse an
+ * attach.
+ *
+ * Return: 1 when both are protected under the same root, 0 otherwise.
+ */
+static inline int
+lota_inside_instance(int actor_protected, unsigned int actor_root,
+		     unsigned long long actor_ticks, int target_protected,
+		     unsigned int target_root, unsigned long long target_ticks)
+{
+	return actor_protected && target_protected &&
+	       actor_root == target_root && actor_ticks == target_ticks;
+}
+
+/* Signal numbers of the architectures LOTA builds for. */
+#define LOTA_SIG_HUP 1
+#define LOTA_SIG_KILL 9
+#define LOTA_SIG_IO 29
+
+/* what stops a task, and what makes the kernel write its memory to a core */
+#define LOTA_SIG_FREEZES \
+	((1ULL << 19) | (1ULL << 20) | (1ULL << 21) | (1ULL << 22))
+#define LOTA_SIG_DUMPS                                                         \
+	((1ULL << 3) | (1ULL << 4) | (1ULL << 5) | (1ULL << 6) | (1ULL << 7) | \
+	 (1ULL << 8) | (1ULL << 11) | (1ULL << 24) | (1ULL << 25) |            \
+	 (1ULL << 31))
+
+/* a signal whose default action writes a core file */
+static inline int lota_signal_dumps(int sig)
+{
+	return sig > 0 && sig <= 31 && !!(LOTA_SIG_DUMPS & (1ULL << sig));
+}
+
+/**
+ * lota_signal_denied() - Verdict on a signal.
+ * @sig:             signal number, 0 for a probe.
+ * @target_is_agent: The target is the agent.
+ * @sender_inside:   The sender is in the target's instance.
+ *
+ * Self-signals, the agent, the admin identity, a parent-death signal and a
+ * signal the kernel does not count as sent from user space never reach this.
+ *
+ * Only a probe (sig 0) and SIGHUP, its reload, reach the agent. It stops with
+ * lota-agent --shutdown.
+ *
+ * A protected process can be ended. From outside its instance it takes no
+ * stopping signal, nor one whose default writes its memory to a core file.
+ * Inside it everything passes: the wineserver drives the processes it hosts
+ * with signals.
+ *
+ * The mode does not change the verdict: a killed agent stops measuring without
+ * a trace.
+ *
+ * Return: 1 to refuse, 0 to deliver.
+ */
+static inline int lota_signal_denied(int sig, int target_is_agent,
+				     int sender_inside)
+{
+	if (target_is_agent)
+		return sig != 0 && sig != LOTA_SIG_HUP;
+
+	if (sender_inside || sig <= 0 || sig > 31)
 		return 0;
 
-	if (!target_is_agent && !target_is_protected)
-		return 0;
+	return lota_signal_dumps(sig) || !!(LOTA_SIG_FREEZES & (1ULL << sig));
+}
+
+/**
+ * lota_sigio_denied() - Verdict on a signal aimed through F_SETOWN.
+ * @sig:             signal number, 0 for the default SIGIO.
+ * @target_is_agent: The target is the agent.
+ *
+ * The sender is unknown and counts as outside.
+ *
+ * Return: as for lota_signal_denied().
+ */
+static inline int lota_sigio_denied(int sig, int target_is_agent)
+{
+	return lota_signal_denied(sig ? sig : LOTA_SIG_IO, target_is_agent, 0);
+}
+
+/**
+ * lota_signal_event() - Event for a signal aimed at a protected target.
+ * @sig:    signal number, 0 for a probe.
+ * @denied: The answer of lota_signal_denied().
+ *
+ * A permitted probe (sig 0) is not recorded: launchers poll several times a
+ * second.
+ *
+ * Return: An enum lota_event_type, or 0 for none.
+ */
+static inline int lota_signal_event(int sig, int denied)
+{
+	if (denied)
+		return LOTA_EVENT_KILL_BLOCKED;
 
 	if (sig == 0)
 		return 0;
 
-	if (target_is_agent && sig == LOTA_SIG_HUP)
-		return 0;
-
-	return 1;
+	return LOTA_EVENT_KILL;
 }
 
-/*
- * fs-verity digest sizes LOTA policy enforcement accepts.
+/**
+ * lota_kill_guard_denied() - Verdict on opening a guarded cgroup file.
+ * @write_open:    The open is for writing.
+ * @guarded:       The file is a guarded one.
+ * @opener_exempt: The opener is the agent or the admin identity.
  *
- * SHA-256 is what fsverity-utils, the RPM fs-verity plugin and composefs produce
- * by default, so it is the size a distribution-signed object carries;
- * SHA-512 is the stronger option an operator may choose.
- * Key always states its own length, and the map key stays SHA-512 wide with
- * the unused tail zeroed, so both sizes share one map.
+ * A write to it ends or stops tasks past the signal hook, so in every mode only
+ * the agent and the admin identity may open it for writing.
+ *
+ * Return: 1 to refuse, 0 to allow.
  */
+static inline int lota_kill_guard_denied(int write_open, int guarded,
+					 int opener_exempt)
+{
+	return write_open && guarded && !opener_exempt;
+}
+
+/* fs-verity digest sizes policy enforcement accepts. */
 #define LOTA_VERITY_DIGEST_SHA256_SIZE 32
 #define LOTA_VERITY_DIGEST_SHA512_SIZE 64
 #define LOTA_VERITY_DIGEST_MAX_SIZE LOTA_VERITY_DIGEST_SHA512_SIZE
 
 /*
- * fs-verity allowlist key used by BPF map and user-space loader.
- *
- * len must be one of the sizes above;
- * the bytes past len are zero, so key built from either algorithm compares
- * and hashes as one map key.
+ * fs-verity allowlist key. len is one of the sizes above and the bytes past it
+ * are zero, so both sizes share one map.
  */
 struct lota_verity_digest_key {
 	__u32 len;
@@ -328,15 +521,8 @@ _Static_assert(sizeof(((struct lota_verity_digest_key *)0)->digest) ==
 	       "fs-verity map key digest must support 64-byte SHA-512");
 
 /*
- * What bpf_get_fsverity_digest() writes into the caller's buffer.
- *
- * The kernel fills a struct fsverity_digest -- a two-field header,
- * then the digest bytes -- and reports success as 0, not as a length.
- * Both halves matter to a caller building a map key: the digest starts after
- * the header, and its size is read out of the header.
- *
- * Declared here so the same parse serves the enforcement object and the tests
- * that hold it to this layout.
+ * bpf_get_fsverity_digest() writes a struct fsverity_digest, this header then
+ * the digest, and reports success as 0, not as a length.
  */
 struct lota_fsverity_digest_hdr {
 	__u16 digest_algorithm;
@@ -351,15 +537,12 @@ _Static_assert(sizeof(struct lota_fsverity_digest_hdr) ==
 		       LOTA_FSVERITY_DIGEST_HDR_SIZE,
 	       "fs-verity digest header must stay four bytes");
 
-/*
- * Build an allowlist key from that buffer.
+/**
+ * lota_verity_key_from_digest_buf() - Build an allowlist key from that buffer.
+ * @buf: At least LOTA_FSVERITY_DIGEST_BUF_SIZE wide and aligned for the header.
+ * @out: filled on success, untouched on failure.
  *
- * @buf must be at least LOTA_FSVERITY_DIGEST_BUF_SIZE wide and aligned for
- * the header, which a BPF map value and a userspace object both are.
- * Returns 0 on success, -1 when the reported size is not one policy enforces.
- *
- * The tail past len is zeroed so a SHA-256 key and a SHA-512 key hash as one
- * map key, which is the invariant the struct comment above states.
+ * Return: 0 on success, -1 when the reported size is not one policy enforces.
  */
 static inline int
 lota_verity_key_from_digest_buf(const void *buf,
@@ -379,8 +562,8 @@ lota_verity_key_from_digest_buf(const void *buf,
 	__builtin_memset(out, 0, sizeof(*out));
 
 	/*
-	 * Constant-size copies: a variable length here is what the BPF
-	 * verifier refuses, and the two supported sizes are the whole set.
+	 * Constant-size copies: clang refuses a variable-length memcpy for
+	 * BPF, and the two supported sizes are the whole set.
 	 */
 	if (size == LOTA_VERITY_DIGEST_SHA256_SIZE)
 		__builtin_memcpy(out->digest, digest,
@@ -394,71 +577,196 @@ lota_verity_key_from_digest_buf(const void *buf,
 }
 
 /*
- * Execution event - sent from eBPF to user-space via ring buffer.
- * Packed to ensure consistent layout across architectures.
- *
- * Fields used per event type:
- *   EXEC:           pid, uid, comm, filename, hash
- *   MODULE_LOAD:    pid, comm, filename
- *   MMAP_EXEC:      pid, uid, comm, filename, target_pid (=0)
- *   PTRACE:         pid, uid, comm, target_pid
- *   KILL:           pid, uid, comm, target_pid
- *   SETUID:         pid, uid, comm, target_uid (new uid)
- *   *_BLOCKED:      same as base type
+ * Ring buffer event. Every type sets timestamp_ns, pid, tgid, uid and comm; uid
+ * is 0 on the module types. Beyond those:
+ *   EXEC:           filename, hash
+ *   MODULE_LOAD:    filename
+ *   MMAP_EXEC:      filename, flags
+ *   ANON_EXEC:      filename (a fixed label, or a refused memory file's name)
+ *   PTRACE:         target_pid, filename (the target's), flags
+ *   KILL:           target_pid, signal, filename (a fixed label)
+ *   SETUID:         target_uid (new uid)
+ *   AGENT_MOVED:    target_pid, filename (the cgroup)
+ *   PTRACE_BLOCKED on a /proc open: target_pid, filename (the /proc entry)
+ *   MOUNT_BLOCKED, KILL_GUARD_BLOCKED, MAPPED_WRITE_BLOCKED,
+ *   TRUSTED_WRITE_BLOCKED: filename
+ *   other *_BLOCKED: same as base type
  */
 struct lota_exec_event {
-	__u64 timestamp_ns; /* ktime_get_ns() */
+	__u64 timestamp_ns;
 	__u32 event_type; /* enum lota_event_type */
 	__u32 pid;
 	__u32 tgid;
 	__u32 uid;
-	__u32 gid;
 	union {
-		__u32 target_pid; /* ptrace: target process PID */
-		__u32 target_uid; /* setuid: new UID after transition */
+		__u32 target_pid;
+		__u32 target_uid;
 	};
 	__u32 flags; /* LOTA_EVENT_FLAG_* */
-	__u8 hash[LOTA_HASH_SIZE]; /* inode metadata fingerprint (BPF) */
-	char comm[LOTA_MAX_COMM_LEN]; /* Process name */
-	char filename[LOTA_MAX_PATH_LEN]; /* Binary path / library path */
-} __attribute__((packed));
+	__u32 signal; /* kill */
+	__u8 hash[LOTA_HASH_SIZE]; /* start of the fs-verity digest, if any */
+	char comm[LOTA_MAX_COMM_LEN];
+	char filename[LOTA_MAX_PATH_LEN];
+} __attribute__((packed, aligned(4)));
 
-/*
- * Protected PID map maximum entries.
- * Processes can be added to this map to receive extra protection:
- *   - ptrace on these PIDs is blocked in ENFORCE mode
- *   - mmap(PROT_EXEC) by these PIDs is logged with higher priority
- */
 #define LOTA_MAX_PROTECTED_PIDS 1024
 
-/*
- * Trusted library whitelist maximum entries.
- * Specific library paths (for example game-specific .so files) that
- * are allowed in ENFORCE mode even if not in standard paths.
- */
 #define LOTA_MAX_TRUSTED_LIBS 512
 
 /*
- * Files whose write kills a protected task past every signal hook:
- * cgroup.kill of the agent's cgroup and its ancestors, so a cgroup depth.
+ * Files whose write kills or stops a protected task past every signal hook:
+ * cgroup.kill and cgroup.freeze of the agent's cgroup and its ancestors,
+ * two per level of a cgroup depth.
  */
 #define LOTA_MAX_GUARDED_FILES 64
 
+/*
+ * Agent threads with a kernel hash outstanding at once;
+ * each asks about one object at a time.
+ */
+#define LOTA_MAX_EXE_HASH_SLOTS 64
+
+#define LOTA_EXE_HASH_IDLE 0 /* nothing asked */
+#define LOTA_EXE_HASH_ASKED 1 /* the next open is hashed */
+#define LOTA_EXE_HASH_ANSWERED 2 /* err set; the rest per question */
+#define LOTA_EXE_HASH_ASKED_PIN 3 /* the next open is pinned, not read */
+
+/* Is the pinned file the one mapped? Anything but OK leaves it uncovered */
+#define LOTA_EXE_MAP_SEEN_OK 0
+#define LOTA_EXE_MAP_SEEN_MISSING 1 /* never recorded, or evicted */
+#define LOTA_EXE_MAP_SEEN_CHANGED 2 /* written since it was mapped */
+
+/* <linux/hash_info.h> ids; the algorithm fixes the digest length */
+#define LOTA_EXE_HASH_ALGO_SHA256 4
+#define LOTA_EXE_HASH_ALGO_SHA512 6
+
+/* One agent thread's kernel hash request, keyed by its tid */
+struct lota_exe_hash_slot {
+	__u32 state; /* LOTA_EXE_HASH_* */
+	__u32 algo; /* LOTA_EXE_HASH_ALGO_*, 0 on failure */
+	__u32 err; /* positive errno, 0 on success */
+	__u32 guard; /* already pinned by the agent */
+	__u64 dev; /* kernel's key for the file, not stat's st_dev */
+	__u64 ino;
+	__u32 seen; /* LOTA_EXE_MAP_SEEN_* */
+	__u32 writers; /* write opens granted; a pin cannot recall them */
+	__u8 digest[LOTA_VERITY_DIGEST_MAX_SIZE]; /* read during the open */
+};
+
 /* guarded_files value: why the file is guarded */
 #define LOTA_GUARD_CGROUP_KILL 1
+#define LOTA_GUARD_CGROUP_FREEZE 2
 
 /*
- * Kernel integrity baseline, as the agent's startup hardening gate read it.
- *
- * The gate refuses to start the agent unless the kernel enforces module
- * signatures and sits at lockdown integrity or above. Both properties are
- * raise-only in the kernel -- module.sig_enforce is an enable-only parameter
- * and the lockdown level never falls -- so the verdict cannot go stale while
- * the agent runs, and the hook reads it here.
+ * Libraries the agent pins against writes while measuring a process.
+ * Only the agent writes the map, so the protected set bounds it.
+ */
+#define LOTA_MAX_MAPPED_EXEC_GUARDS 16384
+
+/*
+ * Size and ctime of a file as mapped executable, to catch one swapped before
+ * the pin; utimensat cannot set ctime. Evictable: a loss costs a measurement.
+ */
+struct lota_mapped_seen {
+	__u64 size;
+	__u64 ctime_sec;
+	__u32 ctime_nsec;
+	__u32 pad;
+};
+
+#define LOTA_MAX_MAPPED_SEEN 65536
+
+/*
+ * Every file a protected process mapped or mprotected executable, refused
+ * attempts included: an unmapped object leaves no trace in /proc.
+ * Keyed by the process and its start time, so a reused PID starts empty.
+ * Only the agent deletes, and only entries of a process that is gone.
+ */
+#define LOTA_EXEC_HISTORY_NAME_MAX 128
+#define LOTA_MAX_EXEC_HISTORY 65536
+
+struct lota_exec_history_key {
+	__u32 tgid;
+	__u32 pad;
+	__u64 start_ticks;
+	__u64 dev; /* s_dev, kernel encoding */
+	__u64 ino;
+};
+
+/*
+ * another file could write the code: open for write, mapped shared writable,
+ * or memory with no name and no write seal, which any fd holder can write
+ */
+#define LOTA_EXEC_HISTORY_WRITABLE (1U << 0)
+/* the code lives in memory only: memfd, shm, tmpfs or hugetlbfs */
+#define LOTA_EXEC_HISTORY_MEMORY (1U << 1)
+
+struct lota_exec_history_val {
+	__u64 size;
+	__u32 flags; /* LOTA_EXEC_HISTORY_*, of every attempt */
+	__u32 pad;
+	char name[LOTA_EXEC_HISTORY_NAME_MAX];
+};
+
+/*
+ * Every process that reached a process of an instance by a path the gate
+ * lets through: from outside, through a unix socket of the instance, by
+ * connecting to it or sending to it; from inside, by a ptrace access or a
+ * signal to another process of the instance. A process of the instance is
+ * listed for itself when it makes anonymous memory executable.
+ * Keyed by the instance root and its start time, the actor and its start
+ * time, the process of the instance it reached and how.
+ * Only the agent deletes, and only entries of a root that is gone.
+ */
+#define LOTA_MAX_INSTANCE_ACTORS 4096
+
+enum lota_instance_actor_kind {
+	LOTA_INSTANCE_ACTOR_CONNECT = 1, /* stream or seqpacket connect */
+	LOTA_INSTANCE_ACTOR_SEND = 2, /* datagram sent */
+	LOTA_INSTANCE_ACTOR_PTRACE_READ = 3, /* read-mode access, inside */
+	LOTA_INSTANCE_ACTOR_PTRACE_ATTACH = 4, /* attach-mode access, inside */
+	LOTA_INSTANCE_ACTOR_SIGNAL = 5, /* signal sent, inside */
+	LOTA_INSTANCE_ACTOR_ANON_EXEC = 6, /* own anonymous memory executable */
+};
+
+struct lota_instance_actor_key {
+	__u64 root_start_ticks;
+	__u64 actor_start_ticks;
+	__u32 root_tgid;
+	__u32 actor_tgid;
+	__u32 owner_tgid; /* process of the instance it reached */
+	__u32 kind; /* enum lota_instance_actor_kind */
+};
+
+struct lota_instance_actor_val {
+	__u64 count; /* times it did so */
+	__u64 exe_dev; /* s_dev of the actor's executable, kernel encoding */
+	__u64 exe_ino;
+	__u32 uid; /* actor's real uid at its first reach */
+	__u32 pad;
+	char comm[LOTA_MAX_COMM_LEN];
+	char owner_comm[LOTA_MAX_COMM_LEN];
+};
+
+/*
+ * Kernel integrity baseline, read by the agent at startup. module.sig_enforce
+ * is enable-only and the lockdown level never falls, so it does not go stale.
  */
 struct integrity_data {
 	__u32 sig_enforce; /* 1 when module signatures are enforced */
 	__u32 lockdown; /* 1 when lockdown is integrity or above */
 };
+
+/*
+ * Stopped time of an instance at @now: what ended periods add up to, plus the
+ * open one while a thread still stands.
+ */
+static inline __u64 lota_stopped_ns(__u64 total_ns, __u32 stopped_threads,
+				    __u64 since_ns, __u64 now)
+{
+	if (stopped_threads && now > since_ns)
+		return total_ns + (now - since_ns);
+	return total_ns;
+}
 
 #endif /* LOTA_H */

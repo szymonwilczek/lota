@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <linux/bpf_common.h>
 
+#include "test.h"
 #include "../src/agent/hardening.h"
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -21,30 +22,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-55s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
 
 /*
  * hardening_parse_tracer_pid_buf lives in hardening.c without a public
@@ -68,7 +50,6 @@ static void test_tracer_pid_parser_accepts_zero(void)
 		FAIL("expected ret=0 tracer=0");
 		return;
 	}
-	PASS();
 }
 
 static void test_tracer_pid_parser_returns_pid_on_attach(void)
@@ -86,7 +67,6 @@ static void test_tracer_pid_parser_returns_pid_on_attach(void)
 		FAIL("expected tracer=98765");
 		return;
 	}
-	PASS();
 }
 
 static void test_tracer_pid_parser_rejects_garbage_suffix(void)
@@ -99,10 +79,9 @@ static void test_tracer_pid_parser_rejects_garbage_suffix(void)
 	if (ret != -EINVAL) {
 		char msg[64];
 		snprintf(msg, sizeof(msg), "expected -EINVAL, got %d", ret);
-		FAIL(msg);
+		FAIL("%s", msg);
 		return;
 	}
-	PASS();
 }
 
 static void test_tracer_pid_parser_rejects_missing_field(void)
@@ -117,7 +96,6 @@ static void test_tracer_pid_parser_rejects_missing_field(void)
 		FAIL("expected -ENOTSUP");
 		return;
 	}
-	PASS();
 }
 
 static void test_tracer_pid_parser_rejects_no_digits(void)
@@ -131,7 +109,6 @@ static void test_tracer_pid_parser_rejects_no_digits(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 }
 
 static void test_tracer_pid_parser_rejects_overflow(void)
@@ -145,7 +122,6 @@ static void test_tracer_pid_parser_rejects_overflow(void)
 		FAIL("expected -ERANGE");
 		return;
 	}
-	PASS();
 }
 
 static void test_tracer_pid_parser_finds_field_after_dense_prefix(void)
@@ -172,7 +148,6 @@ static void test_tracer_pid_parser_finds_field_after_dense_prefix(void)
 		FAIL("expected ret=0 tracer=0 across the dense prefix");
 		return;
 	}
-	PASS();
 }
 
 /* run @body in a forked child, exit code 0 == success, non-zero == failure */
@@ -200,6 +175,52 @@ static int run_in_child(int (*body)(void))
 static int child_refuse_if_traced_untraced(void)
 {
 	return hardening_refuse_if_traced() == 0 ? 0 : 1;
+}
+
+/* by pid, as the agent reads a process it is asked to protect */
+static int child_read_tracer_pid_untraced(void)
+{
+	long tracer = -1;
+
+	if (hardening_read_tracer_pid(getpid(), &tracer) != 0 || tracer != 0)
+		return 1;
+	return 0;
+}
+
+/* above the default pid_max, so nothing runs there */
+static int child_read_tracer_pid_gone(void)
+{
+	long tracer = -1;
+
+	return hardening_read_tracer_pid(0x3fffffff, &tracer) == -ENOENT ? 0 :
+									   1;
+}
+
+/* the tracer of a process seized from outside is named */
+static int child_read_tracer_pid_seized(void)
+{
+	long tracer = 0;
+	pid_t target;
+	int ret;
+
+	target = fork();
+	if (target < 0)
+		return 2;
+	if (target == 0) {
+		pause();
+		_exit(0);
+	}
+
+	if (ptrace(PTRACE_SEIZE, target, NULL, NULL) != 0) {
+		kill(target, SIGKILL);
+		return 3;
+	}
+
+	ret = hardening_read_tracer_pid(target, &tracer);
+	kill(target, SIGKILL);
+	waitpid(target, NULL, 0);
+
+	return ret == -EPERM && tracer == getpid() ? 0 : 1;
 }
 
 static int child_no_new_privs_sets_flag(void)
@@ -271,14 +292,16 @@ static int child_seccomp_kills_on_userfaultfd(void)
 	return 0;
 }
 
-static int child_seccomp_kills_on_pidfd_send_signal(void)
+/* TERMINATE_PROTECTED signals its target through the pidfd it opened */
+static int child_seccomp_allows_pidfd_send_signal(void)
 {
 	if (hardening_apply_no_new_privs() != 0)
 		return 1;
 	if (hardening_apply_seccomp() != 0)
 		return 1;
-	syscall(SYS_pidfd_send_signal, -1, 0, 0, 0);
-	return 0;
+	if (syscall(SYS_pidfd_send_signal, -1, 0, NULL, 0) != -1)
+		return 1;
+	return errno == EBADF ? 0 : 1;
 }
 
 #ifdef SYS_modify_ldt
@@ -355,7 +378,9 @@ static int child_seccomp_allows_benign_syscalls(void)
 
 static int child_apply_all_succeeds(void)
 {
-	return hardening_apply_all() == 0 ? 0 : 1;
+	if (hardening_apply_basics() < 0)
+		return 1;
+	return hardening_apply_daemon() == 0 ? 0 : 1;
 }
 
 /*
@@ -426,10 +451,9 @@ static void run_child_case(const char *name, int (*body)(void))
 	if (rc != 0) {
 		char buf[64];
 		snprintf(buf, sizeof(buf), "child exit=%d", rc);
-		FAIL(buf);
+		FAIL("%s", buf);
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -474,7 +498,6 @@ static void run_kill_case(const char *name, int (*body)(void))
 		return;
 	}
 	if (WIFSIGNALED(status) && WTERMSIG(status) == SIGSYS) {
-		PASS();
 		return;
 	}
 	if (WIFEXITED(status)) {
@@ -483,7 +506,7 @@ static void run_kill_case(const char *name, int (*body)(void))
 			buf, sizeof(buf),
 			"seccomp did NOT kill on denied syscall (child exit=%d)",
 			WEXITSTATUS(status));
-		FAIL(buf);
+		FAIL("%s", buf);
 		return;
 	}
 	FAIL("unexpected child termination");
@@ -527,7 +550,7 @@ static bool seccomp_filter_supported(void)
 
 int main(void)
 {
-	printf("\n=== Hardening Tests ===\n\n");
+	test_begin("hardening");
 
 	test_tracer_pid_parser_accepts_zero();
 	test_tracer_pid_parser_rejects_garbage_suffix();
@@ -539,6 +562,12 @@ int main(void)
 
 	run_child_case("refuse_if_traced: clean process returns 0",
 		       child_refuse_if_traced_untraced);
+	run_child_case("read_tracer_pid: an untraced process reads 0",
+		       child_read_tracer_pid_untraced);
+	run_child_case("read_tracer_pid: a process that is gone is -ENOENT",
+		       child_read_tracer_pid_gone);
+	run_child_case("read_tracer_pid: a seized process names its tracer",
+		       child_read_tracer_pid_seized);
 	run_child_case("apply_no_new_privs: PR_GET_NO_NEW_PRIVS == 1",
 		       child_no_new_privs_sets_flag);
 	run_child_case("apply_no_dumpable: PR_GET_DUMPABLE == 0",
@@ -552,8 +581,9 @@ int main(void)
 			      child_seccomp_kills_on_io_uring_setup);
 		run_kill_case("seccomp kills on userfaultfd with SIGSYS",
 			      child_seccomp_kills_on_userfaultfd);
-		run_kill_case("seccomp kills on pidfd_send_signal with SIGSYS",
-			      child_seccomp_kills_on_pidfd_send_signal);
+		run_child_case(
+			"seccomp lets pidfd_send_signal reach the kernel",
+			child_seccomp_allows_pidfd_send_signal);
 #ifdef SYS_modify_ldt
 		run_kill_case("seccomp kills on modify_ldt with SIGSYS",
 			      child_seccomp_kills_on_modify_ldt);
@@ -574,11 +604,10 @@ int main(void)
 			"apply_daemon after basics installs seccomp filter",
 			child_apply_daemon_installs_seccomp);
 	} else {
-		printf("  SKIP: seccomp enforcement tests -- filter load is "
-		       "unsupported in this environment (e.g. QEMU user-mode "
-		       "emulation); a real kernel runs them\n");
+		TEST("seccomp enforcement");
+		SKIP("filter load is unsupported here (e.g. QEMU user-mode "
+		     "emulation); a real kernel runs it");
 	}
 
-	printf("\n  Result: %d/%d passed\n\n", tests_passed, tests_run);
-	return (tests_passed == tests_run) ? 0 : 1;
+	return test_end();
 }

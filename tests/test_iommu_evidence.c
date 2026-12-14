@@ -16,28 +16,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "test.h"
 #include "../include/iommu_types.h"
 #include "../src/agent/iommu.h"
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-62s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
 
 static char g_root[64];
 
@@ -159,7 +140,6 @@ static void test_translating_domains_are_dma_remapping(void)
 		FAIL("DMA remapping is not established from the domains");
 		return;
 	}
-	PASS();
 }
 
 /* identity (passthrough) domains remap nothing, units or not */
@@ -182,7 +162,6 @@ static void test_identity_domains_are_not_dma_remapping(void)
 		FAIL("passthrough was reported as DMA remapping");
 		return;
 	}
-	PASS();
 }
 
 /* No units, no groups: the honest answer is that nothing was verified */
@@ -202,7 +181,6 @@ static void test_a_host_without_an_iommu_verifies_nothing(void)
 		FAIL("a flag was set with no evidence for it");
 		return;
 	}
-	PASS();
 }
 
 /* interrupt remapping is read from the chip names in /proc/interrupts */
@@ -226,7 +204,6 @@ static void test_irq_remapping_comes_from_the_interrupt_table(void)
 		FAIL("remapped interrupts were not recognised");
 		return;
 	}
-	PASS();
 }
 
 /* And the same table with no remapped chip says so */
@@ -246,12 +223,62 @@ static void test_unremapped_interrupts_say_so(void)
 		FAIL("interrupt remapping was claimed without evidence");
 		return;
 	}
-	PASS();
+}
+
+/* the options the booted kernel itself acts on, and only those */
+static void test_cmdline_is_read_as_the_kernel_reads_it(void)
+{
+	static const struct {
+		const char *cmdline;
+		bool set;
+		bool strict;
+	} cases[] = {
+		{ "ro intel_iommu=on,sm_on quiet\n", true, false },
+		{ "intel_iommu=sm_on,on\n", true, false },
+		{ "intel_iommu=on,off\n", false, false },
+		{ "intel_iommu=on intel_iommu=off\n", false, false },
+		{ "intel_iommu=off,on\n", true, false },
+		{ "amd_iommu=force_enable\n", true, false },
+		{ "amd_iommu=force\n", false, false },
+		{ "amd_iommu=on\n", false, false },
+		{ "amd_iommu=force_enable,off\n", false, false },
+		{ "iommu.strict=y\n", false, true },
+		{ "iommu.strict=on\n", false, true },
+		{ "iommu.strict=1 iommu.strict=0\n", false, false },
+		{ "iommu.strict=x\n", false, false },
+		{ "iommu=strict\n", false, false },
+		{ "intel_iommu=on,strict\n", true, true },
+		{ "intel_iommu=strict iommu.strict=0\n", false, true },
+		{ "amd_iommu=fullflush iommu.strict=0\n", false, true },
+		{ "intel-iommu=on\n", true, false },
+		{ "amd-iommu=force_enable\n", true, false },
+		{ "ro -- intel_iommu=on iommu.strict=1\n", false, false },
+	};
+
+	TEST("the cmdline is read as the kernel reads it");
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		struct iommu_status status;
+		bool set, strict;
+
+		tree_reset();
+		mkfile("proc/cmdline", cases[i].cmdline);
+		memset(&status, 0, sizeof(status));
+		iommu_check_cmdline(&status, g_root);
+
+		set = status.flags & IOMMU_FLAG_CMDLINE_SET;
+		strict = status.flags & IOMMU_FLAG_STRICT;
+		if (set != cases[i].set || strict != cases[i].strict) {
+			FAIL("%s", cases[i].cmdline);
+			FAIL("enabled or strict differs from the kernel");
+			return;
+		}
+	}
 }
 
 int main(void)
 {
-	printf("=== IOMMU evidence tests ===\n\n");
+	test_begin("iommu evidence");
 
 	snprintf(g_root, sizeof(g_root), "/tmp/lota-iommu-%d", (int)getpid());
 
@@ -260,9 +287,9 @@ int main(void)
 	test_a_host_without_an_iommu_verifies_nothing();
 	test_irq_remapping_comes_from_the_interrupt_table();
 	test_unremapped_interrupts_say_so();
+	test_cmdline_is_read_as_the_kernel_reads_it();
 
 	rmtree(g_root);
 
-	printf("\n=== %d/%d passed ===\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -29,37 +30,36 @@
 #include "lota_server.h"
 #include "lota_wine_hook.h"
 #include "lota_snapshot.h"
+#include "lota_token.h"
+
+_Static_assert(LOTA_AC_MAX_TOKEN == LOTA_TOKEN_MAX_SIZE,
+	       "LOTA_AC_MAX_TOKEN must match LOTA_TOKEN_MAX_SIZE");
 
 _Static_assert(sizeof(struct lota_ac_heartbeat_wire) == LOTA_AC_HEADER_SIZE,
 	       "heartbeat wire header size must match LOTA_AC_HEADER_SIZE");
 
 /*
- * The two error spaces this library hands out must not overlap:
- * a caller reads a number and has to know which of them it came from.
- * Linux errno values stay well inside a few hundred; the guard is here
- * so a base moved closer fails to build.
+ * The library hands out LOTA_AC_ERR_* and negative errno: a caller reads a
+ * number and has to know which of them it is.
  */
 _Static_assert(LOTA_AC_ERR_BASE < -255,
 	       "LOTA_AC_ERR_BASE must sit past any errno value");
 
 #define LOTA_AC_MAX_HEARTBEAT_AGE_SEC 120ULL
 
-/*
- * Frozen string pairs selected by LOTA_AC_DOMAIN_VERSION_*. Adding a new
- * version means appending a new row, never editing an existing one.
- */
+_Static_assert(sizeof(struct lota_ac_heartbeat_wire) == 110,
+	       "heartbeat wire header is frozen");
+
+/* String pairs selected by LOTA_AC_DOMAIN_VERSION_*. */
 struct lota_ac_domain_strings {
 	uint32_t version;
 	const char *game_binding;
 	const char *heartbeat_nonce;
-	int bind_runtime; /* V2+: nonce also binds the runtime measurement */
 };
 
 static const struct lota_ac_domain_strings lota_ac_domain_table[] = {
-	{ LOTA_AC_DOMAIN_VERSION_V1, "lota-ac-game-binding:v2",
-	  "lota-ac-heartbeat:v1", 0 },
-	{ LOTA_AC_DOMAIN_VERSION_V2, "lota-ac-game-binding:v2",
-	  "lota-ac-heartbeat:v2", 1 },
+	{ LOTA_AC_DOMAIN_VERSION_V1, "lota-ac-game-binding:v1",
+	  "lota-ac-heartbeat:v1" },
 };
 
 static const struct lota_ac_domain_strings *
@@ -75,7 +75,7 @@ lota_ac_domain_lookup(uint32_t version)
 	return NULL;
 }
 
-/* last call's answer on this thread; every entry point writes it */
+/* per thread, as lota_ac_last_error() reads it */
 static _Thread_local int g_ac_error = LOTA_AC_ERR_OK;
 
 int lota_ac_last_error(void)
@@ -83,14 +83,14 @@ int lota_ac_last_error(void)
 	return g_ac_error;
 }
 
-/* record @err for lota_ac_last_error() and return it */
+/* record @ret for lota_ac_last_error() and return it */
 static int ac_ret(int ret)
 {
 	g_ac_error = ret;
 	return ret;
 }
 
-/* The refusal half of ac_ret(), for call sites that return their own value */
+/* ac_ret() for call sites that return their own value */
 static int ac_fail(int err)
 {
 	return ac_ret(err);
@@ -99,7 +99,7 @@ static int ac_fail(int err)
 static int compute_heartbeat_nonce(
 	uint8_t out_nonce[LOTA_NONCE_SIZE],
 	const uint8_t session_id[LOTA_AC_SESSION_ID_SIZE], uint8_t provider,
-	uint32_t sequence, uint32_t lota_flags, uint64_t timestamp,
+	uint32_t sequence, uint64_t timestamp,
 	const uint8_t game_id_hash[LOTA_AC_GAME_HASH_SIZE],
 	const uint8_t runtime_measure[LOTA_AC_RUNTIME_MEASURE_SIZE],
 	uint32_t domain_version);
@@ -120,21 +120,21 @@ struct lota_ac_session {
 	uint64_t session_start;
 	uint64_t last_heartbeat;
 	uint32_t heartbeat_seq;
-	uint32_t heartbeat_interval;
 	uint32_t required_flags;
 	uint32_t lota_flags;
 
 	/* direct SDK mode */
 	int direct;
 	struct lota_client *client;
-	int connect_error; /* why client is NULL, reported on every call */
+	int connect_error; /* why client is NULL */
 
 	/* file mode */
 	char token_dir[256];
 	char status_path[512];
 	char token_path[512];
 	char snapshot_path[512];
-	int snapshot_warned;
+	char evidence_path[512];
+	int snapshot_error; /* last read failure warned of */
 
 	/* cached token (wire format) */
 	uint8_t token_buf[LOTA_AC_MAX_TOKEN];
@@ -175,10 +175,16 @@ static int read_snapshot(struct lota_ac_session *session)
 
 	uint32_t flags = read_le32_u(buf + 8);
 	uint32_t token_size = read_le32_u(buf + 12);
-	if (token_size == 0 || token_size > LOTA_AC_MAX_TOKEN)
+	if (token_size < LOTA_TOKEN_HEADER_SIZE ||
+	    token_size > LOTA_AC_MAX_TOKEN)
 		return -EIO;
 	if ((size_t)n < LOTA_SNAPSHOT_HEADER_SIZE + (size_t)token_size)
 		return -EIO;
+
+	/* the file stays on disk after the hook that renews it stops */
+	if (read_le64_u(buf + LOTA_SNAPSHOT_HEADER_SIZE + 8) <=
+	    (uint64_t)time(NULL))
+		return -ESTALE;
 
 	session->lota_flags = flags;
 	memcpy(session->token_buf, buf + LOTA_SNAPSHOT_HEADER_SIZE, token_size);
@@ -230,24 +236,24 @@ static int compute_game_id_hash(const char *game_id,
 }
 
 /*
- * Runtime re-measurement.
+ * Runtime measurement.
  *
- * Measures every file-backed loaded object (main executable + shared
- * libraries, excluding the vDSO). Each object yields a content-only
- * digest over its executable PT_LOAD segments; the combined image digest
- * folds those, keyed by soname (file basename) and sorted, so neither
- * load order nor search path matters. Computed either from the live
- * mapping (producer) or from a set of ELF files (verifier).
+ * Covers each object dl_iterate_phdr() lists, less the vDSO, matched by name.
+ * Each object yields a digest over its executable PT_LOAD segments; the
+ * combined digest folds those, keyed by file basename and sorted, so neither
+ * load order nor directory matters. Computed from the live mapping (producer)
+ * or from a set of ELF files (verifier). The two differ on an object with
+ * DT_TEXTREL and on a program run through ld.so explicitly.
  *
  * See lota_anticheat.h for the canonical layout.
  */
-#define LOTA_AC_RUNTIME_MEASURE_DOMAIN "lota-ac-runtime-measure:v2"
+#define LOTA_AC_RUNTIME_MEASURE_DOMAIN "lota-ac-runtime-measure:v1"
 #define LOTA_AC_RUNTIME_OBJECT_DOMAIN "lota-ac-runtime-object:v1"
 #define LOTA_AC_RUNTIME_MAX_SEGS 16
 #define LOTA_AC_RUNTIME_MAX_OBJS 256
 #define LOTA_AC_SONAME_MAX 256
 
-/* One measured object: its soname (file basename) and content digest. */
+/* @soname is the file's basename, not DT_SONAME. */
 struct rt_object {
 	char soname[LOTA_AC_SONAME_MAX];
 	uint8_t digest[LOTA_AC_RUNTIME_MEASURE_SIZE];
@@ -257,11 +263,6 @@ static const char *rt_basename(const char *path)
 {
 	const char *slash = strrchr(path, '/');
 	return slash ? slash + 1 : path;
-}
-
-static int rt_starts_with(const char *s, const char *prefix)
-{
-	return strncmp(s, prefix, strlen(prefix)) == 0;
 }
 
 static int runtime_measure_update_seg_hdr(EVP_MD_CTX *md, uint64_t vaddr,
@@ -281,7 +282,6 @@ static int runtime_measure_update_seg_hdr(EVP_MD_CTX *md, uint64_t vaddr,
 	return 0;
 }
 
-/* Begin a per-object digest with its domain and executable segment count. */
 static int rt_object_digest_begin(EVP_MD_CTX *md, uint32_t seg_count)
 {
 	static const char domain[] = LOTA_AC_RUNTIME_OBJECT_DOMAIN;
@@ -297,9 +297,8 @@ static int rt_object_digest_begin(EVP_MD_CTX *md, uint32_t seg_count)
 }
 
 /*
- * Per-object digest of the live mapping. Fills out on success and sets
- * *has_exec. An object with no executable PT_LOAD segment is valid and
- * simply contributes nothing (*has_exec = 0).
+ * An object with no executable PT_LOAD segment is valid and contributes
+ * nothing (*has_exec = 0).
  */
 static int rt_live_object_digest(struct dl_phdr_info *info, uint8_t out[32],
 				 int *has_exec)
@@ -322,7 +321,7 @@ static int rt_live_object_digest(struct dl_phdr_info *info, uint8_t out[32],
 		segs[n++] = ph;
 	}
 	if (n == 0)
-		return 0; /* no executable code: skip this object */
+		return 0;
 
 	for (uint32_t k = 1; k < n; k++) {
 		const ElfW(Phdr) *key = segs[k];
@@ -361,7 +360,7 @@ out:
 	return ret;
 }
 
-/* qsort comparator: order objects by soname, then digest as a tiebreak. */
+/* the digest breaks a tie between objects of one name */
 static int rt_object_cmp(const void *a, const void *b)
 {
 	const struct rt_object *oa = a;
@@ -372,7 +371,6 @@ static int rt_object_cmp(const void *a, const void *b)
 	return memcmp(oa->digest, ob->digest, LOTA_AC_RUNTIME_MEASURE_SIZE);
 }
 
-/* Fold the sorted object set into the combined image digest. */
 static int rt_finalize_combined(struct rt_object *objs, size_t count,
 				uint8_t out[LOTA_AC_RUNTIME_MEASURE_SIZE])
 {
@@ -440,27 +438,48 @@ static int rt_resolve_self_exe(char *buf, size_t len)
 	return 0;
 }
 
+/* the loader points the vDSO's program headers into the kernel's image */
+static int rt_is_vdso(const struct dl_phdr_info *info)
+{
+	unsigned long ehdr = getauxval(AT_SYSINFO_EHDR);
+	const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)ehdr;
+
+	return eh && (const void *)info->dlpi_phdr ==
+			     (const void *)(ehdr + eh->e_phoff);
+}
+
 /*
- * Decide whether a dl_iterate_phdr object is measured, and resolve its
- * on-disk path and soname. index 0 is always the main executable.
- * Returns 1 to include, 0 to skip (vDSO / unnamed auxiliary objects).
+ * The kernel hands a dynamic executable its interpreter's base. Run as
+ * "ld.so program", the kernel ran the loader and /proc/self/exe names it.
+ */
+static int rt_started_by_loader(const struct dl_phdr_info *info)
+{
+	for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
+		if (info->dlpi_phdr[i].p_type == PT_INTERP)
+			return getauxval(AT_BASE) == 0;
+	}
+	return 0;
+}
+
+/*
+ * Index 0 is the main executable, which glibc lists unnamed.
+ * Return: 1 to measure, 0 to skip, -ENOTSUP if its file is unknown.
  */
 static int rt_object_identity(struct dl_phdr_info *info, unsigned index,
 			      const char *self_exe, const char **path_out,
 			      const char **soname_out)
 {
 	if (index == 0) {
+		if (rt_started_by_loader(info))
+			return -ENOTSUP;
 		*path_out = self_exe;
 		*soname_out = rt_basename(self_exe);
 		return 1;
 	}
-	if (!info->dlpi_name || info->dlpi_name[0] == '\0')
-		return 0; /* anonymous auxiliary object (e.g. vDSO) */
+	if (!info->dlpi_name || info->dlpi_name[0] == '\0' || rt_is_vdso(info))
+		return 0;
 
 	const char *base = rt_basename(info->dlpi_name);
-	if (rt_starts_with(base, "linux-vdso") ||
-	    rt_starts_with(base, "linux-gate"))
-		return 0;
 
 	*path_out = info->dlpi_name;
 	*soname_out = base;
@@ -487,7 +506,12 @@ static int rt_collect_cb(struct dl_phdr_info *info, size_t size, void *data)
 
 	(void)size;
 
-	if (!rt_object_identity(info, index, ctx->self_exe, &path, &soname))
+	rc = rt_object_identity(info, index, ctx->self_exe, &path, &soname);
+	if (rc < 0) {
+		ctx->err = rc;
+		return 1;
+	}
+	if (!rc)
 		return 0;
 
 	rc = rt_live_object_digest(info, digest, &has_exec);
@@ -543,6 +567,7 @@ struct rt_list_ctx {
 	unsigned index;
 	const char *self_exe;
 	int stop;
+	int err;
 };
 
 static int rt_list_cb(struct dl_phdr_info *info, size_t size, void *data)
@@ -551,12 +576,18 @@ static int rt_list_cb(struct dl_phdr_info *info, size_t size, void *data)
 	const char *path = NULL;
 	const char *soname = NULL;
 	unsigned index = ctx->index++;
+	int rc;
 
 	(void)size;
 
 	if (ctx->stop)
 		return 1;
-	if (!rt_object_identity(info, index, ctx->self_exe, &path, &soname))
+	rc = rt_object_identity(info, index, ctx->self_exe, &path, &soname);
+	if (rc < 0) {
+		ctx->err = rc;
+		return 1;
+	}
+	if (!rc)
 		return 0;
 
 	if (ctx->fn(path, ctx->user) != 0) {
@@ -585,7 +616,7 @@ int lota_ac_list_runtime_objects(lota_ac_runtime_object_fn fn, void *user)
 	ctx.self_exe = self_exe;
 
 	dl_iterate_phdr(rt_list_cb, &ctx);
-	return ac_ret(0);
+	return ac_ret(ctx.err);
 }
 
 static int pread_full(int fd, void *buf, size_t len, off_t off)
@@ -630,10 +661,8 @@ static int runtime_measure_update_file_seg(EVP_MD_CTX *md, int fd,
 }
 
 /*
- * Per-object digest from an ELF file on disk. Mirrors
- * rt_live_object_digest(). Fills out and sets *has_exec on success; a
- * file with no executable PT_LOAD segment is valid (*has_exec = 0).
- * Returns a negative error for a malformed or unreadable file.
+ * rt_live_object_digest() from an ELF file on disk.
+ * Return: 0 on success, negative errno for a malformed or unreadable file.
  */
 static int rt_file_object_digest(const char *path, uint8_t out[32],
 				 int *has_exec)
@@ -700,7 +729,7 @@ static int rt_file_object_digest(const char *path, uint8_t out[32],
 	}
 
 	if (n == 0) {
-		ret = 0; /* no executable code: caller skips this object */
+		ret = 0;
 		goto out;
 	}
 
@@ -802,29 +831,24 @@ int lota_ac_compute_expected_runtime_measure(
 static int compute_heartbeat_nonce(
 	uint8_t out_nonce[LOTA_NONCE_SIZE],
 	const uint8_t session_id[LOTA_AC_SESSION_ID_SIZE], uint8_t provider,
-	uint32_t sequence, uint32_t lota_flags, uint64_t timestamp,
+	uint32_t sequence, uint64_t timestamp,
 	const uint8_t game_id_hash[LOTA_AC_GAME_HASH_SIZE],
 	const uint8_t runtime_measure[LOTA_AC_RUNTIME_MEASURE_SIZE],
 	uint32_t domain_version)
 {
 	const struct lota_ac_domain_strings *dom;
 	uint8_t le32[4];
-	uint8_t flags_le[4];
 	uint8_t le64[8];
 	uint8_t ver_le[4];
 	EVP_MD_CTX *ctx;
 	unsigned int out_len = LOTA_NONCE_SIZE;
 	int ok;
 
-	if (!out_nonce || !session_id || !game_id_hash)
+	if (!out_nonce || !session_id || !game_id_hash || !runtime_measure)
 		return -EINVAL;
 
 	dom = lota_ac_domain_lookup(domain_version);
 	if (!dom)
-		return -EINVAL;
-
-	/* runtime-binding domains (V2+) require the measurement */
-	if (dom->bind_runtime && !runtime_measure)
 		return -EINVAL;
 
 	ctx = EVP_MD_CTX_new();
@@ -832,7 +856,6 @@ static int compute_heartbeat_nonce(
 		return -ENOMEM;
 
 	lota__write_le32(le32, sequence);
-	lota__write_le32(flags_le, lota_flags);
 	lota__write_le64(le64, timestamp);
 	lota__write_le32(ver_le, domain_version);
 
@@ -842,18 +865,11 @@ static int compute_heartbeat_nonce(
 	     EVP_DigestUpdate(ctx, session_id, LOTA_AC_SESSION_ID_SIZE) &&
 	     EVP_DigestUpdate(ctx, &provider, sizeof(provider)) &&
 	     EVP_DigestUpdate(ctx, le32, sizeof(le32)) &&
-	     EVP_DigestUpdate(ctx, flags_le, sizeof(flags_le)) &&
 	     EVP_DigestUpdate(ctx, le64, sizeof(le64)) &&
 	     EVP_DigestUpdate(ctx, game_id_hash, LOTA_AC_GAME_HASH_SIZE) &&
-	     EVP_DigestUpdate(ctx, ver_le, sizeof(ver_le));
-
-	/*
-	 * runtime measurement is appended only for domains that bind it,
-	 * so V1 nonces stay byte-for-byte identical to their frozen layout
-	 */
-	if (ok && dom->bind_runtime)
-		ok = EVP_DigestUpdate(ctx, runtime_measure,
-				      LOTA_AC_RUNTIME_MEASURE_SIZE);
+	     EVP_DigestUpdate(ctx, ver_le, sizeof(ver_le)) &&
+	     EVP_DigestUpdate(ctx, runtime_measure,
+			      LOTA_AC_RUNTIME_MEASURE_SIZE);
 
 	ok = ok && EVP_DigestFinal_ex(ctx, out_nonce, &out_len);
 
@@ -953,21 +969,16 @@ out:
 }
 
 /*
- * Resolve token directory for file mode.
- *
  * Priority: cfg->token_dir > $LOTA_HOOK_TOKEN_DIR >
  *           $XDG_RUNTIME_DIR/lota-hook > /tmp/lota-<uid>
  *
- * This mirrors the producer (src/sdk/lota_wine_hook.c), and has to:
- * a consumer that looks anywhere else reads a directory the hook never
- * writes.
- * $XDG_RUNTIME_DIR/lota is the agent's -- it holds the container socket
- * at root:lota 0750 -- so neither side may resolve it.
- *
- * The hook exports LOTA_HOOK_TOKEN_DIR for whatever it settled on,
- * so an in-process consumer follows a fallback automatically; a consumer in
- * a separate process walks the same list and takes the first directory that
- * exists.
+ * The producer's order (src/sdk/lota_wine_hook.c) below cfg->token_dir.
+ * The producer skips an empty or unusable $LOTA_HOOK_TOKEN_DIR and sets it
+ * to the directory it chose; here any non-empty value wins. An empty
+ * cfg->token_dir skips $LOTA_HOOK_TOKEN_DIR too. The last two count only
+ * if the directory exists.
+ * $XDG_RUNTIME_DIR/lota is the agent's: it holds the container socket at
+ * root:lota 0750.
  */
 static int resolve_token_dir(const struct lota_ac_config *cfg, char *out,
 			     size_t outlen)
@@ -980,7 +991,7 @@ static int resolve_token_dir(const struct lota_ac_config *cfg, char *out,
 	if (!dir)
 		dir = getenv("LOTA_HOOK_TOKEN_DIR");
 
-	if (dir) {
+	if (dir && dir[0]) {
 		if (strlen(dir) >= outlen)
 			return -ENAMETOOLONG;
 		strncpy(out, dir, outlen - 1);
@@ -1004,11 +1015,7 @@ static int resolve_token_dir(const struct lota_ac_config *cfg, char *out,
 	if (stat(out, &st) == 0 && S_ISDIR(st.st_mode))
 		return 0;
 
-	/*
-	 * Neither exists.
-	 * Report the documented default, so the error names the directory
-	 * an integrator is expecting the hook to have made.
-	 */
+	/* neither exists: the snapshot error names the default */
 	if (!xdg || !xdg[0])
 		return -ENOENT;
 	ret = snprintf(out, outlen, "%s/%s", xdg, LOTA_HOOK_TOKEN_DIR_NAME);
@@ -1018,12 +1025,8 @@ static int resolve_token_dir(const struct lota_ac_config *cfg, char *out,
 }
 
 /*
- * TRUSTED means attested, whatever else the caller asked for.
- *
- * required_flags is added to LOTA_FLAG_ATTESTED, never used in its place.
- * A non-zero word proves nothing: TPM_OK is set as soon as the agent holds
- * a TPM, so a host that has completed no round with any verifier still
- * reports a non-zero word, with ATTESTED clear.
+ * @required adds to LOTA_FLAG_ATTESTED. A non-zero word proves nothing:
+ * the agent sets TPM_OK on opening the TPM.
  */
 static int is_trusted(uint32_t flags, uint32_t required)
 {
@@ -1089,15 +1092,13 @@ const char *lota_ac_strerror(int err)
 		return "the token could not be serialised";
 	case LOTA_AC_ERR_RUNTIME_IMAGE:
 		return "the runtime measurement is not the expected one";
+	case LOTA_AC_ERR_NO_EVIDENCE:
+		return "the agent would not hand over boot evidence";
+	case LOTA_AC_ERR_BAD_EVIDENCE:
+		return "the boot evidence is not the boot the heartbeat quotes";
 	}
 
-	/*
-	 * Not one of ours, so it is the other space: the measure helpers return
-	 * negative errno, and an integrator printing this function's output for
-	 * whatever a call returned is entitled to the right sentence.
-	 * The two spaces cannot collide -- LOTA_AC_ERR_BASE sits past any errno
-	 * -- so the test below is the whole of the disambiguation.
-	 */
+	/* not one of ours: the measure helpers return negative errno */
 	if (err < 0 && err > LOTA_AC_ERR_BASE) {
 		const char *desc = strerrordesc_np(-err);
 
@@ -1108,13 +1109,7 @@ const char *lota_ac_strerror(int err)
 	return "unknown error";
 }
 
-/*
- * The connect refusal in this SDK's vocabulary.
- *
- * The gaming SDK already tells "no agent" from "nobody has consented" from
- * "this host is not enrolled with them", and those are exactly the 3 an integrator
- * has to act on differently, so they are carried across.
- */
+/* A refusal without a code of its own here reads as no agent. */
 static int ac_error_from_connect(int connect_err)
 {
 	switch (connect_err) {
@@ -1128,6 +1123,8 @@ static int ac_error_from_connect(int connect_err)
 		return LOTA_AC_ERR_ACCESS_DENIED;
 	case LOTA_ERR_RATE_LIMITED:
 		return LOTA_AC_ERR_RATE_LIMITED;
+	case LOTA_ERR_INVALID_ARG:
+		return LOTA_AC_ERR_INVALID_ARG;
 	default:
 		return LOTA_AC_ERR_NO_AGENT;
 	}
@@ -1141,7 +1138,7 @@ struct lota_ac_session *lota_ac_init(const struct lota_ac_config *cfg)
 		ac_fail(LOTA_AC_ERR_INVALID_ARG);
 		return NULL;
 	}
-	/* caller has to say how big its configuration is; see the header */
+	/* the caller says how big its configuration is; see the header */
 	if (cfg->struct_size < LOTA_AC_CONFIG_SIZE_MIN) {
 		ac_fail(LOTA_AC_ERR_CONFIG_SIZE);
 		return NULL;
@@ -1166,9 +1163,6 @@ struct lota_ac_session *lota_ac_init(const struct lota_ac_config *cfg)
 	s->provider = cfg->provider;
 	s->state = LOTA_AC_STATE_IDLE;
 	strncpy(s->game_id, cfg->game_id, LOTA_AC_MAX_GAME_ID - 1);
-	s->heartbeat_interval = cfg->heartbeat_interval_sec ?
-					cfg->heartbeat_interval_sec :
-					LOTA_AC_DEFAULT_HEARTBEAT_SEC;
 	s->required_flags = cfg->required_flags;
 	s->direct = cfg->direct;
 
@@ -1199,11 +1193,9 @@ struct lota_ac_session *lota_ac_init(const struct lota_ac_config *cfg)
 		}
 
 		/*
-		 * A session whose agent is not there is handed back:
-		 * the title has something to show the player and can beat again
-		 * once the host is ready. The reason is reported either way,
-		 * so "not ready yet" is never mistaken for a configuration
-		 * this library rejected.
+		 * A session whose agent is not there is handed back, so the
+		 * title has something to show the player. It never connects
+		 * later: a host that gets ready takes a new session.
 		 */
 		if (!s->client) {
 			s->state = LOTA_AC_STATE_ERROR;
@@ -1226,11 +1218,13 @@ struct lota_ac_session *lota_ac_init(const struct lota_ac_config *cfg)
 			snprintf(s->snapshot_path, sizeof(s->snapshot_path),
 				 "%s/%s", s->token_dir,
 				 LOTA_SNAPSHOT_FILE_NAME);
+			snprintf(s->evidence_path, sizeof(s->evidence_path),
+				 "%s/%s", s->token_dir,
+				 LOTA_HOOK_BOOT_EVIDENCE_FILE);
 			s->state = LOTA_AC_STATE_RUNNING;
 		}
 	}
 
-	/* initial tick to populate state */
 	if (s->state == LOTA_AC_STATE_RUNNING)
 		lota_ac_tick(s);
 
@@ -1272,6 +1266,9 @@ int lota_ac_get_info(const struct lota_ac_session *session,
 	info->heartbeat_seq = session->heartbeat_seq;
 	info->lota_flags = session->lota_flags;
 	info->trusted = session->state == LOTA_AC_STATE_TRUSTED;
+	/* only a verified heartbeat says which boot it quotes */
+	info->pcr_mask = 0;
+	memset(info->pcr_digest, 0, sizeof(info->pcr_digest));
 
 	return ac_ret(0);
 }
@@ -1284,7 +1281,6 @@ int lota_ac_tick(struct lota_ac_session *session)
 		return ac_ret(-EINVAL);
 
 	if (session->direct) {
-		/* direct SDK mode */
 		if (!session->client) {
 			session->state = LOTA_AC_STATE_ERROR;
 			ac_fail(session->connect_error ?
@@ -1319,19 +1315,26 @@ int lota_ac_tick(struct lota_ac_session *session)
 	} else {
 		int sret = read_snapshot(session);
 		if (sret < 0) {
-			if (!session->snapshot_warned) {
+			if (session->snapshot_error != sret) {
 				fprintf(stderr,
 					"lota-ac: snapshot read failed (%s): %s\n",
 					session->snapshot_path,
-					strerror(-sret));
-				session->snapshot_warned = 1;
+					sret == -ESTALE ?
+						"its token has expired" :
+						strerror(-sret));
+				session->snapshot_error = sret;
 			}
 			session->lota_flags = 0;
 			session->token_len = 0;
+			session->state = LOTA_AC_STATE_ERROR;
+			ac_fail(sret == -ENOENT || sret == -ESTALE ?
+					LOTA_AC_ERR_NO_AGENT :
+					LOTA_AC_ERR_MALFORMED);
+			return sret;
 		}
+		session->snapshot_error = 0;
 	}
 
-	/* update state machine */
 	if (session->token_len > 0 || session->lota_flags != 0)
 		session->state = is_trusted(session->lota_flags,
 					    session->required_flags) ?
@@ -1350,6 +1353,7 @@ int lota_ac_heartbeat(struct lota_ac_session *session, uint8_t *buf,
 	uint32_t sequence;
 	uint8_t heartbeat_nonce[LOTA_NONCE_SIZE];
 	uint8_t runtime_measure[LOTA_AC_RUNTIME_MEASURE_SIZE];
+	int ret;
 
 	g_ac_error = LOTA_AC_ERR_OK;
 
@@ -1359,48 +1363,26 @@ int lota_ac_heartbeat(struct lota_ac_session *session, uint8_t *buf,
 	}
 
 	/*
-	 * Replay-safe heartbeat requires nonce-bound token acquisition.
-	 * File mode uses pre-generated snapshot tokens and cannot safely bind
-	 * current sequence/timestamp challenge into TPM-signed nonce.
+	 * A heartbeat binds its sequence and timestamp into the token's nonce.
+	 * File mode holds the hook's token, requested with no nonce.
 	 */
 	if (!session->direct) {
 		ac_fail(LOTA_AC_ERR_INVALID_ARG);
 		return -EOPNOTSUPP;
 	}
 
-	/*
-	 * Refresh integrity flags for the nonce binding with GET_STATUS only. A
-	 * heartbeat needs exactly one TPM quote (the nonce-bound GET_TOKEN
-	 * below); routing through lota_ac_tick() would issue a second,
-	 * immediately overwritten GET_TOKEN and burn an extra slot of the
-	 * agent's per-UID GET_TOKEN rate limit (ipc.c), halving the sustainable
-	 * heartbeat rate.
-	 */
 	if (!session->client) {
 		ac_fail(session->connect_error ? session->connect_error :
 						 LOTA_AC_ERR_NO_AGENT);
 		return -ENOTCONN;
 	}
 
-	struct lota_status status;
-	int ret = lota_get_status(session->client, &status);
-	if (ret != LOTA_OK) {
-		session->state = LOTA_AC_STATE_ERROR;
-		ac_fail(ret == LOTA_ERR_CONNECTION_FAILED ?
-				LOTA_AC_ERR_NO_AGENT :
-				LOTA_AC_ERR_STATUS);
-		return -EIO;
-	}
-	session->lota_flags = status.flags;
-
 	timestamp = (uint64_t)time(NULL);
 	sequence = session->heartbeat_seq;
 
 	/*
-	 * Re-measure the live executable image for this beat.
-	 * Binding the fresh measurement into the nonce ties it to the
-	 * TPM-signed token and closes the TOCTOU window left by the
-	 * session-start on-disk hash
+	 * Measured at each beat. The nonce binds the value into the signed
+	 * token, so it cannot change on the way to a server.
 	 */
 	ret = lota_ac_compute_runtime_measure(runtime_measure);
 	if (ret < 0) {
@@ -1410,8 +1392,8 @@ int lota_ac_heartbeat(struct lota_ac_session *session, uint8_t *buf,
 
 	ret = compute_heartbeat_nonce(heartbeat_nonce, session->session_id,
 				      (uint8_t)session->provider, sequence,
-				      session->lota_flags, timestamp,
-				      session->game_id_hash, runtime_measure,
+				      timestamp, session->game_id_hash,
+				      runtime_measure,
 				      LOTA_AC_DOMAIN_VERSION_CURRENT);
 	if (ret < 0) {
 		ac_fail(LOTA_AC_ERR_INTERNAL);
@@ -1435,14 +1417,13 @@ int lota_ac_heartbeat(struct lota_ac_session *session, uint8_t *buf,
 				return -EIO;
 			}
 
-			/*
-			 * The rate limit is the one an integrator can fix
-			 * by beating slower, so it must not read as a broken agent.
-			 */
+			/* a lost agent fails here as LOTA_ERR_PROTOCOL */
+			if (ret == LOTA_ERR_TIMEOUT || ret == LOTA_ERR_PROTOCOL)
+				session->state = LOTA_AC_STATE_ERROR;
+
+			/* an integrator fixes this one by beating slower */
 			ac_fail(ret == LOTA_ERR_RATE_LIMITED ?
 					LOTA_AC_ERR_RATE_LIMITED :
-				ret == LOTA_ERR_CONNECTION_FAILED ?
-					LOTA_AC_ERR_NO_AGENT :
 					LOTA_AC_ERR_TOKEN);
 			return -EIO;
 		}
@@ -1505,12 +1486,82 @@ int lota_ac_heartbeat(struct lota_ac_session *session, uint8_t *buf,
 	return 0;
 }
 
+static int boot_evidence_from_agent(struct lota_ac_session *session,
+				    uint8_t *buf, size_t buflen,
+				    size_t *written)
+{
+	int ret;
+
+	if (!session->client) {
+		ac_fail(session->connect_error ? session->connect_error :
+						 LOTA_AC_ERR_NO_AGENT);
+		return -ENOTCONN;
+	}
+
+	ret = lota_get_boot_evidence(session->client, buf, buflen, written);
+	switch (ret) {
+	case LOTA_OK:
+		return 0;
+	case LOTA_ERR_BUFFER_TOO_SMALL:
+		ac_fail(LOTA_AC_ERR_INVALID_ARG);
+		return -ENOSPC;
+	case LOTA_ERR_NO_TPM:
+		ac_fail(LOTA_AC_ERR_NO_EVIDENCE);
+		return -ENODATA;
+	case LOTA_ERR_RATE_LIMITED:
+		ac_fail(LOTA_AC_ERR_RATE_LIMITED);
+		return -EIO;
+	case LOTA_ERR_CONNECTION_FAILED:
+		ac_fail(LOTA_AC_ERR_NO_AGENT);
+		return -EIO;
+	default:
+		ac_fail(LOTA_AC_ERR_NO_EVIDENCE);
+		return -EIO;
+	}
+}
+
+/* the hook writes it only when the agent gave it */
+static int boot_evidence_from_file(struct lota_ac_session *session,
+				   uint8_t *buf, size_t buflen, size_t *written)
+{
+	uint8_t file[LOTA_BOOT_EVIDENCE_MAX_SIZE + 1];
+	ssize_t n = read_file_buf(session->evidence_path, file, sizeof(file));
+
+	if (n == -ENOENT || n == 0) {
+		ac_fail(LOTA_AC_ERR_NO_EVIDENCE);
+		return -ENODATA;
+	}
+	if (n < 0 || (size_t)n > LOTA_BOOT_EVIDENCE_MAX_SIZE) {
+		ac_fail(LOTA_AC_ERR_NO_EVIDENCE);
+		return n < 0 ? (int)n : -EIO;
+	}
+	if ((size_t)n > buflen) {
+		ac_fail(LOTA_AC_ERR_INVALID_ARG);
+		return -ENOSPC;
+	}
+
+	memcpy(buf, file, (size_t)n);
+	*written = (size_t)n;
+	return 0;
+}
+
+int lota_ac_boot_evidence(struct lota_ac_session *session, uint8_t *buf,
+			  size_t buflen, size_t *written)
+{
+	g_ac_error = LOTA_AC_ERR_OK;
+
+	if (!session || !buf || !written) {
+		ac_fail(LOTA_AC_ERR_INVALID_ARG);
+		return -EINVAL;
+	}
+
+	if (session->direct)
+		return boot_evidence_from_agent(session, buf, buflen, written);
+	return boot_evidence_from_file(session, buf, buflen, written);
+}
+
 /*
- * The server SDK's verdict in this library's terms.
- *
- * lota_ac_verify_heartbeat() returns only LOTA_AC_ERR_*, so every
- * LOTA_SERVER_ERR_* from lota_server_verify_token() is mapped here
- * and never passed through.
+ * The verifiers here return only LOTA_AC_ERR_*.
  * Anything without its own code is MALFORMED.
  */
 static int ac_error_from_server(int server_err)
@@ -1533,6 +1584,8 @@ static int ac_error_from_server(int server_err)
 		return LOTA_AC_ERR_CRYPTO;
 	case LOTA_SERVER_ERR_RUNTIME_IMAGE:
 		return LOTA_AC_ERR_RUNTIME_IMAGE;
+	case LOTA_SERVER_ERR_BAD_EVIDENCE:
+		return LOTA_AC_ERR_BAD_EVIDENCE;
 	case LOTA_SERVER_ERR_BAD_TOKEN:
 	case LOTA_SERVER_ERR_ATTEST_PARSE:
 	case LOTA_SERVER_ERR_BUFFER:
@@ -1590,11 +1643,8 @@ int lota_ac_verify_heartbeat(
 		return ac_ret(LOTA_AC_ERR_MALFORMED);
 
 	/*
-	 * Runtime measurement must match the value an honest producer of this
-	 * image reports.
-	 * Reject before signature work, then bind the same bytes into the
-	 * expected nonce so a TPM-signed token cannot smuggle a different
-	 * measurement past this check
+	 * Rejected before signature work. The expected nonce binds the same
+	 * bytes, so a signed token cannot carry a different measurement.
 	 */
 	if (CRYPTO_memcmp(data + 78, expected_runtime_measure,
 			  LOTA_AC_RUNTIME_MEASURE_SIZE) != 0)
@@ -1606,8 +1656,8 @@ int lota_ac_verify_heartbeat(
 		return ac_ret(LOTA_AC_ERR_MALFORMED);
 
 	ret = compute_heartbeat_nonce(expected_nonce, data + 8, provider,
-				      sequence, heartbeat_lota_flags, timestamp,
-				      data + 40, data + 78, domain_version);
+				      sequence, timestamp, data + 40, data + 78,
+				      domain_version);
 	if (ret < 0)
 		return ac_ret(LOTA_AC_ERR_CRYPTO);
 
@@ -1627,11 +1677,7 @@ int lota_ac_verify_heartbeat(
 	if (CRYPTO_memcmp(claims.nonce, expected_nonce, LOTA_NONCE_SIZE) != 0)
 		return ac_ret(LOTA_AC_ERR_NONCE_FAIL);
 
-	/*
-	 * lota_flags in heartbeat header are plaintext transport metadata only.
-	 * Trust token claims (nonce-bound and signature-verified when AIK is
-	 * set) and fail closed if header/token disagree
-	 */
+	/* only the token's flags are signed */
 	if (heartbeat_lota_flags != claims.flags)
 		return ac_ret(LOTA_AC_ERR_MALFORMED);
 
@@ -1645,8 +1691,31 @@ int lota_ac_verify_heartbeat(
 	info->trusted = is_trusted(claims.flags, 0);
 	info->state = info->trusted ? LOTA_AC_STATE_TRUSTED :
 				      LOTA_AC_STATE_UNTRUSTED;
+	info->pcr_mask = claims.pcr_mask;
+	memset(info->pcr_digest, 0, sizeof(info->pcr_digest));
+	if (claims.pcr_digest_len == sizeof(info->pcr_digest))
+		memcpy(info->pcr_digest, claims.pcr_digest,
+		       sizeof(info->pcr_digest));
 
 	return ac_ret(0);
+}
+
+int lota_ac_verify_boot_evidence(const struct lota_ac_info *info,
+				 const uint8_t *evidence, size_t len,
+				 int *secure_boot)
+{
+	struct lota_server_claims claims;
+
+	if (!info || !evidence || !secure_boot)
+		return ac_ret(LOTA_AC_ERR_INVALID_ARG);
+
+	memset(&claims, 0, sizeof(claims));
+	claims.pcr_mask = info->pcr_mask;
+	memcpy(claims.pcr_digest, info->pcr_digest, sizeof(info->pcr_digest));
+	claims.pcr_digest_len = sizeof(info->pcr_digest);
+
+	return ac_ret(ac_error_from_server(lota_server_verify_boot_evidence(
+		&claims, evidence, len, secure_boot)));
 }
 
 const char *lota_ac_state_str(enum lota_ac_state state)

@@ -12,6 +12,7 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -23,6 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "test.h"
 #include "../include/lota_ipc.h"
 #include "../src/agent/agent.h"
 #include "../src/agent/bpf_loader.h"
@@ -32,6 +34,7 @@
 #include "../src/agent/profile.h"
 #include "../src/agent/runtime_image_measure.h"
 #include "../src/agent/tpm.h"
+#include "../src/agent/boot_evidence.h"
 
 /*
  * The daemon's state and the layers below the socket.
@@ -60,20 +63,36 @@ void tpm_reset_lockout_state(struct tpm_context *ctx)
 	(void)ctx;
 }
 
+/* set while a test signs tokens: an empty quote over the asked PCRs */
+static bool tpm_signs;
+
 int tpm_quote(struct tpm_context *ctx, const uint8_t *nonce, uint32_t pcr_mask,
 	      struct tpm_quote_response *response)
 {
 	(void)ctx;
 	(void)nonce;
-	(void)pcr_mask;
-	(void)response;
-	return -ENOTSUP;
+	if (!tpm_signs)
+		return -ENOTSUP;
+	memset(response, 0, sizeof(*response));
+	response->pcr_mask = pcr_mask;
+	return 0;
 }
 
 int tpm_bind_profile(struct tpm_context *ctx, const struct profile_paths *paths)
 {
 	(void)ctx;
 	(void)paths;
+	return tpm_signs ? 0 : -ENOTSUP;
+}
+
+int boot_evidence_collect(struct tpm_context *tpm, uint32_t pcr_mask,
+			  uint8_t *out, size_t out_size, size_t *out_len)
+{
+	(void)tpm;
+	(void)pcr_mask;
+	(void)out;
+	(void)out_size;
+	(void)out_len;
 	return -ENOTSUP;
 }
 
@@ -99,7 +118,7 @@ int bpf_loader_protect_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
 {
 	(void)ctx;
 	(void)pid;
-	return -ENOTSUP;
+	return 0;
 }
 
 int bpf_loader_unprotect_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
@@ -107,6 +126,113 @@ int bpf_loader_unprotect_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
 	(void)ctx;
 	(void)pid;
 	return -ENOTSUP;
+}
+
+int bpf_loader_born_protected(struct bpf_loader_ctx *ctx, uint32_t pid,
+			      uint64_t start_ticks)
+{
+	(void)ctx;
+	(void)pid;
+	(void)start_ticks;
+	return 0;
+}
+
+int bpf_loader_get_refusal(struct bpf_loader_ctx *ctx, int pidfd,
+			   uint64_t *at_ns, char *object, size_t len)
+{
+	(void)ctx;
+	(void)pidfd;
+	(void)at_ns;
+	(void)object;
+	(void)len;
+	return -ENOENT;
+}
+
+/* The instance root of each PID a test places; any other PID has none */
+static struct {
+	uint32_t pid;
+	uint32_t root;
+} instance_of[4];
+
+int bpf_loader_task_instance(struct bpf_loader_ctx *ctx, int pidfd,
+			     uint32_t pid, uint32_t *root_tgid,
+			     uint64_t *root_start_ticks)
+{
+	(void)ctx;
+	(void)pidfd;
+	for (size_t i = 0; i < sizeof(instance_of) / sizeof(instance_of[0]);
+	     i++) {
+		if (instance_of[i].pid == 0 || instance_of[i].pid != pid)
+			continue;
+		*root_tgid = instance_of[i].root;
+		*root_start_ticks = 1;
+		return 1;
+	}
+	return 0;
+}
+
+int bpf_loader_instance_stopped_ms(struct bpf_loader_ctx *ctx, uint32_t pid,
+				   uint64_t *ms)
+{
+	(void)ctx;
+	(void)pid;
+	*ms = 0;
+	return 0;
+}
+
+/*
+ * The adoption pass runs between the owner read and the signal of
+ * TERMINATE_PROTECTED; a victim set here dies and is reaped in that window.
+ */
+static pid_t terminate_victim;
+
+int bpf_loader_adopt_instance_member(struct bpf_loader_ctx *ctx, uint32_t pid,
+				     struct bpf_instance_member *member)
+{
+	(void)ctx;
+	(void)pid;
+	(void)member;
+	if (terminate_victim > 0) {
+		kill(terminate_victim, SIGKILL);
+		waitpid(terminate_victim, NULL, 0);
+		terminate_victim = 0;
+	}
+	return 0;
+}
+
+int bpf_loader_exec_history(struct bpf_loader_ctx *ctx,
+			    int (*alive)(uint32_t tgid, uint64_t start_ticks),
+			    struct lota_exec_history_key **keys,
+			    struct lota_exec_history_val **vals, size_t *n)
+{
+	(void)ctx;
+	(void)alive;
+	*keys = NULL;
+	*vals = NULL;
+	*n = 0;
+	return -ENOENT;
+}
+
+int bpf_loader_instance_actors(struct bpf_loader_ctx *ctx,
+			       int (*alive)(uint32_t tgid,
+					    uint64_t start_ticks),
+			       struct lota_instance_actor_key **keys,
+			       struct lota_instance_actor_val **vals, size_t *n)
+{
+	(void)ctx;
+	(void)alive;
+	*keys = NULL;
+	*vals = NULL;
+	*n = 0;
+	return -ENOENT;
+}
+
+int bpf_loader_get_extended_stats(struct bpf_loader_ctx *ctx,
+				  struct bpf_extended_stats *stats)
+{
+	(void)ctx;
+	memset(stats, 0, sizeof(*stats));
+	return 0;
 }
 
 int dbus_get_fd(struct dbus_context *ctx)
@@ -122,10 +248,9 @@ int dbus_process(struct dbus_context *ctx, uint64_t timeout_us)
 	return 0;
 }
 
-void dbus_emit_status_changed(struct dbus_context *ctx, uint32_t flags)
+void dbus_emit_status_changed(struct dbus_context *ctx)
 {
 	(void)ctx;
-	(void)flags;
 }
 
 /*
@@ -150,11 +275,6 @@ void dbus_emit_mode_changed(struct dbus_context *ctx, uint8_t mode)
 	(void)mode;
 }
 
-void dbus_emit_rotation_changed(struct dbus_context *ctx)
-{
-	(void)ctx;
-}
-
 /* No enrollment on disk, which is the state a first session finds */
 int enroll_state_load_path(const char *path, struct enroll_state *out)
 {
@@ -163,16 +283,31 @@ int enroll_state_load_path(const char *path, struct enroll_state *out)
 	return -ENOENT;
 }
 
-int lota_runtime_measure_pid(pid_t pid,
-			     uint8_t out_digest[LOTA_RUNTIME_IMAGE_DIGEST_SIZE],
-			     struct lota_runtime_measure_coverage *cov,
-			     struct lota_runtime_measure_failure *fail)
+int lota_runtime_measure_pid_objects(
+	pid_t pid, uint8_t out_digest[LOTA_RUNTIME_IMAGE_DIGEST_SIZE],
+	struct lota_runtime_measure_coverage *cov,
+	struct lota_runtime_measure_failure *fail,
+	struct lota_rt_object_record *objs, size_t *n_objs)
 {
 	(void)pid;
 	(void)out_digest;
 	(void)cov;
 	(void)fail;
+	(void)objs;
+	if (n_objs)
+		*n_objs = 0;
 	return -ENOTSUP;
+}
+
+void lota_rt_measure_round_begin(void)
+{
+}
+
+int lota_rt_measure_round_end(size_t *released)
+{
+	if (released)
+		*released = 0;
+	return 0;
 }
 
 int lota_runtime_coverage_pid(pid_t pid,
@@ -192,26 +327,6 @@ void lota_rt_failure_reason(const struct lota_runtime_measure_failure *fail,
 		buf[0] = '\0';
 }
 
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-58s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
-
 /* The publisher a title names in these tests, and its hex form */
 static const uint8_t test_profile_id[32] = {
 	0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
@@ -222,6 +337,17 @@ static const char *const test_profile_hex = "1122334455667788"
 					    "99aabbccddeeff00"
 					    "1122334455667788"
 					    "99aabbccddeeff00";
+
+/* A second publisher on the same host */
+static const uint8_t other_profile_id[32] = {
+	0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1,
+	0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1,
+	0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1,
+};
+static const char *const other_profile_hex = "a1a1a1a1a1a1a1a1"
+					     "a1a1a1a1a1a1a1a1"
+					     "a1a1a1a1a1a1a1a1"
+					     "a1a1a1a1a1a1a1a1";
 
 static char test_socket[108];
 
@@ -368,7 +494,7 @@ static int send_sync(int fd)
  * so the daemon reads back what it writes rather than what this file thinks
  * it writes.
  */
-static int profile_init(struct attest_target *target)
+static int profile_init(struct attest_target *target, const char *hex)
 {
 	char base[64];
 	int ret;
@@ -380,7 +506,7 @@ static int profile_init(struct attest_target *target)
 
 	snprintf(base, sizeof(base), "/tmp/lota-notify-%d.profiles",
 		 (int)getpid());
-	ret = profile_paths_from_id(base, test_profile_hex, &target->paths);
+	ret = profile_paths_from_id(base, hex, &target->paths);
 	if (ret < 0)
 		return ret;
 
@@ -391,7 +517,7 @@ static void profile_forget(struct attest_target *target)
 {
 	char base[64];
 
-	profile_consent_forget(&target->paths);
+	unlink(target->paths.consent);
 	rmdir(target->paths.dir);
 	snprintf(base, sizeof(base), "/tmp/lota-notify-%d.profiles",
 		 (int)getpid());
@@ -482,7 +608,6 @@ static void test_session_notification_is_delivered(struct ipc_context *ctx)
 		}
 	}
 
-	PASS();
 out:
 	close(title_fd);
 	close(loop_fd);
@@ -582,7 +707,6 @@ static void test_sync_after_notification_is_answered(struct ipc_context *ctx)
 		}
 	}
 
-	PASS();
 out:
 	close(title_fd);
 	close(loop_fd);
@@ -662,6 +786,66 @@ static void subscriber_child(uint32_t mask, int ready_fd, uint32_t await_event)
 	_exit((notify.events & await_event) ? 0 : CHILD_ERR_NOT_NOTIFY);
 }
 
+#define CHILD_ERR_VIEW_DIFFERS 0x46
+
+/*
+ * A title bound to the test publisher: subscribe, wait for one push, then ask
+ * GET_STATUS on the same connection; both answers must carry the same word.
+ */
+static void title_view_child(int ready_fd)
+{
+	struct lota_ipc_subscribe_request sub = {
+		.event_mask = LOTA_IPC_EVENT_STATUS,
+	};
+	struct lota_ipc_set_profile set;
+	struct lota_ipc_response resp;
+	uint8_t payload[LOTA_IPC_MAX_PAYLOAD];
+	struct lota_ipc_notify notify;
+	struct lota_ipc_status st;
+	int fd;
+
+	fd = client_open();
+	if (fd < 0)
+		_exit(CHILD_ERR_CONNECT);
+
+	memset(&set, 0, sizeof(set));
+	memcpy(set.profile_id, test_profile_id, sizeof(set.profile_id));
+	if (send_request(fd, LOTA_IPC_CMD_SET_PROFILE, &set, sizeof(set)) < 0)
+		_exit(CHILD_ERR_SEND);
+	if (client_read_frame(fd, &resp, payload, sizeof(payload), 2000) < 0)
+		_exit(CHILD_ERR_NO_ANSWER);
+	if (resp.result != LOTA_IPC_OK)
+		_exit((int)resp.result);
+
+	if (send_request(fd, LOTA_IPC_CMD_SUBSCRIBE, &sub, sizeof(sub)) < 0)
+		_exit(CHILD_ERR_SEND);
+	if (client_read_frame(fd, &resp, payload, sizeof(payload), 2000) < 0)
+		_exit(CHILD_ERR_NO_ANSWER);
+	if (resp.result != LOTA_IPC_OK)
+		_exit((int)resp.result);
+
+	if (write(ready_fd, "s", 1) != 1)
+		_exit(CHILD_ERR_SEND);
+
+	if (client_read_frame(fd, &resp, payload, sizeof(payload), 2000) < 0)
+		_exit(CHILD_ERR_NO_NOTIFY);
+	if (resp.result != LOTA_IPC_NOTIFY || resp.payload_len < sizeof(notify))
+		_exit(CHILD_ERR_NOT_NOTIFY);
+	memcpy(&notify, payload, sizeof(notify));
+
+	if (send_request(fd, LOTA_IPC_CMD_GET_STATUS, NULL, 0) < 0)
+		_exit(CHILD_ERR_SEND);
+	if (client_read_frame(fd, &resp, payload, sizeof(payload), 2000) < 0)
+		_exit(CHILD_ERR_NO_ANSWER);
+	if (resp.result != LOTA_IPC_OK || resp.payload_len < sizeof(st))
+		_exit(CHILD_ERR_NO_ANSWER);
+	memcpy(&st, payload, sizeof(st));
+
+	if (notify.flags != st.flags || notify.valid_until != st.valid_until)
+		_exit(CHILD_ERR_VIEW_DIFFERS);
+	_exit(0);
+}
+
 /* Drive the daemon until the forked client is done, and report what it said */
 static int pump_until_exit(struct ipc_context *ctx, pid_t pid, int passes)
 {
@@ -710,8 +894,6 @@ static void test_outside_client_may_subscribe(struct ipc_context *ctx)
 		FAIL("subscribe was not answered with OK");
 		return;
 	}
-
-	PASS();
 }
 
 /* Subscribing is worth nothing unless the event then arrives unasked */
@@ -763,8 +945,64 @@ static void test_outside_client_is_notified(struct ipc_context *ctx)
 		FAIL("the pushed frame is not the status event");
 		return;
 	}
+}
 
-	PASS();
+/*
+ * The host attests for another publisher while a bit every view shares moves;
+ * the title's publisher holds no verdict, so its push must not say otherwise.
+ */
+static void test_title_push_carries_its_publisher_view(struct ipc_context *ctx)
+{
+	uint32_t saved_flags = ctx->status_flags;
+	uint64_t saved_valid = ctx->valid_until;
+	int ready[2];
+	pid_t pid;
+	int rc;
+
+	TEST("a title's push carries the word GET_STATUS gives it");
+
+	if (pipe(ready) < 0) {
+		FAIL("pipe");
+		return;
+	}
+
+	pid = fork();
+	if (pid < 0) {
+		FAIL("fork");
+		close(ready[0]);
+		close(ready[1]);
+		return;
+	}
+	if (pid == 0) {
+		close(ready[0]);
+		title_view_child(ready[1]);
+	}
+	close(ready[1]);
+
+	for (int i = 0; i < 256; i++) {
+		struct pollfd pfd = { .fd = ready[0], .events = POLLIN };
+
+		if (poll(&pfd, 1, 0) > 0)
+			break;
+		ipc_process(ctx, 10);
+	}
+	close(ready[0]);
+
+	ipc_update_status(ctx,
+			  (ctx->status_flags | LOTA_STATUS_ATTESTED) ^
+				  LOTA_STATUS_UPDATE_PENDING,
+			  (uint64_t)time(NULL) + 300);
+
+	rc = pump_until_exit(ctx, pid, 256);
+	ipc_update_status(ctx, saved_flags, saved_valid);
+	if (rc == CHILD_ERR_VIEW_DIFFERS) {
+		FAIL("the push carries the host verdict, not the publisher's");
+		return;
+	}
+	if (rc != 0) {
+		FAIL("the title did not get its push and its status");
+		return;
+	}
 }
 
 /*
@@ -793,8 +1031,6 @@ static void test_publisher_event_stays_reserved(struct ipc_context *ctx)
 		FAIL("a reserved-only mask is not refused as a bad request");
 		return;
 	}
-
-	PASS();
 }
 
 /*
@@ -881,7 +1117,6 @@ static void test_attest_round_is_reported(struct ipc_context *ctx)
 		return;
 	}
 
-	PASS();
 	return;
 reap:
 	kill(pid, SIGKILL);
@@ -924,8 +1159,6 @@ static void test_failed_round_is_reported(struct ipc_context *ctx)
 		FAIL("a failed round is emitted as a success");
 		return;
 	}
-
-	PASS();
 }
 
 /* Nothing happened, so nothing is announced */
@@ -959,8 +1192,820 @@ static void test_repeated_sync_announces_nothing(struct ipc_context *ctx)
 		FAIL("an idle sync is announced as a round");
 		return;
 	}
+}
 
-	PASS();
+static pid_t protected_child(void)
+{
+	pid_t pid = fork();
+
+	if (pid == 0) {
+		for (;;)
+			pause();
+	}
+	if (pid < 0)
+		return -1;
+
+	g_agent.policy_protect_pids = calloc(1, sizeof(uint32_t));
+	if (!g_agent.policy_protect_pids) {
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return -1;
+	}
+	g_agent.policy_protect_pids[0] = (uint32_t)pid;
+	g_agent.policy_protect_pid_count = 1;
+	return pid;
+}
+
+static void protected_forget(void)
+{
+	free(g_agent.policy_protect_pids);
+	g_agent.policy_protect_pids = NULL;
+	g_agent.policy_protect_pid_count = 0;
+}
+
+/* TERMINATE_PROTECTED for @pid; @others, if set, gets the count it reports */
+static int terminate_request_counted(struct ipc_context *ctx, pid_t pid,
+				     uint32_t *result, uint32_t *others)
+{
+	struct lota_ipc_terminate_request req = {
+		.pid = (uint32_t)pid,
+		.signal = SIGTERM,
+	};
+	struct lota_ipc_terminate_response body;
+	struct lota_ipc_response resp;
+	uint8_t payload[LOTA_IPC_MAX_PAYLOAD];
+	int fd, ret;
+
+	fd = client_open();
+	if (fd < 0)
+		return fd;
+
+	ret = send_request(fd, LOTA_IPC_CMD_TERMINATE_PROTECTED, &req,
+			   sizeof(req));
+	if (ret == 0)
+		ret = read_frame(ctx, fd, &resp, payload, sizeof(payload), 64);
+	close(fd);
+	if (ret == 0)
+		*result = resp.result;
+	if (ret == 0 && others && resp.result == LOTA_IPC_OK) {
+		if (resp.payload_len < sizeof(body))
+			return -EIO;
+		memcpy(&body, payload, sizeof(body));
+		*others = body.other_protect_pid_count;
+	}
+	return ret;
+}
+
+static int terminate_request(struct ipc_context *ctx, pid_t pid,
+			     uint32_t *result)
+{
+	return terminate_request_counted(ctx, pid, result, NULL);
+}
+
+static void test_terminate_reaches_the_target(struct ipc_context *ctx)
+{
+	uint32_t result = 0;
+	int status = 0;
+	pid_t pid;
+
+	TEST("TERMINATE_PROTECTED ends a live protected process");
+
+	pid = protected_child();
+	if (pid < 0) {
+		FAIL("cannot fork a protected process");
+		return;
+	}
+
+	if (terminate_request(ctx, pid, &result) < 0) {
+		FAIL("terminate request");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		goto out;
+	}
+	if (result != LOTA_IPC_OK) {
+		FAIL("a live protected process is refused");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		goto out;
+	}
+	if (waitpid(pid, &status, 0) != pid || !WIFSIGNALED(status) ||
+	    WTERMSIG(status) != SIGTERM) {
+		FAIL("the process did not die of SIGTERM");
+		goto out;
+	}
+
+out:
+	protected_forget();
+}
+
+/*
+ * A target reaped after the owner read leaves its number free for another
+ * process; the request must not reach anything by that number.
+ */
+static void test_terminate_target_reaped_mid_request(struct ipc_context *ctx)
+{
+	uint32_t result = 0;
+	pid_t pid;
+
+	TEST("a target reaped before the signal is answered as gone");
+
+	pid = protected_child();
+	if (pid < 0) {
+		FAIL("cannot fork a protected process");
+		return;
+	}
+	terminate_victim = pid;
+
+	if (terminate_request(ctx, pid, &result) < 0) {
+		FAIL("terminate request");
+		goto out;
+	}
+	if (terminate_victim != 0) {
+		FAIL("the target was not reaped inside the request");
+		goto out;
+	}
+	if (result != LOTA_IPC_ERR_BAD_REQUEST) {
+		FAIL("a reaped target is not answered as a missing process");
+		goto out;
+	}
+
+out:
+	if (terminate_victim > 0) {
+		kill(terminate_victim, SIGKILL);
+		waitpid(terminate_victim, NULL, 0);
+		terminate_victim = 0;
+	}
+	protected_forget();
+}
+
+/* A title of @id: binds to its publisher, protects itself, then waits */
+static void game_child(const uint8_t id[32], int ready_fd)
+{
+	struct lota_ipc_pid_request req = { .pid = 0 };
+	struct lota_ipc_response resp;
+	uint8_t payload[LOTA_IPC_MAX_PAYLOAD];
+	struct lota_ipc_set_profile set;
+	int fd;
+
+	fd = client_open();
+	if (fd < 0)
+		_exit(CHILD_ERR_CONNECT);
+
+	memset(&set, 0, sizeof(set));
+	memcpy(set.profile_id, id, sizeof(set.profile_id));
+	if (send_request(fd, LOTA_IPC_CMD_SET_PROFILE, &set, sizeof(set)) < 0 ||
+	    client_read_frame(fd, &resp, payload, sizeof(payload), 2000) < 0 ||
+	    resp.result != LOTA_IPC_OK)
+		_exit(CHILD_ERR_NO_ANSWER);
+
+	if (send_request(fd, LOTA_IPC_CMD_PROTECT_PID, &req, sizeof(req)) < 0 ||
+	    client_read_frame(fd, &resp, payload, sizeof(payload), 2000) < 0)
+		_exit(CHILD_ERR_NO_ANSWER);
+	if (write(ready_fd, &resp.result, sizeof(resp.result)) !=
+	    sizeof(resp.result))
+		_exit(CHILD_ERR_SEND);
+	for (;;)
+		pause();
+}
+
+/* The status word a connection bound to @id reads */
+static int status_for(struct ipc_context *ctx, const uint8_t id[32],
+		      uint32_t *flags)
+{
+	struct lota_ipc_set_profile set;
+	struct lota_ipc_response resp;
+	uint8_t payload[LOTA_IPC_MAX_PAYLOAD];
+	struct lota_ipc_status st;
+	int fd, ret;
+
+	fd = client_open();
+	if (fd < 0)
+		return fd;
+
+	memset(&set, 0, sizeof(set));
+	memcpy(set.profile_id, id, sizeof(set.profile_id));
+	ret = send_request(fd, LOTA_IPC_CMD_SET_PROFILE, &set, sizeof(set));
+	if (ret == 0)
+		ret = read_frame(ctx, fd, &resp, payload, sizeof(payload), 64);
+	if (ret == 0 && resp.result != LOTA_IPC_OK)
+		ret = -EACCES;
+	if (ret == 0)
+		ret = send_request(fd, LOTA_IPC_CMD_GET_STATUS, NULL, 0);
+	if (ret == 0)
+		ret = read_frame(ctx, fd, &resp, payload, sizeof(payload), 64);
+	close(fd);
+	if (ret == 0 &&
+	    (resp.result != LOTA_IPC_OK || resp.payload_len < sizeof(st)))
+		ret = -EIO;
+	if (ret == 0) {
+		memcpy(&st, payload, sizeof(st));
+		*flags = st.flags;
+	}
+	return ret;
+}
+
+/*
+ * Drain the pushes waiting on @fd; fail on one whose word equals the one
+ * before it, which tells the title only that a bit hidden from it moved.
+ */
+static int drain_status_pushes(struct ipc_context *ctx, int fd, uint32_t *last)
+{
+	struct lota_ipc_response resp;
+	uint8_t payload[LOTA_IPC_MAX_PAYLOAD];
+	struct lota_ipc_notify notify;
+
+	while (read_frame(ctx, fd, &resp, payload, sizeof(payload), 32) == 0) {
+		if (resp.result != LOTA_IPC_NOTIFY ||
+		    resp.payload_len < sizeof(notify))
+			return -EBADMSG;
+		memcpy(&notify, payload, sizeof(notify));
+		if (notify.flags == *last)
+			return -EEXIST;
+		*last = notify.flags;
+	}
+	return 0;
+}
+
+/* A STATUS subscription bound to @id, with the word it starts from */
+static int status_subscriber(struct ipc_context *ctx, const uint8_t *id,
+			     uint32_t *flags)
+{
+	struct lota_ipc_subscribe_request sub = {
+		.event_mask = LOTA_IPC_EVENT_STATUS,
+	};
+	struct lota_ipc_set_profile set;
+	struct lota_ipc_response resp;
+	uint8_t payload[LOTA_IPC_MAX_PAYLOAD];
+	struct lota_ipc_status st;
+	int fd, ret;
+
+	fd = client_open();
+	if (fd < 0)
+		return fd;
+
+	memset(&set, 0, sizeof(set));
+	memcpy(set.profile_id, id, sizeof(set.profile_id));
+	ret = send_request(fd, LOTA_IPC_CMD_SET_PROFILE, &set, sizeof(set));
+	if (ret == 0)
+		ret = read_frame(ctx, fd, &resp, payload, sizeof(payload), 64);
+	if (ret == 0 && resp.result != LOTA_IPC_OK)
+		ret = -EACCES;
+	if (ret == 0)
+		ret = send_request(fd, LOTA_IPC_CMD_GET_STATUS, NULL, 0);
+	if (ret == 0)
+		ret = read_frame(ctx, fd, &resp, payload, sizeof(payload), 64);
+	if (ret == 0 &&
+	    (resp.result != LOTA_IPC_OK || resp.payload_len < sizeof(st)))
+		ret = -EIO;
+	if (ret == 0) {
+		memcpy(&st, payload, sizeof(st));
+		*flags = st.flags;
+		ret = send_request(fd, LOTA_IPC_CMD_SUBSCRIBE, &sub,
+				   sizeof(sub));
+	}
+	if (ret == 0)
+		ret = read_frame(ctx, fd, &resp, payload, sizeof(payload), 64);
+	if (ret == 0 && resp.result != LOTA_IPC_OK)
+		ret = -EIO;
+	if (ret < 0) {
+		close(fd);
+		return ret;
+	}
+	return fd;
+}
+
+/*
+ * Ending a process protected for one publisher is that publisher's news and
+ * the host's; a title of another publisher on the same host reads nothing.
+ */
+static void test_terminate_flags_the_owner_publisher(struct ipc_context *ctx,
+						     struct attest_target *one)
+{
+	struct attest_target two[2];
+	uint32_t result = 0xFFFFFFFF;
+	uint32_t mine = 0, theirs = 0, seen = 0, owner_seen = 0;
+	bool saved_snapshot = g_agent.policy_snapshot_set;
+	bool saved_digest = g_agent.policy_digest_set;
+	bool saved_host = ctx->protected_terminated;
+	uint32_t saved_flags = ctx->status_flags;
+	int ready[2];
+	int sub = -1, owner_sub = -1;
+	pid_t pid;
+
+	TEST("ending another publisher's process leaves this one's word clear");
+
+	two[0] = *one;
+	if (profile_init(&two[1], other_profile_hex) < 0) {
+		FAIL("cannot record the second publisher's consent");
+		return;
+	}
+	ipc_set_profiles(ctx, two, 2);
+	ctx->protected_terminated = false;
+	ctx->status_flags &= ~(uint32_t)LOTA_STATUS_PROTECTED_TERMINATED;
+	ipc_update_status(ctx, ctx->status_flags, ctx->valid_until);
+	g_agent.policy_snapshot_set = 1;
+	g_agent.policy_digest_set = 1;
+
+	sub = status_subscriber(ctx, test_profile_id, &seen);
+	owner_sub = status_subscriber(ctx, other_profile_id, &owner_seen);
+	if (sub < 0 || owner_sub < 0) {
+		FAIL("no status subscription for this publisher");
+		goto out;
+	}
+
+	if (pipe(ready) < 0) {
+		FAIL("pipe");
+		goto out;
+	}
+	pid = fork();
+	if (pid == 0) {
+		close(ready[0]);
+		game_child(other_profile_id, ready[1]);
+	}
+	close(ready[1]);
+	if (pid < 0) {
+		close(ready[0]);
+		FAIL("fork");
+		goto out;
+	}
+
+	for (int i = 0; i < 256; i++) {
+		struct pollfd pfd = { .fd = ready[0], .events = POLLIN };
+
+		if (poll(&pfd, 1, 0) > 0) {
+			if (read(ready[0], &result, sizeof(result)) !=
+			    sizeof(result))
+				result = 0xFFFFFFFF;
+			break;
+		}
+		ipc_process(ctx, 10);
+	}
+	close(ready[0]);
+
+	if (result != LOTA_IPC_OK) {
+		FAIL("the title could not protect itself");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		goto out;
+	}
+	if (drain_status_pushes(ctx, sub, &seen) < 0 ||
+	    drain_status_pushes(ctx, owner_sub, &owner_seen) < 0) {
+		FAIL("a push before the termination repeats the word");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		goto out;
+	}
+	if (terminate_request(ctx, pid, &result) < 0 || result != LOTA_IPC_OK) {
+		FAIL("the protected title was not ended");
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		goto out;
+	}
+	waitpid(pid, NULL, 0);
+
+	if (drain_status_pushes(ctx, sub, &seen) < 0) {
+		FAIL("this publisher was told that another one's bit moved");
+		goto out;
+	}
+	if (drain_status_pushes(ctx, owner_sub, &owner_seen) < 0 ||
+	    !(owner_seen & LOTA_STATUS_PROTECTED_TERMINATED)) {
+		FAIL("the owner publisher was not told of its termination");
+		goto out;
+	}
+	if (status_for(ctx, test_profile_id, &mine) < 0 ||
+	    status_for(ctx, other_profile_id, &theirs) < 0) {
+		FAIL("no status for a publisher's connection");
+		goto out;
+	}
+	if (mine & LOTA_STATUS_PROTECTED_TERMINATED)
+		FAIL("another publisher's termination reached this one");
+	else if (!(theirs & LOTA_STATUS_PROTECTED_TERMINATED))
+		FAIL("the owner publisher does not read its termination");
+	else if (!(ctx->status_flags & LOTA_STATUS_PROTECTED_TERMINATED))
+		FAIL("the host word does not carry the termination");
+
+out:
+	if (sub >= 0)
+		close(sub);
+	if (owner_sub >= 0)
+		close(owner_sub);
+	protected_forget();
+	g_agent.policy_snapshot_set = saved_snapshot;
+	g_agent.policy_digest_set = saved_digest;
+	ctx->protected_terminated = saved_host;
+	ctx->status_flags = saved_flags;
+	ipc_set_profiles(ctx, one, 1);
+	profile_forget(&two[1]);
+}
+
+/* The PIDs a token for this process carries, bound to @id or to no one */
+static int token_pids(struct ipc_context *ctx, const uint8_t *id,
+		      uint32_t *pids, uint32_t max, uint32_t *count)
+{
+	struct lota_ipc_token_request req;
+	struct lota_ipc_set_profile set;
+	struct lota_ipc_response resp = { 0 };
+	uint8_t payload[LOTA_IPC_MAX_PAYLOAD];
+	struct lota_ipc_token token;
+	int fd, ret = 0;
+
+	fd = client_open();
+	if (fd < 0)
+		return fd;
+
+	if (id) {
+		memset(&set, 0, sizeof(set));
+		memcpy(set.profile_id, id, sizeof(set.profile_id));
+		ret = send_request(fd, LOTA_IPC_CMD_SET_PROFILE, &set,
+				   sizeof(set));
+		if (ret == 0)
+			ret = read_frame(ctx, fd, &resp, payload,
+					 sizeof(payload), 64);
+		if (ret == 0 && resp.result != LOTA_IPC_OK)
+			ret = -EACCES;
+	}
+	memset(&req, 0, sizeof(req));
+	if (ret == 0)
+		ret = send_request(fd, LOTA_IPC_CMD_GET_TOKEN, &req,
+				   sizeof(req));
+	if (ret == 0)
+		ret = read_frame(ctx, fd, &resp, payload, sizeof(payload), 64);
+	close(fd);
+	if (ret < 0)
+		return ret;
+	if (resp.result != LOTA_IPC_OK)
+		return -(int)resp.result;
+	if (resp.payload_len < sizeof(token))
+		return -EIO;
+	memcpy(&token, payload, sizeof(token));
+	if (token.protect_pid_count > max ||
+	    sizeof(token) + token.protect_pid_count * sizeof(uint32_t) >
+		    resp.payload_len)
+		return -E2BIG;
+	for (uint32_t i = 0; i < token.protect_pid_count; i++)
+		memcpy(&pids[i], payload + sizeof(token) + i * sizeof(uint32_t),
+		       sizeof(uint32_t));
+	*count = token.protect_pid_count;
+	return 0;
+}
+
+/* The answer GET_REGISTRY gives this process for page 0 of @pid */
+static int registry_result(struct ipc_context *ctx, pid_t pid, uint32_t *result)
+{
+	struct lota_ipc_registry_request req = { .pid = (uint32_t)pid };
+	struct lota_ipc_response resp;
+	uint8_t payload[LOTA_IPC_MAX_PAYLOAD];
+	int fd, ret;
+
+	fd = client_open();
+	if (fd < 0)
+		return fd;
+
+	ret = send_request(fd, LOTA_IPC_CMD_GET_REGISTRY, &req, sizeof(req));
+	if (ret == 0)
+		ret = read_frame(ctx, fd, &resp, payload, sizeof(payload), 64);
+	close(fd);
+	if (ret == 0)
+		*result = resp.result;
+	return ret;
+}
+
+/* Fork a title of @id that protects itself; its PID, or -1 */
+static pid_t game_started(struct ipc_context *ctx, const uint8_t id[32])
+{
+	uint32_t result = 0xFFFFFFFF;
+	int ready[2];
+	pid_t pid;
+
+	if (pipe(ready) < 0)
+		return -1;
+	pid = fork();
+	if (pid == 0) {
+		close(ready[0]);
+		game_child(id, ready[1]);
+	}
+	close(ready[1]);
+	if (pid < 0) {
+		close(ready[0]);
+		return -1;
+	}
+
+	for (int i = 0; i < 256; i++) {
+		struct pollfd pfd = { .fd = ready[0], .events = POLLIN };
+
+		if (poll(&pfd, 1, 0) > 0) {
+			if (read(ready[0], &result, sizeof(result)) !=
+			    sizeof(result))
+				result = 0xFFFFFFFF;
+			break;
+		}
+		ipc_process(ctx, 10);
+	}
+	close(ready[0]);
+
+	if (result != LOTA_IPC_OK) {
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		return -1;
+	}
+	return pid;
+}
+
+/*
+ * A token and GET_REGISTRY answer for the caller's own instance. Here the test
+ * process shares an instance with a title of one publisher; a title of the
+ * other publisher, same uid, runs in an instance of its own.
+ */
+static void test_token_holds_the_callers_instance(struct ipc_context *ctx,
+						  struct attest_target *one)
+{
+	static struct tpm_context tpm_stub;
+	struct attest_target two[2];
+	bool saved_snapshot = g_agent.policy_snapshot_set;
+	bool saved_digest = g_agent.policy_digest_set;
+	uint32_t saved_flags = ctx->status_flags;
+	uint32_t pids[8], count = 0, mine_reg = 0, theirs_reg = 0;
+	pid_t mine = -1, theirs = -1, sibling = -1, gone;
+	uint32_t result = 0, others = 0;
+	const char *why = NULL;
+
+	TEST("a token and the registry answer only for the caller's instance");
+
+	two[0] = *one;
+	if (profile_init(&two[1], other_profile_hex) < 0) {
+		FAIL("cannot record the second publisher's consent");
+		return;
+	}
+	for (int i = 0; i < 2; i++) {
+		two[i].attested = true;
+		two[i].valid_until = (uint64_t)time(NULL) + 3600;
+	}
+	ipc_set_profiles(ctx, two, 2);
+	ipc_update_status(ctx, LOTA_STATUS_TPM_OK | LOTA_STATUS_ATTESTED, 0);
+	ipc_set_tpm(ctx, &tpm_stub, 0x1);
+	tpm_signs = true;
+	g_agent.policy_snapshot_set = 1;
+	g_agent.policy_digest_set = 1;
+
+	mine = game_started(ctx, test_profile_id);
+	theirs = game_started(ctx, other_profile_id);
+	if (mine < 0 || theirs < 0) {
+		why = "a title could not protect itself";
+		goto out;
+	}
+	instance_of[0].pid = (uint32_t)getpid();
+	instance_of[0].root = (uint32_t)mine;
+	instance_of[1].pid = (uint32_t)mine;
+	instance_of[1].root = (uint32_t)mine;
+	instance_of[2].pid = (uint32_t)theirs;
+	instance_of[2].root = (uint32_t)theirs;
+
+	/* naming the other title's publisher reaches none of its processes */
+	if (token_pids(ctx, other_profile_id, pids, 8, &count) < 0) {
+		why = "no token for a caller naming the other publisher";
+		goto out;
+	}
+	if (count != 1 || pids[0] != (uint32_t)mine) {
+		why = "a token named for the other publisher left its instance";
+		goto out;
+	}
+	if (registry_result(ctx, mine, &mine_reg) < 0 ||
+	    registry_result(ctx, theirs, &theirs_reg) < 0) {
+		why = "no GET_REGISTRY answer";
+		goto out;
+	}
+	if (mine_reg != LOTA_IPC_OK) {
+		why = "GET_REGISTRY refused a process of the caller's instance";
+		goto out;
+	}
+	if (theirs_reg != LOTA_IPC_ERR_ACCESS_DENIED) {
+		why = "GET_REGISTRY answered for another instance";
+		goto out;
+	}
+
+	/* naming no one, on a host of one publisher */
+	ipc_set_profiles(ctx, two, 1);
+	if (token_pids(ctx, NULL, pids, 8, &count) < 0) {
+		why = "no token for an unnamed caller";
+		goto out;
+	}
+	if (count != 1 || pids[0] != (uint32_t)mine) {
+		why = "an unnamed caller's token left its instance";
+		goto out;
+	}
+
+	/* a caller of no instance reads no one's processes */
+	instance_of[0].pid = 0;
+	if (token_pids(ctx, NULL, pids, 8, &count) < 0) {
+		why = "no token for a caller of no instance";
+		goto out;
+	}
+	if (count != 0) {
+		why = "a caller of no instance got protected PIDs";
+		goto out;
+	}
+	if (registry_result(ctx, mine, &mine_reg) < 0 ||
+	    mine_reg != LOTA_IPC_ERR_ACCESS_DENIED) {
+		why = "GET_REGISTRY answered a caller of no instance";
+		goto out;
+	}
+
+	/* ending one process counts the rest of its instance only */
+	sibling = game_started(ctx, test_profile_id);
+	if (sibling < 0) {
+		why = "a second process of the title could not protect itself";
+		goto out;
+	}
+	instance_of[3].pid = (uint32_t)sibling;
+	instance_of[3].root = (uint32_t)mine;
+	if (terminate_request_counted(ctx, sibling, &result, &others) < 0 ||
+	    result != LOTA_IPC_OK) {
+		why = "the second process of the title was not ended";
+		goto out;
+	}
+	waitpid(sibling, NULL, 0);
+	sibling = -1;
+	if (others != 1) {
+		why = "other processes counted past the target's instance";
+		goto out;
+	}
+
+	/* a measured process that exited has no registry */
+	instance_of[0].pid = (uint32_t)getpid();
+	if (token_pids(ctx, NULL, pids, 8, &count) < 0 ||
+	    registry_result(ctx, mine, &mine_reg) < 0 ||
+	    mine_reg != LOTA_IPC_OK) {
+		why = "no registry for the caller's live title";
+		goto out;
+	}
+	kill(mine, SIGKILL);
+	waitpid(mine, NULL, 0);
+	gone = mine;
+	mine = -1;
+	if (registry_result(ctx, gone, &mine_reg) < 0 ||
+	    mine_reg != LOTA_IPC_ERR_NOT_PROTECTED) {
+		why = "GET_REGISTRY answered for a process that exited";
+		goto out;
+	}
+
+out:
+	if (why)
+		FAIL("%s", why);
+	memset(instance_of, 0, sizeof(instance_of));
+	if (sibling > 0) {
+		kill(sibling, SIGKILL);
+		waitpid(sibling, NULL, 0);
+	}
+	for (int i = 0; i < 2; i++) {
+		pid_t pid = i ? theirs : mine;
+
+		if (pid > 0) {
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+		}
+	}
+	tpm_signs = false;
+	ipc_set_tpm(ctx, NULL, 0);
+	protected_forget();
+	g_agent.policy_snapshot_set = saved_snapshot;
+	g_agent.policy_digest_set = saved_digest;
+	ctx->status_flags = saved_flags;
+	ipc_set_profiles(ctx, one, 1);
+	profile_forget(&two[1]);
+}
+
+/*
+ * A title hears STATUS when its own word moves: not when the host verdict
+ * moves for another publisher, and also when only its publisher's moves.
+ */
+static void test_status_push_follows_the_title_word(struct ipc_context *ctx,
+						    struct attest_target *one)
+{
+	struct lota_ipc_response resp;
+	uint8_t payload[LOTA_IPC_MAX_PAYLOAD];
+	struct lota_ipc_notify notify;
+	uint32_t saved_flags = ctx->status_flags;
+	uint64_t saved_valid = ctx->valid_until;
+	bool saved_attested = one->attested;
+	uint64_t saved_until = one->valid_until;
+	uint32_t seen = 0;
+	int sub;
+
+	TEST("STATUS reaches a title when its own word moves, and only then");
+
+	one->attested = false;
+	ipc_update_status(ctx, ctx->status_flags & ~LOTA_STATUS_ATTESTED,
+			  saved_valid);
+	sub = status_subscriber(ctx, test_profile_id, &seen);
+	if (sub < 0) {
+		FAIL("no status subscription for this publisher");
+		goto out;
+	}
+	if (drain_status_pushes(ctx, sub, &seen) < 0) {
+		FAIL("a push before the change repeats the word");
+		goto out;
+	}
+
+	ipc_update_status(ctx, ctx->status_flags | LOTA_STATUS_ATTESTED,
+			  (uint64_t)time(NULL) + 300);
+	if (drain_status_pushes(ctx, sub, &seen) < 0) {
+		FAIL("another publisher's verdict reached this title");
+		goto out;
+	}
+
+	one->attested = true;
+	one->valid_until = (uint64_t)time(NULL) + 300;
+	ipc_update_status(ctx, ctx->status_flags, ctx->valid_until);
+	if (read_frame(ctx, sub, &resp, payload, sizeof(payload), 32) < 0 ||
+	    resp.result != LOTA_IPC_NOTIFY ||
+	    resp.payload_len < sizeof(notify)) {
+		FAIL("its own publisher's verdict was not pushed");
+		goto out;
+	}
+	memcpy(&notify, payload, sizeof(notify));
+	if (!(notify.flags & LOTA_STATUS_ATTESTED))
+		FAIL("the push does not carry its publisher's verdict");
+
+out:
+	if (sub >= 0)
+		close(sub);
+	one->attested = saved_attested;
+	one->valid_until = saved_until;
+	ipc_update_status(ctx, saved_flags, saved_valid);
+}
+
+/*
+ * The PID in TERMINATE_PROTECTED is read in the agent's namespace;
+ * a caller in a PID namespace below it is refused before any process is named.
+ */
+static void test_terminate_from_nested_namespace(struct ipc_context *ctx)
+{
+	uint32_t result = 0xFFFFFFFF;
+	int pfd[2];
+	int status = 0;
+	pid_t child;
+
+	TEST("TERMINATE_PROTECTED from a nested PID namespace is refused");
+
+	if (pipe(pfd) < 0) {
+		FAIL("pipe");
+		return;
+	}
+	child = fork();
+	if (child == 0) {
+		struct lota_ipc_terminate_request req = {
+			.pid = 1,
+			.signal = SIGTERM,
+		};
+		struct lota_ipc_response resp;
+		uint8_t payload[LOTA_IPC_MAX_PAYLOAD];
+		pid_t gc;
+
+		close(pfd[0]);
+		if (unshare(CLONE_NEWUSER | CLONE_NEWPID) < 0)
+			_exit(77);
+		gc = fork();
+		if (gc == 0) {
+			int fd = client_open();
+
+			if (fd < 0 ||
+			    send_request(fd, LOTA_IPC_CMD_TERMINATE_PROTECTED,
+					 &req, sizeof(req)) < 0 ||
+			    client_read_frame(fd, &resp, payload,
+					      sizeof(payload), 2000) < 0)
+				_exit(1);
+			_exit(write(pfd[1], &resp.result,
+				    sizeof(resp.result)) ==
+					      sizeof(resp.result) ?
+				      0 :
+				      1);
+		}
+		_exit(gc > 0 && waitpid(gc, &status, 0) == gc &&
+				      WIFEXITED(status) ?
+			      WEXITSTATUS(status) :
+			      1);
+	}
+	close(pfd[1]);
+	if (child < 0) {
+		close(pfd[0]);
+		FAIL("fork");
+		return;
+	}
+
+	for (int i = 0; i < 300; i++) {
+		ipc_process(ctx, 10);
+		if (waitpid(child, &status, WNOHANG) == child)
+			break;
+	}
+	if (read(pfd[0], &result, sizeof(result)) != sizeof(result))
+		result = 0xFFFFFFFF;
+	close(pfd[0]);
+
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
+		SKIP("no user and PID namespace here");
+	} else if (result != LOTA_IPC_ERR_ACCESS_DENIED) {
+		FAIL("a PID from a nested namespace reached the policy");
+	}
 }
 
 int main(void)
@@ -969,17 +2014,17 @@ int main(void)
 	struct attest_target *profiles;
 	int listen_fd;
 
-	printf("=== IPC push notification tests ===\n\n");
+	test_begin("ipc notify");
 
 	listen_fd = listener_open();
 	if (listen_fd < 0) {
-		printf("SKIP: cannot create a Unix socket in /tmp (%s)\n",
-		       strerror(-listen_fd));
+		SKIP("cannot create a Unix socket in /tmp (%s)",
+		     strerror(-listen_fd));
 		return 0;
 	}
 
 	if (ipc_init_activated(&ctx, listen_fd) < 0) {
-		printf("SKIP: ipc_init_activated failed\n");
+		SKIP("ipc_init_activated failed");
 		close(listen_fd);
 		unlink(test_socket);
 		return 0;
@@ -987,13 +2032,13 @@ int main(void)
 
 	profiles = calloc(1, sizeof(*profiles));
 	if (!profiles) {
-		printf("FAIL: out of memory\n");
+		FAIL("out of memory");
 		ipc_cleanup(&ctx);
 		unlink(test_socket);
 		return 1;
 	}
-	if (profile_init(profiles) < 0) {
-		printf("SKIP: cannot record consent under /tmp\n");
+	if (profile_init(profiles, test_profile_hex) < 0) {
+		SKIP("cannot record consent under /tmp");
 		ipc_cleanup(&ctx);
 		free(profiles);
 		unlink(test_socket);
@@ -1009,12 +2054,18 @@ int main(void)
 	test_repeated_sync_announces_nothing(&ctx);
 	test_session_notification_is_delivered(&ctx);
 	test_sync_after_notification_is_answered(&ctx);
+	test_title_push_carries_its_publisher_view(&ctx);
+	test_terminate_reaches_the_target(&ctx);
+	test_terminate_target_reaped_mid_request(&ctx);
+	test_terminate_flags_the_owner_publisher(&ctx, profiles);
+	test_status_push_follows_the_title_word(&ctx, profiles);
+	test_terminate_from_nested_namespace(&ctx);
+	test_token_holds_the_callers_instance(&ctx, profiles);
 
 	ipc_cleanup(&ctx);
 	profile_forget(profiles);
 	free(profiles);
 	unlink(test_socket);
 
-	printf("\n=== %d/%d passed ===\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

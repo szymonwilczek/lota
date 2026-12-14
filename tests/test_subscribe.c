@@ -24,37 +24,12 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+#include "test.h"
 #include "../include/lota_gaming.h"
 #include "../include/lota_ipc.h"
 
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-50s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
-
 static char test_socket[64];
 static int mock_server_errno;
-
-static void SKIP(const char *msg)
-{
-	tests_passed++;
-	printf("SKIP (%s)\n", msg);
-}
 
 static int socket_errno_is_sandbox(int err)
 {
@@ -92,8 +67,6 @@ static void test_subscribe_request_format(void)
 		FAIL("event mask STATUS|ATTEST should be 0x03");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_notify_format(void)
@@ -113,7 +86,7 @@ static void test_notify_format(void)
 		char msg[64];
 		snprintf(msg, sizeof(msg), "notify should be 36 bytes, got %zu",
 			 sizeof(notify));
-		FAIL(msg);
+		FAIL("%s", msg);
 		return;
 	}
 
@@ -122,8 +95,6 @@ static void test_notify_format(void)
 		FAIL("LOTA_IPC_NOTIFY should be 0x80");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_event_constants(void)
@@ -136,13 +107,6 @@ static void test_event_constants(void)
 		FAIL("IPC and SDK event constants mismatch");
 		return;
 	}
-
-	if (LOTA_IPC_EVENT_ALL != LOTA_EVENT_ALL) {
-		FAIL("EVENT_ALL mismatch");
-		return;
-	}
-
-	PASS();
 }
 
 static void test_subscribe_unsubscribe_mask(void)
@@ -157,13 +121,11 @@ static void test_subscribe_unsubscribe_mask(void)
 		return;
 	}
 
-	sub.event_mask = LOTA_IPC_EVENT_ALL;
+	sub.event_mask = LOTA_EVENT_ALL;
 	if (sub.event_mask != 0xFFFFFFFF) {
 		FAIL("EVENT_ALL should be 0xFFFFFFFF");
 		return;
 	}
-
-	PASS();
 }
 
 static int send_response(int fd, uint32_t result, const void *payload,
@@ -488,7 +450,7 @@ static void test_subscribe_and_poll(void)
 		char msg[64];
 		snprintf(msg, sizeof(msg), "subscribe failed: %s",
 			 lota_strerror(ret));
-		FAIL(msg);
+		FAIL("%s", msg);
 		lota_disconnect(client);
 		wait_server(server);
 		return;
@@ -499,7 +461,7 @@ static void test_subscribe_and_poll(void)
 		char msg[64];
 		snprintf(msg, sizeof(msg),
 			 "expected >= 2 notifications, got %d", ret);
-		FAIL(msg);
+		FAIL("%s", msg);
 		lota_disconnect(client);
 		wait_server(server);
 		return;
@@ -533,11 +495,9 @@ static void test_subscribe_and_poll(void)
 		char msg[64];
 		snprintf(msg, sizeof(msg), "server exited with code %d",
 			 srv_ret);
-		FAIL(msg);
+		FAIL("%s", msg);
 		return;
 	}
-
-	PASS();
 }
 
 static void test_interleaved_notification(void)
@@ -590,7 +550,7 @@ static void test_interleaved_notification(void)
 		char msg[64];
 		snprintf(msg, sizeof(msg), "ping failed: %s",
 			 lota_strerror(ret));
-		FAIL(msg);
+		FAIL("%s", msg);
 		lota_disconnect(client);
 		wait_server(server);
 		return;
@@ -600,7 +560,7 @@ static void test_interleaved_notification(void)
 		char msg[64];
 		snprintf(msg, sizeof(msg), "uptime should be 42, got %lu",
 			 (unsigned long)uptime);
-		FAIL(msg);
+		FAIL("%s", msg);
 		lota_disconnect(client);
 		wait_server(server);
 		return;
@@ -612,7 +572,7 @@ static void test_interleaved_notification(void)
 		snprintf(msg, sizeof(msg),
 			 "expected 1 interleaved notification, got %d",
 			 counter);
-		FAIL(msg);
+		FAIL("%s", msg);
 		lota_disconnect(client);
 		wait_server(server);
 		return;
@@ -627,7 +587,6 @@ static void test_interleaved_notification(void)
 
 	lota_disconnect(client);
 	wait_server(server);
-	PASS();
 }
 
 static void test_unsubscribe(void)
@@ -672,7 +631,7 @@ static void test_unsubscribe(void)
 		char msg[64];
 		snprintf(msg, sizeof(msg), "unsubscribe failed: %s",
 			 lota_strerror(ret));
-		FAIL(msg);
+		FAIL("%s", msg);
 		lota_disconnect(client);
 		wait_server(server);
 		return;
@@ -684,11 +643,9 @@ static void test_unsubscribe(void)
 		char msg[64];
 		snprintf(msg, sizeof(msg), "server exited with code %d",
 			 srv_ret);
-		FAIL(msg);
+		FAIL("%s", msg);
 		return;
 	}
-
-	PASS();
 }
 
 static void test_subscribe_null_client(void)
@@ -700,8 +657,6 @@ static void test_subscribe_null_client(void)
 		FAIL("expected LOTA_ERR_NOT_CONNECTED");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_subscribe_no_callback(void)
@@ -725,7 +680,6 @@ static void test_subscribe_no_callback(void)
 
 	if (c)
 		lota_disconnect(c);
-	PASS();
 }
 
 static void test_poll_null_client(void)
@@ -737,8 +691,6 @@ static void test_poll_null_client(void)
 		FAIL("expected LOTA_ERR_NOT_CONNECTED");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_poll_no_data(void)
@@ -790,7 +742,6 @@ static void test_poll_no_data(void)
 	/* no crash, no hang */
 	lota_disconnect(client);
 	wait_server(server);
-	PASS();
 }
 
 static void test_poll_infinite_wait(void)
@@ -840,7 +791,6 @@ static void test_poll_infinite_wait(void)
 
 	lota_disconnect(client);
 	wait_server(server);
-	PASS();
 }
 
 static void test_raw_subscribe_protocol(void)
@@ -936,8 +886,6 @@ static void test_raw_subscribe_protocol(void)
 		goto out;
 	}
 
-	PASS();
-
 out:
 	close(sv[0]);
 	close(sv[1]);
@@ -1030,16 +978,465 @@ static void test_raw_notification_protocol(void)
 		}
 	}
 
-	PASS();
-
 out:
 	close(sv[0]);
 	close(sv[1]);
 }
 
+/* Answer one PING and hang up at once, as an agent shutting down does. */
+static void server_ping_then_hangup(int client_fd)
+{
+	struct lota_ipc_request req;
+	struct lota_ipc_ping_response ping = { .uptime_sec = 7, .pid = 1 };
+
+	if (recv_request(client_fd, &req, NULL, 0) < 0)
+		_exit(1);
+	if (send_response(client_fd, LOTA_IPC_OK, &ping, sizeof(ping)) < 0)
+		_exit(2);
+}
+
+static void test_reply_before_hangup(void)
+{
+	struct lota_connect_opts opts = { .struct_size = sizeof(opts) };
+	struct lota_client *client;
+	uint64_t uptime = 0;
+	pid_t server;
+	int ret;
+
+	TEST("a reply sent just before the agent hangs up is read");
+	server = start_mock_server(server_ping_then_hangup);
+	if (server < 0) {
+		if (socket_errno_is_sandbox(mock_server_errno))
+			SKIP("AF_UNIX mock server not permitted");
+		else
+			FAIL("failed to start mock server");
+		return;
+	}
+	opts.socket_path = test_socket;
+	opts.timeout_ms = 5000;
+	client = lota_connect_opts(&opts);
+	if (!client) {
+		FAIL("connect failed");
+		wait_server(server);
+		return;
+	}
+	ret = lota_ping(client, &uptime);
+	lota_disconnect(client);
+	wait_server(server);
+	if (ret != LOTA_OK || uptime != 7)
+		FAIL("%s", lota_strerror(ret));
+}
+
+/* How a mock registry listing breaks the wire contract */
+enum registry_fault {
+	REGISTRY_SOUND,
+	REGISTRY_BAD_ROAD, /* a digest on the unmeasured object */
+	REGISTRY_BAD_ENTRY_FLAG, /* an entry flag the SDK does not know */
+	REGISTRY_BAD_FLAG, /* a page flag the SDK does not know */
+	REGISTRY_BAD_ACTOR_KIND, /* an actor kind the SDK does not know */
+	REGISTRY_BAD_ACTOR_COMM, /* an actor name without its NUL */
+};
+
+/* 5 objects, then 2 actors */
+#define REGISTRY_MOCK_OBJECTS 5
+#define REGISTRY_MOCK_ACTORS 2
+
+/*
+ * Registry page of entries [start, start + count) of a listing of
+ * REGISTRY_MOCK_OBJECTS objects followed by REGISTRY_MOCK_ACTORS actors.
+ */
+static size_t build_registry_page(uint8_t *buf, uint64_t round, uint32_t start,
+				  uint16_t count, enum registry_fault fault)
+{
+	struct lota_ipc_registry_page hdr;
+	size_t off = sizeof(hdr);
+
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.round = round;
+	hdr.pid = 4242;
+	hdr.total = REGISTRY_MOCK_OBJECTS;
+	hdr.actor_total = REGISTRY_MOCK_ACTORS;
+	hdr.start = start;
+	hdr.count = count;
+	hdr.flags = LOTA_IPC_REGISTRY_MEASURED |
+		    LOTA_IPC_REGISTRY_HISTORY_LOST |
+		    LOTA_IPC_REGISTRY_FROM_EXEC;
+	if (fault == REGISTRY_BAD_FLAG)
+		hdr.flags |= 1U << 9;
+	memset(hdr.registry_digest, 0x5a, sizeof(hdr.registry_digest));
+	memcpy(buf, &hdr, sizeof(hdr));
+
+	for (uint32_t i = start; i < start + count; i++) {
+		struct lota_ipc_registry_entry e;
+		struct lota_ipc_registry_actor q;
+		char soname[24];
+		char path[48];
+
+		if (i >= REGISTRY_MOCK_OBJECTS) {
+			uint32_t k = i - REGISTRY_MOCK_OBJECTS;
+
+			memset(&q, 0, sizeof(q));
+			q.count = 2 + k;
+			q.start_ticks = 9000 + k;
+			q.exe_ino = 300 + k;
+			q.tgid = 6000 + k;
+			q.uid = 1000;
+			q.owner_tgid = 4243;
+			q.kind = k == 0 ? LOTA_IPC_REGISTRY_ACTOR_ANON_EXEC :
+					  LOTA_IPC_REGISTRY_ACTOR_PTRACE_ATTACH;
+			if (k == 1 && fault == REGISTRY_BAD_ACTOR_KIND)
+				q.kind = LOTA_IPC_REGISTRY_ACTOR_KIND_MAX + 1;
+			snprintf(q.comm, sizeof(q.comm), "actor%u", k);
+			if (k == 1 && fault == REGISTRY_BAD_ACTOR_COMM)
+				memset(q.comm, 'a', sizeof(q.comm));
+			strcpy(q.owner_comm, "wineserver");
+			memcpy(buf + off, &q, sizeof(q));
+			off += sizeof(q);
+			continue;
+		}
+
+		snprintf(soname, sizeof(soname), "lib%u.so", i);
+		/* object 4 was unmapped before the round: no path */
+		if (i == 4)
+			path[0] = '\0';
+		else
+			snprintf(path, sizeof(path), "/opt/title/lib%u.so", i);
+		memset(&e, 0, sizeof(e));
+		e.size = 1000 + i;
+		e.ino = 77 + i;
+		e.road = i == 4 ? LOTA_IPC_REGISTRY_ROAD_NONE :
+				  LOTA_IPC_REGISTRY_ROAD_VERITY;
+		if (i != 4 || fault == REGISTRY_BAD_ROAD) {
+			e.digest_len = 32;
+			memset(e.digest, (int)i + 1, 32);
+		}
+		if (i == 4)
+			e.flags = LOTA_IPC_REGISTRY_ENTRY_UNMAPPED |
+				  LOTA_IPC_REGISTRY_ENTRY_MEMORY;
+		if (i == 2)
+			e.flags = LOTA_IPC_REGISTRY_ENTRY_WRITABLE;
+		if (i == 1 && fault == REGISTRY_BAD_ENTRY_FLAG)
+			e.flags = 1U << 3;
+		e.soname_len = (uint16_t)strlen(soname);
+		e.path_len = (uint16_t)strlen(path);
+		memcpy(buf + off, &e, sizeof(e));
+		off += sizeof(e);
+		memcpy(buf + off, soname, e.soname_len);
+		off += e.soname_len;
+		memcpy(buf + off, path, e.path_len);
+		off += e.path_len;
+	}
+	return off;
+}
+
+/*
+ * Answer GET_REGISTRY in pages of three, one of them both objects and
+ * actors; round @torn_round from the 2nd on.
+ */
+static void serve_registry(int client_fd, uint64_t torn_round,
+			   enum registry_fault fault)
+{
+	struct lota_ipc_request req;
+	struct lota_ipc_registry_request body = { 0 };
+	uint8_t buf[LOTA_IPC_MAX_PAYLOAD];
+	int served = 0;
+
+	while (recv_request(client_fd, &req, &body, sizeof(body)) == 0) {
+		uint64_t round = served > 0 && torn_round ? torn_round : 1;
+		uint32_t left = REGISTRY_MOCK_OBJECTS + REGISTRY_MOCK_ACTORS -
+				body.start;
+		uint16_t count = (uint16_t)(left < 3 ? left : 3);
+		size_t len;
+
+		if (req.cmd != LOTA_IPC_CMD_GET_REGISTRY || body.pid != 4242)
+			_exit(2);
+		len = build_registry_page(buf, round, body.start, count, fault);
+		if (send_response(client_fd, LOTA_IPC_OK, buf, (uint32_t)len) <
+		    0)
+			_exit(3);
+		served++;
+	}
+}
+
+static void server_registry(int client_fd)
+{
+	serve_registry(client_fd, 0, REGISTRY_SOUND);
+}
+
+static void server_registry_torn(int client_fd)
+{
+	serve_registry(client_fd, 2, REGISTRY_SOUND);
+}
+
+static void server_registry_bad_road(int client_fd)
+{
+	serve_registry(client_fd, 0, REGISTRY_BAD_ROAD);
+}
+
+static void server_registry_bad_entry_flag(int client_fd)
+{
+	serve_registry(client_fd, 0, REGISTRY_BAD_ENTRY_FLAG);
+}
+
+static void server_registry_bad_flag(int client_fd)
+{
+	serve_registry(client_fd, 0, REGISTRY_BAD_FLAG);
+}
+
+static void server_registry_bad_actor_kind(int client_fd)
+{
+	serve_registry(client_fd, 0, REGISTRY_BAD_ACTOR_KIND);
+}
+
+static void server_registry_bad_actor_comm(int client_fd)
+{
+	serve_registry(client_fd, 0, REGISTRY_BAD_ACTOR_COMM);
+}
+
+static void server_registry_not_protected(int client_fd)
+{
+	struct lota_ipc_request req;
+	struct lota_ipc_registry_request body;
+
+	if (recv_request(client_fd, &req, &body, sizeof(body)) < 0)
+		_exit(1);
+	if (send_response(client_fd, LOTA_IPC_ERR_NOT_PROTECTED, NULL, 0) < 0)
+		_exit(3);
+}
+
+/* Fetch pid 4242 from a mock agent running @scenario. */
+static int fetch_registry(server_scenario_fn scenario,
+			  struct lota_registry **reg, int *skipped)
+{
+	struct lota_connect_opts opts = { .struct_size = sizeof(opts) };
+	struct lota_client *client;
+	pid_t server;
+	int ret;
+
+	*skipped = 0;
+	server = start_mock_server(scenario);
+	if (server < 0) {
+		*skipped = socket_errno_is_sandbox(mock_server_errno);
+		return LOTA_ERR_CONNECTION_FAILED;
+	}
+	opts.socket_path = test_socket;
+	opts.timeout_ms = 5000;
+	client = lota_connect_opts(&opts);
+	if (!client) {
+		wait_server(server);
+		return LOTA_ERR_CONNECTION_FAILED;
+	}
+	ret = lota_get_registry(client, 4242, reg);
+	lota_disconnect(client);
+	wait_server(server);
+	return ret;
+}
+
+static void test_registry_pages(void)
+{
+	struct lota_registry *reg = NULL;
+	int skipped;
+	int ret;
+
+	TEST("get_registry joins the pages of one listing");
+	ret = fetch_registry(server_registry, &reg, &skipped);
+	if (skipped) {
+		SKIP("AF_UNIX mock server not permitted");
+		return;
+	}
+	if (ret != LOTA_OK || !reg || reg->count != 5 || reg->round != 1 ||
+	    reg->pid != 4242 ||
+	    reg->flags != (LOTA_REGISTRY_MEASURED | LOTA_REGISTRY_HISTORY_LOST |
+			   LOTA_REGISTRY_FROM_EXEC) ||
+	    reg->registry_digest[0] != 0x5a ||
+	    strcmp(reg->objects[3].soname, "lib3.so") != 0 ||
+	    strcmp(reg->objects[3].path, "/opt/title/lib3.so") != 0 ||
+	    reg->objects[3].size != 1003 || reg->objects[3].digest_len != 32 ||
+	    reg->objects[3].digest[0] != 4 ||
+	    reg->objects[4].road != LOTA_REGISTRY_ROAD_NONE ||
+	    reg->objects[4].digest_len != 0 ||
+	    reg->objects[4].flags != (LOTA_REGISTRY_OBJECT_UNMAPPED |
+				      LOTA_REGISTRY_OBJECT_MEMORY) ||
+	    reg->objects[2].flags != LOTA_REGISTRY_OBJECT_WRITABLE ||
+	    reg->objects[4].path[0] != '\0' || reg->objects[3].flags != 0 ||
+	    reg->actor_count != 2 || !reg->actors ||
+	    reg->actors[0].tgid != 6000 || reg->actors[0].count != 2 ||
+	    reg->actors[0].start_ticks != 9000 ||
+	    reg->actors[0].kind != LOTA_REGISTRY_ACTOR_ANON_EXEC ||
+	    reg->actors[1].kind != LOTA_REGISTRY_ACTOR_PTRACE_ATTACH ||
+	    reg->actors[1].exe_ino != 301 ||
+	    reg->actors[1].owner_tgid != 4243 ||
+	    strcmp(reg->actors[1].comm, "actor1") != 0 ||
+	    strcmp(reg->actors[1].owner_comm, "wineserver") != 0) {
+		FAIL("%s", lota_strerror(ret));
+		lota_registry_free(reg);
+		return;
+	}
+	lota_registry_free(reg);
+}
+
+static void test_registry_torn(void)
+{
+	struct lota_registry *reg = NULL;
+	int skipped;
+	int ret;
+
+	TEST("get_registry restarts a listing a token round tore");
+	ret = fetch_registry(server_registry_torn, &reg, &skipped);
+	if (skipped) {
+		SKIP("AF_UNIX mock server not permitted");
+		return;
+	}
+	if (ret != LOTA_OK || !reg || reg->round != 2 || reg->count != 5) {
+		FAIL("%s", lota_strerror(ret));
+		lota_registry_free(reg);
+		return;
+	}
+	lota_registry_free(reg);
+}
+
+static void test_registry_refusals(void)
+{
+	struct lota_registry *reg = NULL;
+	int skipped;
+	int ret;
+
+	TEST("get_registry refuses a digest on an unmeasured object");
+	ret = fetch_registry(server_registry_bad_road, &reg, &skipped);
+	if (skipped)
+		SKIP("AF_UNIX mock server not permitted");
+	else if (ret != LOTA_ERR_PROTOCOL || reg)
+		FAIL("%s", lota_strerror(ret));
+
+	TEST("get_registry refuses an entry flag it does not know");
+	ret = fetch_registry(server_registry_bad_entry_flag, &reg, &skipped);
+	if (skipped)
+		SKIP("AF_UNIX mock server not permitted");
+	else if (ret != LOTA_ERR_PROTOCOL || reg)
+		FAIL("%s", lota_strerror(ret));
+
+	TEST("get_registry refuses a listing flag it does not know");
+	ret = fetch_registry(server_registry_bad_flag, &reg, &skipped);
+	if (skipped)
+		SKIP("AF_UNIX mock server not permitted");
+	else if (ret != LOTA_ERR_PROTOCOL || reg)
+		FAIL("%s", lota_strerror(ret));
+
+	TEST("get_registry refuses an actor kind it does not know");
+	ret = fetch_registry(server_registry_bad_actor_kind, &reg, &skipped);
+	if (skipped)
+		SKIP("AF_UNIX mock server not permitted");
+	else if (ret != LOTA_ERR_PROTOCOL || reg)
+		FAIL("%s", lota_strerror(ret));
+
+	TEST("get_registry refuses an actor name without its end");
+	ret = fetch_registry(server_registry_bad_actor_comm, &reg, &skipped);
+	if (skipped)
+		SKIP("AF_UNIX mock server not permitted");
+	else if (ret != LOTA_ERR_PROTOCOL || reg)
+		FAIL("%s", lota_strerror(ret));
+
+	TEST("get_registry names a process the round did not measure");
+	ret = fetch_registry(server_registry_not_protected, &reg, &skipped);
+	if (skipped)
+		SKIP("AF_UNIX mock server not permitted");
+	else if (ret != LOTA_ERR_NOT_PROTECTED || reg)
+		FAIL("%s", lota_strerror(ret));
+
+	TEST("get_registry refuses a missing client or output");
+	if (!(lota_get_registry(NULL, 1, &reg) == LOTA_ERR_NOT_CONNECTED &&
+	      lota_get_registry((struct lota_client *)&reg, 1, NULL) ==
+		      LOTA_ERR_INVALID_ARG))
+		FAIL("accepted a missing argument");
+}
+
+/* Answer GET_BOOT_EVIDENCE with 64 patterned bytes, or refuse it */
+static void serve_boot_evidence(int client_fd, uint32_t result)
+{
+	struct lota_ipc_request req;
+	uint8_t buf[64];
+
+	if (recv_request(client_fd, &req, NULL, 0) < 0)
+		_exit(1);
+	if (req.cmd != LOTA_IPC_CMD_GET_BOOT_EVIDENCE || req.payload_len != 0)
+		_exit(2);
+	for (size_t i = 0; i < sizeof(buf); i++)
+		buf[i] = (uint8_t)i;
+	if (send_response(client_fd, result, result == LOTA_IPC_OK ? buf : NULL,
+			  result == LOTA_IPC_OK ? sizeof(buf) : 0) < 0)
+		_exit(3);
+}
+
+static void server_boot_evidence(int client_fd)
+{
+	serve_boot_evidence(client_fd, LOTA_IPC_OK);
+}
+
+static void server_boot_evidence_no_tpm(int client_fd)
+{
+	serve_boot_evidence(client_fd, LOTA_IPC_ERR_NO_TPM);
+}
+
+static int fetch_boot_evidence(server_scenario_fn scenario, uint8_t *buf,
+			       size_t buflen, size_t *written, int *skipped)
+{
+	struct lota_connect_opts opts = { .struct_size = sizeof(opts) };
+	struct lota_client *client;
+	pid_t server;
+	int ret;
+
+	*skipped = 0;
+	server = start_mock_server(scenario);
+	if (server < 0) {
+		*skipped = socket_errno_is_sandbox(mock_server_errno);
+		return LOTA_ERR_CONNECTION_FAILED;
+	}
+	opts.socket_path = test_socket;
+	opts.timeout_ms = 5000;
+	client = lota_connect_opts(&opts);
+	if (!client) {
+		wait_server(server);
+		return LOTA_ERR_CONNECTION_FAILED;
+	}
+	ret = lota_get_boot_evidence(client, buf, buflen, written);
+	lota_disconnect(client);
+	wait_server(server);
+	return ret;
+}
+
+static void test_boot_evidence(void)
+{
+	uint8_t buf[128];
+	size_t written = 0;
+	int skipped;
+	int ret;
+
+	TEST("get_boot_evidence hands back the agent's bytes");
+	ret = fetch_boot_evidence(server_boot_evidence, buf, sizeof(buf),
+				  &written, &skipped);
+	if (skipped) {
+		SKIP("AF_UNIX mock server not permitted");
+		return;
+	}
+	if (ret != LOTA_OK || written != 64 || buf[0] != 0 || buf[63] != 63)
+		FAIL("evidence lost or cut");
+
+	TEST("get_boot_evidence refuses a buffer too small");
+	ret = fetch_boot_evidence(server_boot_evidence, buf, 16, &written,
+				  &skipped);
+	if (ret != LOTA_ERR_BUFFER_TOO_SMALL)
+		FAIL("short buffer not reported");
+
+	TEST("get_boot_evidence passes NO_TPM through");
+	ret = fetch_boot_evidence(server_boot_evidence_no_tpm, buf, sizeof(buf),
+				  &written, &skipped);
+	if (ret != LOTA_ERR_NO_TPM)
+		FAIL("refusal not mapped");
+}
+
 int main(void)
 {
-	printf("=== SUBSCRIBE / Push Notification Tests ===\n\n");
+	test_begin("subscribe");
 
 	snprintf(test_socket, sizeof(test_socket), "/tmp/lota_ts_%d.sock",
 		 getpid());
@@ -1068,7 +1465,11 @@ int main(void)
 	test_unsubscribe();
 	test_poll_no_data();
 	test_poll_infinite_wait();
+	test_reply_before_hangup();
+	test_registry_pages();
+	test_registry_torn();
+	test_registry_refusals();
+	test_boot_evidence();
 
-	printf("\n=== Results: %d/%d passed ===\n", tests_passed, tests_run);
-	return (tests_passed == tests_run) ? 0 : 1;
+	return test_end();
 }

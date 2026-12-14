@@ -27,18 +27,18 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include "../../include/attestation.h"
 #include "lota.h"
-
-#define BOLD "\033[1m"
-#define RESET "\033[0m"
+#include "../test.h"
 
 #define OUT_PATH "/tmp/lota_cross_report.bin"
 
 /* event log the report carries;
  * contents are opaque to this test */
 static const char event_log[] = "LOTA-CROSS-LANG-EVENT-LOG";
+static const char mok_list[] = "LOTA-CROSS-LANG-MOK-LIST";
 
 int main(void)
 {
@@ -49,13 +49,13 @@ int main(void)
 	size_t expected;
 	FILE *f;
 
-	printf(BOLD "\n=== C -> Go Attestation Report Layout ===\n\n" RESET);
+	test_begin("cross lang report gen");
 
 	memset(&report, 0, sizeof(report));
 	memset(&esrt, 0, sizeof(esrt));
 
 	report.header.magic = LOTA_MAGIC;
-	report.header.version = LOTA_VERSION;
+	report.header.version = LOTA_REPORT_VERSION;
 	report.header.flags = 0xA5A5A5A5u;
 
 	for (int i = 0; i < LOTA_PCR_COUNT; i++)
@@ -81,12 +81,6 @@ int main(void)
 
 	for (size_t i = 0; i < sizeof(report.tpm.nonce); i++)
 		report.tpm.nonce[i] = (uint8_t)(0x55 ^ i);
-	for (size_t i = 0; i < sizeof(report.tpm.hardware_id); i++)
-		report.tpm.hardware_id[i] = (uint8_t)(0x66 ^ i);
-	report.tpm.aik_generation = 0x0102030405060708ULL;
-	for (size_t i = 0; i < sizeof(report.tpm.prev_aik_public); i++)
-		report.tpm.prev_aik_public[i] = (uint8_t)(0x77 ^ i);
-	report.tpm.prev_aik_public_size = 300;
 	report.tpm.quote_sig_alg = 0x0014; /* TPM2_ALG_RSASSA */
 	report.tpm.quote_sig_hash_alg = 0x000B; /* TPM2_ALG_SHA256 */
 
@@ -102,11 +96,6 @@ int main(void)
 	snprintf((char *)report.system.iommu.cmdline_param,
 		 sizeof(report.system.iommu.cmdline_param), "intel_iommu=on");
 
-	report.bpf.total_exec_events = 0x11223344u;
-	report.bpf.unique_binaries = 0x55667788u;
-	report.bpf.first_event_ts = 0x0011223344556677ULL;
-	report.bpf.last_event_ts = 0x7766554433221100ULL;
-
 	esrt.present = 1;
 	esrt.fw_version = 785;
 	esrt.lowest_supported = 700;
@@ -114,59 +103,57 @@ int main(void)
 		esrt.fw_class[i] = (uint8_t)(0xC0 ^ i);
 
 	/* event log length excludes the terminating NUL */
-	expected = calculate_report_size(0, (uint32_t)(sizeof(event_log) - 1));
+	expected = calculate_report_size((uint32_t)(sizeof(event_log) - 1),
+					 (uint32_t)(sizeof(mok_list) - 1));
+	TEST("calculate_report_size fits the buffer");
 	if (expected == 0 || expected > sizeof(buf)) {
-		fprintf(stderr, "report_gen: bad computed size %zu\n",
-			expected);
-		return 1;
+		FAIL("computed size %zu", expected);
+		return test_end();
 	}
 	report.header.report_size = (uint32_t)expected;
 
-	wire_size = serialize_report(&report, NULL, 0,
-				     (const uint8_t *)event_log,
+	wire_size = serialize_report(&report, (const uint8_t *)event_log,
 				     (uint32_t)(sizeof(event_log) - 1), &esrt,
-				     buf, sizeof(buf));
+				     (const uint8_t *)mok_list,
+				     (uint32_t)(sizeof(mok_list) - 1), buf,
+				     sizeof(buf));
+	TEST("serialize_report writes the computed size");
 	if (wire_size < 0) {
-		fprintf(stderr, "report_gen: serialize_report failed: %zd\n",
-			wire_size);
-		return 1;
+		FAIL("serialize_report failed: %zd", wire_size);
+		return test_end();
 	}
 	if ((size_t)wire_size != expected) {
-		fprintf(stderr,
-			"report_gen: serialized %zd bytes, calculate said %zu\n",
-			wire_size, expected);
-		return 1;
+		FAIL("serialized %zd bytes, computed %zu", wire_size, expected);
+		return test_end();
 	}
 
 	/* ESRT section is mandatory: NULL must be refused */
-	if (serialize_report(&report, NULL, 0, (const uint8_t *)event_log,
-			     (uint32_t)(sizeof(event_log) - 1), NULL, buf,
-			     sizeof(buf)) != -EINVAL) {
-		fprintf(stderr,
-			"report_gen: serialize_report accepted a NULL ESRT\n");
-		return 1;
-	}
+	TEST("serialize_report refuses a NULL ESRT");
+	if (serialize_report(&report, (const uint8_t *)event_log,
+			     (uint32_t)(sizeof(event_log) - 1), NULL,
+			     (const uint8_t *)mok_list,
+			     (uint32_t)(sizeof(mok_list) - 1), buf,
+			     sizeof(buf)) != -EINVAL)
+		FAIL("NULL ESRT accepted");
 
+	TEST("report written to " OUT_PATH);
 	int fd = open(OUT_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (fd < 0) {
-		perror("report_gen: open");
-		return 1;
+		FAIL("open: %s", strerror(errno));
+		return test_end();
 	}
 	f = fdopen(fd, "wb");
 	if (!f) {
-		perror("report_gen: fdopen");
-		return 1;
+		FAIL("fdopen: %s", strerror(errno));
+		close(fd);
+		return test_end();
 	}
 	if (fwrite(buf, 1, (size_t)wire_size, f) != (size_t)wire_size) {
-		perror("report_gen: fwrite");
+		FAIL("fwrite: %s", strerror(errno));
 		fclose(f);
-		return 1;
+		return test_end();
 	}
 	fclose(f);
 
-	printf("[C] report serialized: %zd bytes (fixed struct %zu + sections) -> %s\n",
-	       wire_size, sizeof(struct lota_attestation_report), OUT_PATH);
-	printf("[C] wire version 0x%08X, event log %zu bytes, ESRT present=%u\n",
-	       report.header.version, sizeof(event_log) - 1, esrt.present);
-	return 0;
+	return test_end();
 }

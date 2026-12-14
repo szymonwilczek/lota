@@ -70,7 +70,7 @@ func TestParseTPMSAttest_ValidQuote(t *testing.T) {
 			t.Errorf("Magic mismatch: got 0x%08X, want 0x%08X",
 				attest.Magic, TPMGeneratedValue)
 		}
-		t.Logf("✓ Magic value correct (0x%08X = TPM_GENERATED_VALUE)", attest.Magic)
+		t.Logf("Magic value correct (0x%08X = TPM_GENERATED_VALUE)", attest.Magic)
 	})
 
 	// TPM_ST_ATTEST_QUOTE
@@ -79,7 +79,7 @@ func TestParseTPMSAttest_ValidQuote(t *testing.T) {
 			t.Errorf("Type mismatch: got 0x%04X, want 0x%04X",
 				attest.Type, TPMSTAttestQuote)
 		}
-		t.Logf("✓ Attestation type correct (0x%04X = TPM_ST_ATTEST_QUOTE)", attest.Type)
+		t.Logf("Attestation type correct (0x%04X = TPM_ST_ATTEST_QUOTE)", attest.Type)
 	})
 
 	t.Run("QualifiedSigner", func(t *testing.T) {
@@ -87,7 +87,7 @@ func TestParseTPMSAttest_ValidQuote(t *testing.T) {
 			t.Errorf("QualifiedSigner length: got %d, want 34",
 				len(attest.QualifiedSigner))
 		}
-		t.Logf("✓ QualifiedSigner parsed (%d bytes)", len(attest.QualifiedSigner))
+		t.Logf("QualifiedSigner parsed (%d bytes)", len(attest.QualifiedSigner))
 	})
 
 	// nonce extraction
@@ -102,7 +102,7 @@ func TestParseTPMSAttest_ValidQuote(t *testing.T) {
 			t.Errorf("ExtraData (nonce) mismatch:\n  got:  %x\n  want: %x",
 				attest.ExtraData, expectedNonce)
 		}
-		t.Logf("✓ Nonce correctly extracted from extraData")
+		t.Logf("Nonce correctly extracted from extraData")
 	})
 
 	t.Run("ClockInfo", func(t *testing.T) {
@@ -118,7 +118,7 @@ func TestParseTPMSAttest_ValidQuote(t *testing.T) {
 		if !attest.ClockInfo.Safe {
 			t.Error("Safe flag should be true")
 		}
-		t.Logf("✓ ClockInfo parsed correctly")
+		t.Logf("ClockInfo parsed correctly")
 	})
 
 	t.Run("FirmwareVersion", func(t *testing.T) {
@@ -127,7 +127,7 @@ func TestParseTPMSAttest_ValidQuote(t *testing.T) {
 			t.Errorf("FirmwareVersion: got 0x%X, want 0x%X",
 				attest.FirmwareVersion, expected)
 		}
-		t.Logf("✓ FirmwareVersion correct")
+		t.Logf("FirmwareVersion correct")
 	})
 
 	t.Run("QuoteInfo", func(t *testing.T) {
@@ -138,7 +138,7 @@ func TestParseTPMSAttest_ValidQuote(t *testing.T) {
 			t.Errorf("PCRDigest length: got %d, want 32",
 				len(attest.QuoteInfo.PCRDigest))
 		}
-		t.Logf("✓ QuoteInfo with PCR digest parsed")
+		t.Logf("QuoteInfo with PCR digest parsed")
 	})
 }
 
@@ -155,7 +155,7 @@ func TestParseTPMSAttest_InvalidMagic(t *testing.T) {
 		t.Fatal("Expected error for invalid magic, got nil")
 	}
 
-	t.Logf("✓ Correctly rejected invalid magic: %v", err)
+	t.Logf("Correctly rejected invalid magic: %v", err)
 }
 
 func TestParseTPMSAttest_TruncatedData(t *testing.T) {
@@ -179,10 +179,18 @@ func TestParseTPMSAttest_TruncatedData(t *testing.T) {
 			if err == nil {
 				t.Errorf("Expected error for truncated data (%d bytes)", tc.length)
 			} else {
-				t.Logf("✓ Correctly rejected %d-byte blob: %v", tc.length, err)
+				t.Logf("Correctly rejected %d-byte blob: %v", tc.length, err)
 			}
 		})
 	}
+}
+
+func verifyPCRDigestBlob(blob []byte, pcrValues *[types.PCRCount][types.HashSize]byte, pcrMask uint32) error {
+	attest, err := ParseTPMSAttest(blob)
+	if err != nil {
+		return err
+	}
+	return VerifyPCRDigestParsed(attest, pcrValues, pcrMask)
 }
 
 func TestVerifyNonceInAttest_Match(t *testing.T) {
@@ -194,7 +202,7 @@ func TestVerifyNonceInAttest_Match(t *testing.T) {
 		t.Fatalf("Nonce verification failed for matching nonce: %v", err)
 	}
 
-	t.Log("✓ Matching nonce correctly verified")
+	t.Log("Matching nonce correctly verified")
 }
 
 func TestVerifyNonceInAttest_Mismatch(t *testing.T) {
@@ -210,23 +218,7 @@ func TestVerifyNonceInAttest_Mismatch(t *testing.T) {
 		t.Fatal("Expected error for mismatched nonce, got nil")
 	}
 
-	t.Logf("✓ Correctly rejected mismatched nonce: %v", err)
-}
-
-func TestGetNonceFromAttest(t *testing.T) {
-	t.Log("SECURITY TEST: Nonce extraction from TPMS_ATTEST")
-
-	nonce, err := GetNonceFromAttest(realTPMSAttestBlob)
-	if err != nil {
-		t.Fatalf("Failed to extract nonce: %v", err)
-	}
-
-	if !bytes.Equal(nonce, expectedNonce) {
-		t.Errorf("Extracted nonce mismatch:\n  got:  %x\n  want: %x",
-			nonce, expectedNonce)
-	}
-
-	t.Logf("✓ Nonce correctly extracted: %x", nonce)
+	t.Logf("Correctly rejected mismatched nonce: %v", err)
 }
 
 // Table-driven test for various TPMS_ATTEST edge cases
@@ -393,12 +385,57 @@ func TestVerifyPCRDigest_Match(t *testing.T) {
 
 	blob := buildTestAttestBlob(expectedDigest)
 
-	err := VerifyPCRDigest(blob, &pcrValues, pcrMask)
+	err := verifyPCRDigestBlob(blob, &pcrValues, pcrMask)
 	if err != nil {
 		t.Fatalf("PCR digest should match: %v", err)
 	}
 
-	t.Log("✓ PCR digest correctly verified against reported values")
+	t.Log("PCR digest correctly verified against reported values")
+}
+
+// A quote over other PCRs than the report names must not vouch for the
+// report's values, even when its digest is computed over them.
+func TestVerifyPCRDigest_SelectionMustMatchMask(t *testing.T) {
+	const pcrMask = uint32(0x4283) // PCR 0,1,7,9,14
+	var pcrValues [types.PCRCount][types.HashSize]byte
+	for i := range pcrValues {
+		pcrValues[i][0] = byte(i)
+	}
+	h := sha256.New()
+	for _, i := range []int{0, 1, 7, 9, 14} {
+		h.Write(pcrValues[i][:])
+	}
+	digest := h.Sum(nil)
+
+	blobWithSelect := func(sel []byte) []byte {
+		blob := buildTestAttestBlob(digest)
+		// digest, its size, select
+		cut := len(blob) - len(digest) - 2 - 4
+		out := append([]byte{}, blob[:cut]...)
+		out = append(out, byte(len(sel)))
+		out = append(out, sel...)
+		out = append(out, 0x00, 0x20)
+		return append(out, digest...)
+	}
+
+	blob := blobWithSelect([]byte{0x83, 0x42, 0x00})
+	if err := verifyPCRDigestBlob(blob, &pcrValues,
+		pcrMask); err != nil {
+		t.Fatalf("a quote over the report's PCRs was refused: %v", err)
+	}
+	for _, sel := range [][]byte{
+		{0x83, 0x40, 0x00},
+		{0x07, 0x00, 0x00},
+		{},
+		{0xff, 0xff, 0xff},
+	} {
+		err := verifyPCRDigestBlob(blobWithSelect(sel), &pcrValues,
+			pcrMask)
+		if err == nil {
+			t.Errorf("selection % x passed for mask 0x%04X",
+				sel, pcrMask)
+		}
+	}
 }
 
 func TestVerifyPCRDigest_Mismatch(t *testing.T) {
@@ -426,12 +463,12 @@ func TestVerifyPCRDigest_Mismatch(t *testing.T) {
 	// tamper with PCR values (simulate malicious agent)
 	pcrValues[14][0] ^= 0xFF
 
-	err := VerifyPCRDigest(blob, &pcrValues, pcrMask)
+	err := verifyPCRDigestBlob(blob, &pcrValues, pcrMask)
 	if err == nil {
 		t.Fatal("Expected error for tampered PCR values, got nil")
 	}
 
-	t.Logf("✓ Correctly detected tampered PCR values: %v", err)
+	t.Logf("Correctly detected tampered PCR values: %v", err)
 }
 
 // TestVerifyPCRDigestParsed_NilAttest pins the new parsed entry
@@ -475,7 +512,7 @@ func TestVerifyPCRDigestParsed_MatchesByteForm(t *testing.T) {
 	if err := VerifyPCRDigestParsed(parsed, &pcrValues, pcrMask); err != nil {
 		t.Fatalf("parsed-form unexpected mismatch: %v", err)
 	}
-	if err := VerifyPCRDigest(blob, &pcrValues, pcrMask); err != nil {
+	if err := verifyPCRDigestBlob(blob, &pcrValues, pcrMask); err != nil {
 		t.Fatalf("byte-form unexpected mismatch: %v", err)
 	}
 
@@ -484,7 +521,7 @@ func TestVerifyPCRDigestParsed_MatchesByteForm(t *testing.T) {
 	if err := VerifyPCRDigestParsed(parsed, &pcrValues, pcrMask); err == nil {
 		t.Fatal("parsed-form: tampered PCR must reject")
 	}
-	if err := VerifyPCRDigest(blob, &pcrValues, pcrMask); err == nil {
+	if err := verifyPCRDigestBlob(blob, &pcrValues, pcrMask); err == nil {
 		t.Fatal("byte-form: tampered PCR must reject")
 	}
 }
@@ -538,7 +575,7 @@ func TestVerifyPCRDigestParsed_RejectsSHA384PCRBank(t *testing.T) {
 	digest := make([]byte, 48)
 	blob := buildAttestBlobWithHashAlg(t, types.TPMAlgSHA384, digest)
 
-	err := VerifyPCRDigest(blob, &pcrValues, pcrMask)
+	err := verifyPCRDigestBlob(blob, &pcrValues, pcrMask)
 	if err == nil {
 		t.Fatal("SHA-384 PCR bank must be rejected by VerifyPCRDigestParsed")
 	}
@@ -559,7 +596,7 @@ func TestVerifyPCRDigestParsed_RejectsSHA512PCRBank(t *testing.T) {
 	digest := make([]byte, 64)
 	blob := buildAttestBlobWithHashAlg(t, types.TPMAlgSHA512, digest)
 
-	err := VerifyPCRDigest(blob, &pcrValues, pcrMask)
+	err := verifyPCRDigestBlob(blob, &pcrValues, pcrMask)
 	if err == nil {
 		t.Fatal("SHA-512 PCR bank must be rejected by VerifyPCRDigestParsed")
 	}
@@ -576,7 +613,7 @@ func TestVerifyPCRDigestParsed_RejectsSHA1PCRBank(t *testing.T) {
 	digest := make([]byte, 20)
 	blob := buildAttestBlobWithHashAlg(t, types.TPMAlgSHA1, digest)
 
-	err := VerifyPCRDigest(blob, &pcrValues, pcrMask)
+	err := verifyPCRDigestBlob(blob, &pcrValues, pcrMask)
 	if err == nil {
 		t.Fatal("SHA-1 PCR bank must be rejected by VerifyPCRDigestParsed")
 	}
@@ -597,7 +634,7 @@ func TestVerifyPCRDigestParsed_RejectsUnknownPCRBank(t *testing.T) {
 	digest := make([]byte, 32)
 	blob := buildAttestBlobWithHashAlg(t, 0x0042, digest)
 
-	err := VerifyPCRDigest(blob, &pcrValues, pcrMask)
+	err := verifyPCRDigestBlob(blob, &pcrValues, pcrMask)
 	if err == nil {
 		t.Fatal("unknown PCR bank hash must be rejected")
 	}
@@ -613,10 +650,10 @@ func TestVerifyPCRDigest_InvalidAttest(t *testing.T) {
 	pcrMask := uint32((1 << 0) | (1 << 1) | (1 << 14))
 	var pcrValues [types.PCRCount][types.HashSize]byte
 
-	err := VerifyPCRDigest([]byte{0x00, 0x01, 0x02}, &pcrValues, pcrMask)
+	err := verifyPCRDigestBlob([]byte{0x00, 0x01, 0x02}, &pcrValues, pcrMask)
 	if err == nil {
 		t.Fatal("Expected error for invalid attestation data, got nil")
 	}
 
-	t.Logf("✓ Correctly rejected invalid attestation data: %v", err)
+	t.Logf("Correctly rejected invalid attestation data: %v", err)
 }

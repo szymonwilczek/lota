@@ -20,28 +20,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <tss2/tss2_tpm2_types.h>
+#include "lota_seal.h"
 
+#include "test.h"
 #include "../src/agent/agent_internal.h" // IWYU pragma: keep (defines LOTA_TPM_TESTING)
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                        \
-	do {                                              \
-		tests_run++;                              \
-		printf("  [%2d] %-58s", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(reason)                           \
-	do {                                   \
-		printf("FAIL (%s)\n", reason); \
-	} while (0)
 
 static char test_dir[96];
 
@@ -116,7 +99,6 @@ static void test_default_off_roundtrip(void)
 		FAIL("auth mismatch after reload");
 		return;
 	}
-	PASS();
 }
 
 static void test_sealed_path_derivation(void)
@@ -143,7 +125,6 @@ static void test_sealed_path_derivation(void)
 		FAIL("plain path");
 		return;
 	}
-	PASS();
 }
 
 static void test_sealing_on_without_tpm_fails_cleanly(void)
@@ -172,7 +153,6 @@ static void test_sealing_on_without_tpm_fails_cleanly(void)
 		FAIL("sealed file created despite seal failure");
 		return;
 	}
-	PASS();
 }
 
 static void test_strict_load_no_plaintext_fallback(void)
@@ -204,7 +184,6 @@ static void test_strict_load_no_plaintext_fallback(void)
 		FAIL("auth marked loaded after strict failure");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -319,14 +298,14 @@ static void test_unreadable_record_is_not_a_missing_one(void)
 			snprintf(reason, sizeof(reason),
 				 "%s: load returned %d, want %d", cases[i].name,
 				 rc, cases[i].want_rc);
-			FAIL(reason);
+			FAIL("%s", reason);
 			return;
 		}
 		if (ctx.aik_auth_loaded && rc != 0) {
 			snprintf(reason, sizeof(reason),
 				 "%s: auth marked loaded after a failed load",
 				 cases[i].name);
-			FAIL(reason);
+			FAIL("%s", reason);
 			return;
 		}
 		if (blocks_reprovision(rc) != cases[i].want_block) {
@@ -334,11 +313,10 @@ static void test_unreadable_record_is_not_a_missing_one(void)
 				 "%s: reprovision decision is %d, want %d",
 				 cases[i].name, blocks_reprovision(rc),
 				 cases[i].want_block);
-			FAIL(reason);
+			FAIL("%s", reason);
 			return;
 		}
 	}
-	PASS();
 }
 
 static void test_recovery_decision(void)
@@ -359,7 +337,6 @@ static void test_recovery_decision(void)
 		FAIL("success blocked");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -397,7 +374,41 @@ static void test_leftover_sidecar_is_still_a_record(void)
 		FAIL("sidecar not seen");
 		return;
 	}
-	PASS();
+}
+
+/* a sealed copy left from before would be loaded ahead of the new value */
+static void test_plaintext_save_drops_an_old_sealed_copy(void)
+{
+	struct tpm_context ctx;
+	uint8_t auth[TPM_AIK_AUTH_SIZE];
+	char sealed[512];
+	int fd;
+
+	TEST("plaintext save removes a sealed copy of the old value");
+	init_ctx(&ctx);
+	if (tpm_test_aik_sealed_path(&ctx, sealed, sizeof(sealed)) != 0) {
+		FAIL("path");
+		return;
+	}
+	fd = open(sealed, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0 || write(fd, "old", 3) != 3) {
+		if (fd >= 0)
+			close(fd);
+		FAIL("seed sealed copy");
+		return;
+	}
+	close(fd);
+
+	for (unsigned i = 0; i < TPM_AIK_AUTH_SIZE; i++)
+		auth[i] = (uint8_t)(0x61 + i);
+	if (tpm_test_aik_save_auth(&ctx, auth) != 0) {
+		FAIL("save");
+		return;
+	}
+	if (file_exists(sealed)) {
+		FAIL("old sealed copy kept");
+		return;
+	}
 }
 
 /* write @len bytes of @magic with @version + 1 */
@@ -443,7 +454,7 @@ static void test_state_files_at_an_unknown_version(void)
 	char path[512];
 	int rc;
 
-	TEST("every version-guarded state file refuses a version it cannot read");
+	TEST("every version-guarded state file refuses an unreadable version");
 	init_ctx(&ctx);
 
 	/* clock_state.dat: refused, and the caller carries on without it */
@@ -521,7 +532,6 @@ static void test_state_files_at_an_unknown_version(void)
 		FAIL("an unreadable sealed copy would rotate the key");
 		return;
 	}
-	PASS();
 }
 
 static void test_reseal_reprovision_arg_guards(void)
@@ -540,12 +550,246 @@ static void test_reseal_reprovision_arg_guards(void)
 		FAIL("reprovision guard");
 		return;
 	}
-	PASS();
+}
+
+static void test_mask_selection_default(void)
+{
+	uint8_t sel[3];
+	uint32_t count = 0;
+
+	TEST("mask->selection: default mask sets PCR 0, 1, 7 and not PCR14");
+	if (tpm_test_pcr_mask_to_selection(LOTA_SEAL_DEFAULT_PCR_MASK, sel,
+					   &count) != 0) {
+		FAIL("call");
+		return;
+	}
+	/* PCR 0, 1, 7 -> byte0 = 0x83; byte1 and byte2 stay 0 */
+	if (count != 1 || sel[0] != 0x83 || sel[1] != 0x00 || sel[2] != 0x00) {
+		FAIL("bitmap mismatch");
+		return;
+	}
+}
+
+/*
+ * The agent-bound mask is the one that reaches PCR14, and it has to still
+ * marshal correctly -- a caller who wants the agent binary in the policy is
+ * asking for a supported thing, just not the default one.
+ */
+static void test_mask_selection_agent_bound(void)
+{
+	uint8_t sel[3];
+	uint32_t count = 0;
+
+	TEST("mask->selection: agent-bound mask adds PCR14 to PCR 0, 1, 7");
+	if (tpm_test_pcr_mask_to_selection(LOTA_SEAL_AGENT_BOUND_PCR_MASK, sel,
+					   &count) != 0) {
+		FAIL("call");
+		return;
+	}
+	/* PCR 0, 1, 7 -> byte0 = 0x83; PCR14 -> byte1 bit6 = 0x40; byte2 = 0 */
+	if (count != 1 || sel[0] != 0x83 || sel[1] != 0x40 || sel[2] != 0x00) {
+		FAIL("bitmap mismatch");
+		return;
+	}
+}
+
+static void test_mask_selection_edges(void)
+{
+	uint8_t sel[3];
+	uint32_t count = 0;
+
+	TEST("mask->selection: PCR0, PCR14, PCR23 map to the right bits");
+	tpm_test_pcr_mask_to_selection(1u << 0, sel, &count);
+	if (sel[0] != 0x01 || sel[1] != 0 || sel[2] != 0) {
+		FAIL("PCR0");
+		return;
+	}
+	tpm_test_pcr_mask_to_selection(1u << 14, sel, &count);
+	if (sel[0] != 0 || sel[1] != 0x40 || sel[2] != 0) {
+		FAIL("PCR14");
+		return;
+	}
+	tpm_test_pcr_mask_to_selection(1u << 23, sel, &count);
+	if (sel[0] != 0 || sel[1] != 0 || sel[2] != 0x80) {
+		FAIL("PCR23");
+		return;
+	}
+}
+
+static void test_mask_selection_ignores_out_of_range(void)
+{
+	uint8_t sel[3];
+	uint32_t count = 0;
+
+	TEST("mask->selection: bits above PCR23 contribute nothing");
+	tpm_test_pcr_mask_to_selection((1u << 24) | (1u << 31), sel, &count);
+	if (sel[0] != 0 || sel[1] != 0 || sel[2] != 0) {
+		FAIL("out-of-range bit leaked into selection");
+		return;
+	}
+}
+
+static void test_mask_selection_null_args(void)
+{
+	uint8_t sel[3];
+	uint32_t count = 0;
+
+	TEST("mask->selection: NULL outputs rejected");
+	if (tpm_test_pcr_mask_to_selection(1u << 0, NULL, &count) != -EINVAL) {
+		FAIL("NULL select");
+		return;
+	}
+	if (tpm_test_pcr_mask_to_selection(1u << 0, sel, NULL) != -EINVAL) {
+		FAIL("NULL count");
+		return;
+	}
+}
+
+static void test_seal_arg_validation(void)
+{
+	uint8_t secret[16] = { 0 };
+	uint8_t big[LOTA_SEAL_MAX_SECRET + 1] = { 0 };
+	uint8_t out[LOTA_SEAL_MAX_BLOB];
+	size_t out_len = 0;
+
+	TEST("seal: NULL ctx and bad lengths rejected before any TPM call");
+	/* NULL context: returns before touching the TPM */
+	if (tpm_seal_secret(NULL, secret, sizeof(secret), 0, out, sizeof(out),
+			    &out_len) != -EINVAL) {
+		FAIL("NULL ctx");
+		return;
+	}
+	/*
+	 * zeroed context has esys_ctx == NULL and initialized == false, so
+	 * the guard rejects it before any Esys call -- safe without a TPM
+	 */
+	struct tpm_context ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	if (tpm_seal_secret(&ctx, secret, sizeof(secret), 0, out, sizeof(out),
+			    &out_len) != -EINVAL) {
+		FAIL("uninit ctx");
+		return;
+	}
+	if (tpm_seal_secret(&ctx, secret, 0, 0, out, sizeof(out), &out_len) !=
+	    -EINVAL) {
+		FAIL("zero len");
+		return;
+	}
+	if (tpm_seal_secret(&ctx, big, sizeof(big), 0, out, sizeof(out),
+			    &out_len) != -EINVAL) {
+		FAIL("oversize secret");
+		return;
+	}
+	if (tpm_seal_secret(&ctx, NULL, 8, 0, out, sizeof(out), &out_len) !=
+	    -EINVAL) {
+		FAIL("NULL secret");
+		return;
+	}
+}
+
+static void test_unseal_arg_validation(void)
+{
+	uint8_t blob[LOTA_SEAL_MAX_BLOB] = { 0 };
+	uint8_t out[LOTA_SEAL_MAX_SECRET];
+	size_t out_len = 0;
+
+	TEST("unseal: NULL ctx and NULL args rejected before any TPM call");
+	if (tpm_unseal_secret(NULL, blob, sizeof(blob), out, sizeof(out),
+			      &out_len) != -EINVAL) {
+		FAIL("NULL ctx");
+		return;
+	}
+	struct tpm_context ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	if (tpm_unseal_secret(&ctx, NULL, 0, out, sizeof(out), &out_len) !=
+	    -EINVAL) {
+		FAIL("NULL blob");
+		return;
+	}
+	if (tpm_unseal_secret(&ctx, blob, sizeof(blob), out, sizeof(out),
+			      NULL) != -EINVAL) {
+		FAIL("NULL out_len");
+		return;
+	}
+}
+
+static void test_policy_fail_maps_clean(void)
+{
+	TEST("PolicyPCR mismatch maps to the dedicated policy-fail code");
+	/*
+	 * PCR-bound unseal in the wrong boot state returns TPM2_RC_POLICY_FAIL.
+	 * It must surface as the dedicated LOTA code, not -EIO.
+	 */
+	if (tpm_test_rc_to_errno(TPM2_RC_POLICY_FAIL) !=
+	    -LOTA_ERR_TPM_POLICY_FAIL) {
+		FAIL("POLICY_FAIL not mapped");
+		return;
+	}
+	if (tpm_test_rc_to_errno(TPM2_RC_PCR_CHANGED) !=
+	    -LOTA_ERR_TPM_POLICY_FAIL) {
+		FAIL("PCR_CHANGED not mapped");
+		return;
+	}
+}
+
+/* the boot-state hint must not follow a framing refusal */
+static void test_boot_state_hint_is_for_a_tpm_that_did_not_say(void)
+{
+	TEST("the boot-state hint is only for a TPM refusal");
+
+	if (!tpm_unseal_boot_state_unknown(-LOTA_ERR_TPM_POLICY_FAIL)) {
+		FAIL("a policy failure does not say which policy");
+		return;
+	}
+	if (tpm_unseal_boot_state_unknown(-EBADMSG)) {
+		FAIL("an envelope tamper is a file, not a boot state");
+		return;
+	}
+	if (tpm_unseal_boot_state_unknown(0)) {
+		FAIL("a successful unseal");
+		return;
+	}
+	if (!tpm_unseal_boot_state_unknown(-EIO)) {
+		FAIL("a TPM that refused without saying why");
+		return;
+	}
+	if (!tpm_unseal_boot_state_unknown(-LOTA_ERR_TPM_LOCKED)) {
+		FAIL("a lockout is still an answer from the chip");
+		return;
+	}
+}
+
+static void test_seal_primary_name_match(void)
+{
+	TPM2B_NAME a = { .size = 4, .name = { 0x00, 0x0b, 0xaa, 0xbb } };
+	TPM2B_NAME b = a;
+
+	TEST("seal primary is used only under the recorded Name");
+	if (!tpm_seal_primary_name_equal(&a, &b)) {
+		FAIL("the same Name");
+		return;
+	}
+	b.name[3] = 0xbc;
+	if (tpm_seal_primary_name_equal(&a, &b)) {
+		FAIL("another object at the handle");
+		return;
+	}
+	b = a;
+	b.size = 3;
+	if (tpm_seal_primary_name_equal(&a, &b)) {
+		FAIL("a Name that is a prefix of the recorded one");
+		return;
+	}
+	a.size = b.size = sizeof(a.name) + 1;
+	if (tpm_seal_primary_name_equal(&a, &b)) {
+		FAIL("a size past the buffer");
+		return;
+	}
 }
 
 int main(void)
 {
-	printf("Running LOTA AIK-auth hardening tests...\n\n");
+	test_begin("seal aik");
 	setup_dir();
 
 	test_default_off_roundtrip();
@@ -555,10 +799,20 @@ int main(void)
 	test_unreadable_record_is_not_a_missing_one();
 	test_recovery_decision();
 	test_leftover_sidecar_is_still_a_record();
+	test_plaintext_save_drops_an_old_sealed_copy();
 	test_state_files_at_an_unknown_version();
 	test_reseal_reprovision_arg_guards();
+	test_mask_selection_default();
+	test_mask_selection_agent_bound();
+	test_mask_selection_edges();
+	test_mask_selection_ignores_out_of_range();
+	test_mask_selection_null_args();
+	test_seal_arg_validation();
+	test_unseal_arg_validation();
+	test_policy_fail_maps_clean();
+	test_boot_state_hint_is_for_a_tpm_that_did_not_say();
+	test_seal_primary_name_match();
 
 	cleanup_dir();
-	printf("\n%d/%d tests passed\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

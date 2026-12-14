@@ -13,9 +13,8 @@
 #include <stdlib.h>
 #include <systemd/sd-journal.h>
 
-/* module state */
 static bool g_use_journal;
-static int g_min_priority = LOG_DEBUG; /* emit everything by default */
+static int g_min_priority = LOG_DEBUG;
 static const char *g_ident = "lota";
 
 static const char *priority_prefix(int priority)
@@ -57,16 +56,6 @@ void journal_set_level(int priority)
 		g_min_priority = priority;
 }
 
-int journal_get_level(void)
-{
-	return g_min_priority;
-}
-
-_Bool journal_use_journal(void)
-{
-	return g_use_journal;
-}
-
 void journal_detached_from_terminal(void)
 {
 	g_use_journal = true;
@@ -78,7 +67,6 @@ void journal_print(const char *file, int line, const char *func, int priority,
 	va_list ap;
 	char buf[1024];
 
-	/* priority filter: lower number = higher severity */
 	if (priority > g_min_priority)
 		return;
 
@@ -92,13 +80,6 @@ void journal_print(const char *file, int line, const char *func, int priority,
 				file, "CODE_LINE=%d", line, "CODE_FUNC=%s",
 				func, NULL);
 	} else {
-		/*
-		 * Fallback: human-readable format on stderr.
-		 *
-		 * Format: "lota-agent[PID] ERR: message\n"
-		 * Timestamps are omitted because the terminal or
-		 * syslog-ng/rsyslog will add them if needed.
-		 */
 		fprintf(stderr, "%s: %s: %s\n", g_ident,
 			priority_prefix(priority), buf);
 	}

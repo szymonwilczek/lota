@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Szymon Wilczek
-//go:build pkcs11
 
-// Integration test for the PKCS#11-backed CA signer.
+// Tests for the PKCS#11-backed CA signer.
 //
-// It needs a live PKCS#11 token (SoftHSM in CI, a real HSM for an operator)
-// and is skipped unless the token is provided through the environment:
+// TestPKCS11SignerIssuesAIK needs a live PKCS#11 token (SoftHSM in CI, a
+// real HSM for an operator) and is skipped unless the token is provided
+// through the environment:
 //
 //	LOTA_TEST_PKCS11_MODULE  path to the PKCS#11 module (.so)
 //	LOTA_TEST_PKCS11_TOKEN   initialised token label
@@ -29,6 +29,8 @@ import (
 	"encoding/pem"
 	"math/big"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -120,7 +122,7 @@ func TestPKCS11SignerIssuesAIK(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse issued AIK cert: %v", err)
 	}
-	caCert, _ := x509.ParseCertificate(issuer.CACertDER())
+	caCert, _ := x509.ParseCertificate(caDER)
 	pool := x509.NewCertPool()
 	pool.AddCert(caCert)
 	if _, err := aikCert.Verify(x509.VerifyOptions{
@@ -151,4 +153,60 @@ func mustThrowawayRootPEM(t *testing.T) []byte {
 		t.Fatalf("throwaway root cert: %v", err)
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func TestPickKeyPairNamesOneKey(t *testing.T) {
+	c := pkcs11KeyConfig{token: "lota-ca", label: "ca-key"}
+
+	got, err := pickKeyPair([]string{"only"}, c)
+	if err != nil || got != "only" {
+		t.Fatalf("one pair: got %q, %v", got, err)
+	}
+
+	_, err = pickKeyPair([]string(nil), c)
+	want := `no key pair on token "lota-ca" matches label "ca-key"`
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("no pair: %v", err)
+	}
+
+	_, err = pickKeyPair([]string{"a", "b"}, c)
+	if err == nil || !strings.Contains(err.Error(), "2 key pairs") ||
+		!strings.Contains(err.Error(), "-ca-key-pkcs11-id") ||
+		!strings.Contains(err.Error(), "give each its own id") {
+		t.Fatalf("two pairs: %v", err)
+	}
+
+	_, err = pickKeyPair([]string{"a", "b"},
+		pkcs11KeyConfig{token: "lota-ca", id: "01"})
+	if err == nil ||
+		!strings.Contains(err.Error(), "-ca-key-pkcs11-label") ||
+		!strings.Contains(err.Error(), "give each its own id") {
+		t.Fatalf("two pairs by id: %v", err)
+	}
+
+	_, err = pickKeyPair([]string{"a", "b"},
+		pkcs11KeyConfig{token: "lota-ca", label: "ca-key", id: "01"})
+	if err == nil || strings.Contains(err.Error(), "select one with") ||
+		!strings.Contains(err.Error(), "give each its own id") {
+		t.Fatalf("two pairs by label and id: %v", err)
+	}
+}
+
+// Every build of the CA opens the module a token key names.
+func TestPKCS11SignerOpensTheNamedModule(t *testing.T) {
+	module := filepath.Join(t.TempDir(), "absent-pkcs11-module.so")
+
+	_, _, err := newPKCS11Signer(pkcs11KeyConfig{
+		module: module,
+		token:  "lota-ca",
+		label:  "lota-ca-key",
+		pin:    "1234",
+	})
+	if err == nil {
+		t.Fatal("a missing PKCS#11 module opened")
+	}
+	if !strings.Contains(err.Error(), "pkcs11: open token") ||
+		!strings.Contains(err.Error(), module) {
+		t.Fatalf("the signer did not try the named module: %v", err)
+	}
 }

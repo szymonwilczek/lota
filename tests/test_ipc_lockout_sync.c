@@ -16,6 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "test.h"
 #include "../include/lota_ipc.h"
 #include "../src/agent/agent.h"
 #include "../src/agent/bpf_loader.h"
@@ -25,6 +26,7 @@
 #include "../src/agent/profile.h"
 #include "../src/agent/runtime_image_measure.h"
 #include "../src/agent/tpm.h"
+#include "../src/agent/boot_evidence.h"
 
 struct agent_globals g_agent;
 
@@ -66,6 +68,17 @@ int tpm_bind_profile(struct tpm_context *ctx, const struct profile_paths *paths)
 	return -ENOTSUP;
 }
 
+int boot_evidence_collect(struct tpm_context *tpm, uint32_t pcr_mask,
+			  uint8_t *out, size_t out_size, size_t *out_len)
+{
+	(void)tpm;
+	(void)pcr_mask;
+	(void)out;
+	(void)out_size;
+	(void)out_len;
+	return -ENOTSUP;
+}
+
 /* no TPM: the census refuses, so the bind goes ahead */
 int tpm_aik_slot_census(struct tpm_context *ctx, const char *base_dir,
 			struct profile_aik_slots *out)
@@ -98,6 +111,91 @@ int bpf_loader_unprotect_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
 	return -ENOTSUP;
 }
 
+int bpf_loader_born_protected(struct bpf_loader_ctx *ctx, uint32_t pid,
+			      uint64_t start_ticks)
+{
+	(void)ctx;
+	(void)pid;
+	(void)start_ticks;
+	return 0;
+}
+
+int bpf_loader_get_refusal(struct bpf_loader_ctx *ctx, int pidfd,
+			   uint64_t *at_ns, char *object, size_t len)
+{
+	(void)ctx;
+	(void)pidfd;
+	(void)at_ns;
+	(void)object;
+	(void)len;
+	return -ENOENT;
+}
+
+int bpf_loader_task_instance(struct bpf_loader_ctx *ctx, int pidfd,
+			     uint32_t pid, uint32_t *root_tgid,
+			     uint64_t *root_start_ticks)
+{
+	(void)ctx;
+	(void)pidfd;
+	(void)pid;
+	(void)root_tgid;
+	(void)root_start_ticks;
+	return 0;
+}
+
+int bpf_loader_instance_stopped_ms(struct bpf_loader_ctx *ctx, uint32_t pid,
+				   uint64_t *ms)
+{
+	(void)ctx;
+	(void)pid;
+	*ms = 0;
+	return 0;
+}
+
+int bpf_loader_adopt_instance_member(struct bpf_loader_ctx *ctx, uint32_t pid,
+				     struct bpf_instance_member *member)
+{
+	(void)ctx;
+	(void)pid;
+	(void)member;
+	return 0;
+}
+
+int bpf_loader_exec_history(struct bpf_loader_ctx *ctx,
+			    int (*alive)(uint32_t tgid, uint64_t start_ticks),
+			    struct lota_exec_history_key **keys,
+			    struct lota_exec_history_val **vals, size_t *n)
+{
+	(void)ctx;
+	(void)alive;
+	*keys = NULL;
+	*vals = NULL;
+	*n = 0;
+	return -ENOENT;
+}
+
+int bpf_loader_instance_actors(struct bpf_loader_ctx *ctx,
+			       int (*alive)(uint32_t tgid,
+					    uint64_t start_ticks),
+			       struct lota_instance_actor_key **keys,
+			       struct lota_instance_actor_val **vals, size_t *n)
+{
+	(void)ctx;
+	(void)alive;
+	*keys = NULL;
+	*vals = NULL;
+	*n = 0;
+	return -ENOENT;
+}
+
+int bpf_loader_get_extended_stats(struct bpf_loader_ctx *ctx,
+				  struct bpf_extended_stats *stats)
+{
+	(void)ctx;
+	memset(stats, 0, sizeof(*stats));
+	return 0;
+}
+
 int dbus_get_fd(struct dbus_context *ctx)
 {
 	(void)ctx;
@@ -111,10 +209,9 @@ int dbus_process(struct dbus_context *ctx, uint64_t timeout_us)
 	return 0;
 }
 
-void dbus_emit_status_changed(struct dbus_context *ctx, uint32_t flags)
+void dbus_emit_status_changed(struct dbus_context *ctx)
 {
 	(void)ctx;
-	(void)flags;
 }
 
 void dbus_emit_attestation_result(struct dbus_context *ctx, bool success)
@@ -129,11 +226,6 @@ void dbus_emit_mode_changed(struct dbus_context *ctx, uint8_t mode)
 	(void)mode;
 }
 
-void dbus_emit_rotation_changed(struct dbus_context *ctx)
-{
-	(void)ctx;
-}
-
 /* No enrollment on disk, which is the state a first session finds */
 int enroll_state_load_path(const char *path, struct enroll_state *out)
 {
@@ -142,16 +234,31 @@ int enroll_state_load_path(const char *path, struct enroll_state *out)
 	return -ENOENT;
 }
 
-int lota_runtime_measure_pid(pid_t pid,
-			     uint8_t out_digest[LOTA_RUNTIME_IMAGE_DIGEST_SIZE],
-			     struct lota_runtime_measure_coverage *cov,
-			     struct lota_runtime_measure_failure *fail)
+int lota_runtime_measure_pid_objects(
+	pid_t pid, uint8_t out_digest[LOTA_RUNTIME_IMAGE_DIGEST_SIZE],
+	struct lota_runtime_measure_coverage *cov,
+	struct lota_runtime_measure_failure *fail,
+	struct lota_rt_object_record *objs, size_t *n_objs)
 {
 	(void)pid;
 	(void)out_digest;
 	(void)cov;
 	(void)fail;
+	(void)objs;
+	if (n_objs)
+		*n_objs = 0;
 	return -ENOTSUP;
+}
+
+void lota_rt_measure_round_begin(void)
+{
+}
+
+int lota_rt_measure_round_end(size_t *released)
+{
+	if (released)
+		*released = 0;
+	return 0;
 }
 
 int lota_runtime_coverage_pid(pid_t pid,
@@ -171,26 +278,6 @@ void lota_rt_failure_reason(const struct lota_runtime_measure_failure *fail,
 		buf[0] = '\0';
 }
 
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-62s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
-
 /* The publisher whose verdict makes the host attested in these tests */
 static const char *const test_profile_hex = "aabbccddeeff0011"
 					    "2233445566778899"
@@ -202,6 +289,8 @@ static char test_socket[108];
 /* The loop's tallies, as its sync header carries them */
 static uint32_t rounds_completed;
 static uint32_t rounds_failed;
+/* the next sync reports the publisher as being enrolled again */
+static bool sync_reenrolling;
 
 static int listener_open(void)
 {
@@ -346,6 +435,7 @@ static int sync_round(struct ipc_context *ctx, int fd, uint32_t host_flags,
 	}
 	verdict.attested = attested ? 1 : 0;
 	verdict.valid_until = attested ? (uint64_t)time(NULL) + 3600 : 0;
+	verdict.reenrolling = sync_reenrolling ? 1 : 0;
 
 	memcpy(buf, &sync, sizeof(sync));
 	memcpy(buf + sizeof(sync), &verdict, sizeof(verdict));
@@ -399,7 +489,6 @@ test_the_published_word_carries_the_loops_lockout(struct ipc_context *ctx,
 		FAIL("the daemon publishes a word with the lockout bit clear");
 		return;
 	}
-	PASS();
 }
 
 /* not NOT_ATTESTED: a lapsed verdict on a healthy host answers that too */
@@ -423,7 +512,6 @@ test_a_title_is_refused_with_the_lockout_code(struct ipc_context *ctx)
 		FAIL("the refusal does not name the lockout");
 		return;
 	}
-	PASS();
 }
 
 /* a lockout fails rounds, so the verdict lapses: still name the lockout */
@@ -452,7 +540,6 @@ test_a_lapsed_verdict_does_not_hide_the_lockout(struct ipc_context *ctx,
 		FAIL("the refusal does not name the lockout");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -501,7 +588,6 @@ test_a_stale_latch_does_not_outlive_the_lockout(struct ipc_context *ctx,
 		FAIL("a recovered host is refused until it is restarted");
 		goto out;
 	}
-	PASS();
 out:
 	ctx->tpm = NULL;
 	daemon_latch = false;
@@ -533,7 +619,42 @@ static void test_a_cleared_lockout_clears_the_word(struct ipc_context *ctx,
 		FAIL("a recovered host is still refused for a lockout");
 		return;
 	}
-	PASS();
+}
+
+/* A title is told the host enrolls again, not only that it is not attested */
+static void test_a_reenrollment_reaches_the_word(struct ipc_context *ctx,
+						 int loop_fd)
+{
+	uint32_t result = 0;
+
+	TEST("the loop's re-enrollment reaches the status word and clears");
+
+	sync_reenrolling = true;
+	if (sync_round(ctx, loop_fd, 0, false) < 0) {
+		FAIL("sync refused");
+		goto out;
+	}
+	if (!(ctx->status_flags & LOTA_STATUS_REENROLLING) ||
+	    (ctx->status_flags & LOTA_STATUS_ATTESTED)) {
+		FAIL("a host enrolling again is not reported as such");
+		goto out;
+	}
+	if (token_result(ctx, &result) < 0 || result == LOTA_IPC_OK) {
+		FAIL("a host enrolling again is handed a token");
+		goto out;
+	}
+
+	sync_reenrolling = false;
+	if (sync_round(ctx, loop_fd, 0, true) < 0) {
+		FAIL("sync refused");
+		goto out;
+	}
+	if (ctx->status_flags & LOTA_STATUS_REENROLLING) {
+		FAIL("the bit outlived the re-enrollment");
+		goto out;
+	}
+out:
+	sync_reenrolling = false;
 }
 
 int main(void)
@@ -542,17 +663,17 @@ int main(void)
 	struct attest_target *profiles;
 	int listen_fd, loop_fd;
 
-	printf("=== TPM lockout across the agent's two units ===\n\n");
+	test_begin("ipc lockout sync");
 
 	listen_fd = listener_open();
 	if (listen_fd < 0) {
-		printf("SKIP: cannot create a Unix socket in /tmp (%s)\n",
-		       strerror(-listen_fd));
+		SKIP("cannot create a Unix socket in /tmp (%s)",
+		     strerror(-listen_fd));
 		return 0;
 	}
 
 	if (ipc_init_activated(&ctx, listen_fd) < 0) {
-		printf("SKIP: ipc_init_activated failed\n");
+		SKIP("ipc_init_activated failed");
 		close(listen_fd);
 		unlink(test_socket);
 		return 0;
@@ -560,7 +681,7 @@ int main(void)
 
 	profiles = calloc(1, sizeof(*profiles));
 	if (!profiles) {
-		printf("FAIL: out of memory\n");
+		FAIL("out of memory");
 		ipc_cleanup(&ctx);
 		unlink(test_socket);
 		return 1;
@@ -573,7 +694,7 @@ int main(void)
 
 	loop_fd = client_open();
 	if (loop_fd < 0) {
-		printf("SKIP: cannot connect to the test socket\n");
+		SKIP("cannot connect to the test socket");
 		ipc_cleanup(&ctx);
 		free(profiles);
 		unlink(test_socket);
@@ -585,12 +706,12 @@ int main(void)
 	test_a_lapsed_verdict_does_not_hide_the_lockout(&ctx, loop_fd);
 	test_a_cleared_lockout_clears_the_word(&ctx, loop_fd);
 	test_a_stale_latch_does_not_outlive_the_lockout(&ctx, loop_fd);
+	test_a_reenrollment_reaches_the_word(&ctx, loop_fd);
 
 	close(loop_fd);
 	ipc_cleanup(&ctx);
 	free(profiles);
 	unlink(test_socket);
 
-	printf("\n=== %d/%d passed ===\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

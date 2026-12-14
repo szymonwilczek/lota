@@ -5,17 +5,20 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/stat.h>
 
 #include "../../include/lota.h"
 #include "../../include/lota_ipc.h"
 #include "agent.h"
 #include "attest.h"
+#include "bench.h"
 #include "config.h"
 #include "container_watch.h"
 #include "daemon.h"
@@ -25,15 +28,9 @@
 #include "sdnotify.h"
 #include "steam_runtime.h"
 
-#ifndef EAUTH
-#define EAUTH 80
-#endif
-
 const char *mode_to_string(int mode)
 {
 	switch (mode) {
-	case LOTA_MODE_MAINTENANCE:
-		return "MAINTENANCE";
 	case LOTA_MODE_MONITOR:
 		return "MONITOR";
 	case LOTA_MODE_ENFORCE:
@@ -49,8 +46,6 @@ int parse_mode(const char *mode_str)
 		return LOTA_MODE_MONITOR;
 	if (strcmp(mode_str, "enforce") == 0)
 		return LOTA_MODE_ENFORCE;
-	if (strcmp(mode_str, "maintenance") == 0)
-		return LOTA_MODE_MAINTENANCE;
 	return -1;
 }
 
@@ -64,10 +59,11 @@ void print_usage(const char *prog, const char *default_bpf_path,
 	printf("                    (default: %s)\n", LOTA_CONFIG_DEFAULT_PATH);
 	printf("  --dump-config     Print loaded configuration and exit\n");
 	printf("  --test-tpm        Report on TPM operations and exit.\n"
-	       "                    Creates no persistent key: the quote is\n"
+	       "                    Creates or replaces no key: the quote is\n"
 	       "                    skipped when the attestation handle is\n"
 	       "                    free, since a key made here would\n"
-	       "                    outlive the command\n");
+	       "                    outlive the command. Checks PCR 14\n"
+	       "                    without extending it\n");
 	printf("  --test-iommu      Test IOMMU verification and exit\n");
 	printf("  --seal            Seal a secret read from stdin to the PCR "
 	       "state;\n");
@@ -82,12 +78,12 @@ void print_usage(const char *prog, const char *default_bpf_path,
 	printf("                    to stdout and exit (fails closed if the "
 	       "boot\n");
 	printf("                    state differs from seal time)\n");
-	printf("  --seal-pcrs MASK  PCR bitmask for --seal; default is 0xFF, "
+	printf("  --seal-pcrs MASK  PCR bitmask for --seal; default is 0x83, "
 	       "the\n");
-	printf("                    platform set, PCRs 0-7. PCR 14 is not in "
-	       "it:\n");
-	printf("                    it is the agent's own boot commitment, so "
-	       "0x40FF\n");
+	printf("                    platform set, PCRs 0, 1 and 7. PCR 14 is "
+	       "not in\n");
+	printf("                    it: it is the agent's own boot commitment, "
+	       "so 0x4083\n");
 	printf("                    additionally binds the secret to this "
 	       "agent\n");
 	printf("                    binary and every upgrade then destroys "
@@ -98,17 +94,24 @@ void print_usage(const char *prog, const char *default_bpf_path,
 	       "re-enrolling)\n");
 	printf("  --reprovision-aik Rotate + re-seal the AIK auth after a "
 	       "boot-state\n");
-	printf("                    change (strict recovery); then re-enroll\n");
+	printf("                    change (strict recovery); names a "
+	       "--reenroll only\n");
+	printf("                    for a key that moved\n");
 	printf("  --seal-persist-primary\n");
 	printf("                    Persist the seal storage primary at a handle "
 	       "so\n");
 	printf("                    seal/unseal skip per-op CreatePrimary (needs "
 	       "\n");
-	printf("                    seal_persistent_primary=true in lota.conf)\n");
+	printf("                    seal_persistent_primary=true in lota.conf);"
+	       "\n");
+	printf("                    refuses a handle that holds another "
+	       "object\n");
 	printf("  --seal-evict-primary\n");
 	printf("                    Remove the persistent seal storage primary "
 	       "(sealed\n");
-	printf("                    blobs stay valid)\n");
+	printf("                    blobs stay valid); refuses a handle that "
+	       "holds\n");
+	printf("                    another object\n");
 	printf("  --test-ipc        Run IPC server with simulated attested "
 	       "state\n");
 	printf("                    (no TPM: status, D-Bus and profile "
@@ -121,6 +124,11 @@ void print_usage(const char *prog, const char *default_bpf_path,
 	       "testing)\n");
 	printf("  --shutdown        Request graceful shutdown via "
 	       "authenticated IPC\n");
+	printf("  --status          Print the running agent's mode, flags "
+	       "and\n"
+	       "                    attestation counts, as any caller of "
+	       "the\n"
+	       "                    socket sees them, and exit\n");
 	printf("  --terminate-protected PID\n");
 	printf("                    End a process that asked to be protected, "
 	       "which\n");
@@ -144,9 +152,14 @@ void print_usage(const char *prog, const char *default_bpf_path,
 	printf("  --enroll          Enroll the AIK with the attestation CA via\n");
 	printf("                    credential activation and store the issued\n");
 	printf("                    certificate, then exit\n");
-	printf("  --reenroll        Re-enroll using the endpoint saved by the\n");
-	printf("                    last --enroll against the same --ca-cert,\n");
-	printf("                    then exit\n");
+	printf("  --reenroll        Re-enroll each publisher whose\n");
+	printf("                    certificate does not name the key at\n");
+	printf("                    its handle, with the endpoint and\n");
+	printf("                    anchor its --enroll recorded, then exit\n");
+	printf("  --publisher ID    With --reenroll: that publisher only.\n");
+	printf("                    --ca-server, --ca-port and --ca-cert\n");
+	printf("                    then override the recorded endpoint\n");
+	printf("                    and anchor, for ones moved since\n");
 	printf("  --ca-server HOST  Attestation CA address (required by "
 	       "--enroll)\n");
 	printf("  --ca-port PORT    Attestation CA port (default: %d)\n",
@@ -170,24 +183,36 @@ void print_usage(const char *prog, const char *default_bpf_path,
 	printf("                    Label for --add-publisher (default: a "
 	       "prefix of\n");
 	printf("                    the publisher identity)\n");
+	printf("  --reporting MODE  For --add-publisher: session (default) "
+	       "reports\n");
+	printf("                    only while one of their titles runs, "
+	       "continuous\n");
+	printf("                    always, as an operator-owned fleet "
+	       "wants\n");
 	printf("  --allow-publisher HEX\n");
 	printf("                    Record that this machine may answer to "
 	       "one\n");
 	printf("                    publisher, named by the SHA-256 of their "
 	       "CA\n");
-	printf("                    trust anchor's public key. Nothing "
+	printf("                    trust anchor's public key. The agent "
 	       "enrolls\n");
-	printf("                    with a publisher before this\n");
+	printf("                    with no publisher on its own before "
+	       "this;\n");
+	printf("                    --enroll records it too\n");
 	printf("  --list-publishers Show every publisher this machine "
 	       "answers to,\n");
 	printf("                    what it stores for each and when it was "
 	       "agreed to\n");
 	printf("  --forget-publisher HEX\n");
-	printf("                    Destroy that publisher's attestation key "
+	printf("                    Evict that publisher's attestation key "
 	       "and\n");
 	printf("                    everything stored for them. They can ask "
 	       "again\n");
-	printf("                    and would need consent and a new key\n");
+	printf("                    and would need consent and enrollment; "
+	       "the same\n");
+	printf("                    key comes back until the TPM owner "
+	       "hierarchy is\n");
+	printf("                    cleared\n");
 	printf("  --enroll-token-file PATH\n");
 	printf("                    File holding a per-tenant enrollment "
 	       "token to\n");
@@ -198,22 +223,25 @@ void print_usage(const char *prog, const char *default_bpf_path,
 	printf("                    certificate renewal)\n");
 	printf("  --attest-interval SECS\n");
 	printf("                    Continuous attestation interval in seconds\n");
-	printf("                    (default: 0=one-shot, else %d-%d; above "
-	       "%d\n",
-	       MIN_ATTEST_INTERVAL, MAX_ATTEST_INTERVAL, MAX_ATTEST_INTERVAL);
-	printf("                    the minted tokens outlive every relying "
-	       "party's\n");
-	printf("                    freshness window)\n");
+	printf("                    (%d-%d; default 0: one-shot with --server "
+	       "or the\n",
+	       MIN_ATTEST_INTERVAL, MAX_ATTEST_INTERVAL);
+	printf("                    file's server key, %d s with publishers or "
+	       "none\n",
+	       DEFAULT_ATTEST_INTERVAL);
+	printf("                    named; above %d the minted tokens outlive "
+	       "every\n",
+	       MAX_ATTEST_INTERVAL);
+	printf("                    relying party's freshness window)\n");
 	printf("  --server HOST     Verifier server address (default: "
-	       "localhost)\n");
+	       "none)\n");
 	printf("  --port PORT       Verifier server port (default: %d)\n",
 	       default_verifier_port);
 	printf("  --ca-cert PATH    CA trust anchor, PEM or DER. Verifies the\n");
 	printf("                    TLS peer (default: system CA store) and\n");
 	printf("                    names the publisher profile the AIK\n");
 	printf("                    certificate and enrollment record live\n");
-	printf("                    in, so --enroll and --reenroll require "
-	       "it\n");
+	printf("                    in, so --enroll requires it\n");
 	printf("  --no-verify-tls   Disable TLS certificate verification "
 	       "(INSECURE)\n");
 	printf("                    Only for development/testing!\n");
@@ -226,34 +254,28 @@ void print_usage(const char *prog, const char *default_bpf_path,
 	printf("  --bpf PATH        Path to BPF object file\n");
 	printf("                    (default: %s)\n", default_bpf_path);
 	printf("  --mode MODE       Set enforcement mode:\n");
-	printf("                      enforce     - block unauthorized modules "
+	printf("                      enforce - refuse what policy refuses "
 	       "(default)\n");
-	printf("                      monitor     - log events only\n");
-	printf("                      maintenance - allow all, minimal logging\n");
+	printf("                      monitor - log what policy would refuse\n");
+	printf("                    The mode switches policy only; the agent\n");
+	printf("                    and protected processes are guarded in both.\n");
 	printf("                    A CLI --mode that weakens the configured\n");
 	printf("                    'enforce' mode requires:\n");
 	printf("                      --insecure-allow-mode-downgrade\n");
-	printf("                    An enforce agent refuses every signal that\n");
-	printf("                    could end it, including from root, so\n");
+	printf("                    In every mode the agent refuses every signal\n");
+	printf("                    that could end it, including from root, so\n");
 	printf("                    --shutdown is the way to stop one -- and it\n");
 	printf("                    spends the PCR 14 boot commitment, which\n");
 	printf("                    means a reboot before the host attests\n");
-	printf("                    again. In monitor and maintenance the agent\n");
-	printf("                    reports the signal and takes it -- but a\n");
-	printf("                    delivered SIGTERM is the same clean stop as\n");
-	printf("                    --shutdown and spends PCR 14 too, while\n");
-	printf("                    SIGKILL leaves it and another agent may\n");
-	printf("                    start in the same boot.\n");
+	printf("                    again.\n");
 	printf("  --insecure-allow-mode-downgrade\n");
 	printf("                    Acknowledge that --mode weakens cfg.mode\n"
-	       "                    'enforce' to monitor/maintenance.\n");
+	       "                    'enforce' to monitor.\n");
 	printf("  --insecure-allow-mutable-rootfs\n");
-	printf("                    Skip the agent-binary immutability check\n"
-	       "                    at startup. Use only where the rootfs can\n"
-	       "                    offer neither fs-verity nor a signed\n"
-	       "                    security.ima xattr; the\n"
-	       "                    dirty-shutdown (panic/power-loss/SIGKILL)\n"
-	       "                    coverage gap stays open on that host.\n");
+	printf("                    Start with a warning when /dev/tpm[rm]0\n"
+	       "                    lacks the lota_tpm_device_t SELinux\n"
+	       "                    label; another root domain can then\n"
+	       "                    hold the TPM resource manager.\n");
 	/* accepted in any mode, applied in enforce only */
 	printf("  --strict-mmap     Block mmap(PROT_EXEC) of untrusted "
 	       "libraries\n");
@@ -274,16 +296,19 @@ void print_usage(const char *prog, const char *default_bpf_path,
 	       "--allow-verity)\n");
 	printf("  --block-anon-exec Block anonymous executable mappings\n");
 	printf("                    (no effect unless --mode enforce)\n");
+	printf("  --bench           Write the agent's cost to " LOTA_BENCH_PATH
+	       "\n");
+	printf("                    each second. Changes no policy; the status "
+	       "word\n");
+	printf("                    and the attestation report carry it\n");
 	printf("  --protect-pid PID Seed this daemon's protected set with PID "
 	       "(ptrace\n");
-	printf("                    blocked). A startup option, not a request "
-	       "to a\n");
-	printf("                    daemon that is already running: on a host "
-	       "with\n");
-	printf("                    one up it does nothing. The process has to "
-	       "be\n");
-	printf("                    running when the agent starts, and a pid "
-	       "that\n");
+	printf("                    blocked). Read only at startup: on a host "
+	       "where the\n");
+	printf("                    agent already runs it does nothing. The "
+	       "process has\n");
+	printf("                    to be running when the agent starts, and a "
+	       "pid that\n");
 	printf("                    names none is refused before the boot "
 	       "commitment\n");
 	printf("                    is spent. A process protects itself "
@@ -296,25 +321,22 @@ void print_usage(const char *prog, const char *default_bpf_path,
 	       "systemd)\n");
 	printf("  --pid-file PATH   PID file location\n");
 	printf("                    (default: %s)\n", DAEMON_DEFAULT_PID_FILE);
-	printf("  --aik-ttl SECS    AIK key lifetime in seconds before "
-	       "rotation\n");
-	printf("                    (default: 30 days, min: %d)\n",
-	       MIN_AIK_TTL);
 	printf("\nPolicy signing:\n");
 	printf("  --gen-signing-key PREFIX\n");
 	printf("                    Generate Ed25519 keypair: PREFIX.key + "
 	       "PREFIX.pub\n");
 	printf("  --sign-policy FILE --signing-key KEY\n");
 	printf("                    Sign policy YAML, write detached FILE.sig\n");
-	printf("  --verify-policy FILE --policy-pubkey PUB\n");
+	printf("  --verify-policy FILE [--policy-pubkey PUB]\n");
 	printf("                    Verify detached Ed25519 signature on FILE\n");
+	printf("                    Without --policy-pubkey: %s, then\n",
+	       LOTA_POLICY_PUBKEY_OVERRIDE);
+	printf("                    %s\n", LOTA_ENFORCEMENT_PUBKEY_PATH);
 	printf("  --signing-key PATH   Ed25519 private key (PEM) for signing\n");
 	printf("  --policy-pubkey PATH Ed25519 public key (PEM) for "
 	       "verification\n");
 	printf("                    Reused for BOTH policy YAML signatures and\n");
 	printf("                    BPF object signatures (.bpf.o.sig).\n");
-	printf("                    Use a separate option/config if you want\n");
-	printf("                    distinct keypairs for policy vs BPF.\n");
 	printf("\n");
 	printf("  --help            Show this help\n");
 }
@@ -335,6 +357,16 @@ int handle_policy_ops(const struct policy_ops_args *args)
 			 args->gen_signing_key_prefix);
 
 		ret = policy_sign_generate_keypair(priv_path, pub_path);
+		if (ret == -EEXIST) {
+			struct stat st;
+
+			fprintf(stderr,
+				"Failed to generate keypair: %s already "
+				"exists\n",
+				lstat(priv_path, &st) == 0 ? priv_path :
+							     pub_path);
+			return 1;
+		}
 		if (ret < 0) {
 			fprintf(stderr, "Failed to generate keypair: %s\n",
 				strerror(-ret));
@@ -377,7 +409,10 @@ int handle_policy_ops(const struct policy_ops_args *args)
 
 		if (!args->policy_pubkey_path) {
 			fprintf(stderr,
-				"--verify-policy requires --policy-pubkey\n");
+				"--verify-policy needs --policy-pubkey, or a "
+				"readable %s or %s\n",
+				LOTA_POLICY_PUBKEY_OVERRIDE,
+				LOTA_ENFORCEMENT_PUBKEY_PATH);
 			return 1;
 		}
 
@@ -390,7 +425,7 @@ int handle_policy_ops(const struct policy_ops_args *args)
 			printf("Signature valid: %s\n",
 			       args->verify_policy_file);
 			return 0;
-		} else if (ret == -EAUTH) {
+		} else if (ret == -EKEYREJECTED) {
 			fprintf(stderr, "Signature INVALID: %s\n",
 				args->verify_policy_file);
 			return 1;
@@ -415,12 +450,7 @@ void setup_dbus(struct ipc_context *ctx)
 		lota_warn("D-Bus unavailable, using socket IPC only");
 }
 
-/*
- * IPC_MAX_EXTRA_LISTENERS is the only hard cap on per-UID listener
- * slots; LOTA_CONFIG_MAX_CONTAINER_LISTENERS mirrors that constant so
- * config_load() can reject overflow before ever reach this code path.
- * Asserted to keep the two definitions wired together.
- */
+/* config_load() refuses more UIDs than the IPC layer has slots for. */
 _Static_assert(LOTA_CONFIG_MAX_CONTAINER_LISTENERS <= IPC_MAX_EXTRA_LISTENERS,
 	       "container listener cap exceeds ipc extra-listener slots");
 
@@ -444,6 +474,33 @@ static int container_socket_paths(uint32_t uid, char *dir, size_t dirsz,
 	return 0;
 }
 
+/* group every container socket directory is handed to; set before any bind */
+static gid_t container_dir_gid = (gid_t)-1;
+
+/*
+ * Only the daemon, as root, hands the directory to the group.
+ * An unprivileged agent has nothing to give and leaves it alone.
+ * A missing group is said once here, not at every login.
+ */
+static int resolve_container_dir_gid(void)
+{
+	struct group *grp;
+
+	container_dir_gid = (gid_t)-1;
+	if (geteuid() != 0)
+		return 0;
+
+	grp = getgrnam(STEAM_RT_SOCKET_GROUP);
+	if (!grp) {
+		lota_err(
+			"No '%s' group, so a container socket directory would be root-only and no title could reach the socket in it; no container socket will be served",
+			STEAM_RT_SOCKET_GROUP);
+		return -ENOENT;
+	}
+	container_dir_gid = grp->gr_gid;
+	return 0;
+}
+
 static int add_listener_for_uid(uint32_t uid, void *user)
 {
 	struct ipc_context *ctx = user;
@@ -455,30 +512,28 @@ static int add_listener_for_uid(uint32_t uid, void *user)
 	if (ret < 0)
 		return ret;
 
-	ret = steam_runtime_ensure_socket_dir(dir);
+	ret = steam_runtime_ensure_socket_dir(dir, container_dir_gid);
 	if (ret < 0) {
 		/* no login yet, or logind still mounting: the watch retries */
 		if (!container_watch_bind_pending(ret))
-			fprintf(stderr,
-				"Warning: cannot create container socket dir %s: %s\n",
-				dir, strerror(-ret));
+			lota_err(
+				"Cannot prepare the container socket dir %s (%s), so no title of uid %u can reach a socket in it",
+				dir, strerror(-ret), uid);
 		return ret;
 	}
 
 	ret = ipc_add_listener(ctx, path);
 	if (ret == -EADDRINUSE) {
-		/*
-		 * Another agent is serving uid's titles there.
-		 * Say which process kept the socket.
-		 */
 		fprintf(stderr,
 			"Warning: %s is already served by another agent, so uid %u keeps that listener and this server has none\n",
 			path, uid);
 		return ret;
 	}
 	if (ret < 0) {
-		fprintf(stderr, "Warning: container listener %s: %s\n", path,
-			strerror(-ret));
+		if (!container_watch_bind_pending(ret))
+			lota_err(
+				"Cannot serve the container socket %s (%s), so no title of uid %u can reach the agent through it",
+				path, strerror(-ret), uid);
 		return ret;
 	}
 
@@ -487,8 +542,8 @@ static int add_listener_for_uid(uint32_t uid, void *user)
 }
 
 /*
- * The socket file goes with the runtime directory logind removed,
- * so this releases the slot rather than the file.
+ * The socket file goes with the runtime directory logind removed, or under
+ * a mount over it, so this releases only the slot.
  */
 static void drop_listener_for_uid(uint32_t uid, void *user)
 {
@@ -501,9 +556,7 @@ static void drop_listener_for_uid(uint32_t uid, void *user)
 		return;
 
 	if (ipc_remove_listener(ctx, path) == 0)
-		lota_info(
-			"Container listener for uid %u released, session over",
-			uid);
+		lota_info("Container listener for uid %u released", uid);
 }
 
 void setup_container_listener(struct ipc_context *ctx,
@@ -540,6 +593,9 @@ void setup_container_listener(struct ipc_context *ctx,
 			.user = ctx,
 		};
 
+		if (resolve_container_dir_gid() < 0)
+			return;
+
 		/*
 		 * The listener a Proton title connects to belongs to a login,
 		 * and no one has logged in yet when the daemon starts.
@@ -561,14 +617,12 @@ void setup_container_listener(struct ipc_context *ctx,
 	}
 
 	/*
-	 * Reached only for a runtime directory that names no login:
-	 * a container's own, or a path an operator chose.
-	 * There is nothing to watch for, so this binds once
-	 * and says so if it cannot.
+	 * A runtime directory outside /run/user/<uid> names no login to watch
+	 * for, so this binds once.
 	 */
 	ret = steam_runtime_container_socket_dir(dir, sizeof(dir));
 	if (ret < 0)
-		return; /* XDG_RUNTIME_DIR not set, nothing to do */
+		return;
 
 	ret = steam_runtime_container_socket_path(path, sizeof(path));
 	if (ret < 0)
@@ -577,7 +631,10 @@ void setup_container_listener(struct ipc_context *ctx,
 	if (strcmp(path, LOTA_IPC_SOCKET_PATH) == 0)
 		return;
 
-	ret = steam_runtime_ensure_socket_dir(dir);
+	if (resolve_container_dir_gid() < 0)
+		return;
+
+	ret = steam_runtime_ensure_socket_dir(dir, container_dir_gid);
 	if (ret < 0) {
 		lota_err(
 			"Cannot create the container socket dir %s (%s), and this runtime directory names no login to wait for, so no container socket will appear until the agent is started again with the directory in place. A host whose runtime directory is %s/<uid> gets one when its user logs in; name the uid with container_listener_uid to have that watched explicitly",
@@ -587,12 +644,12 @@ void setup_container_listener(struct ipc_context *ctx,
 
 	ret = ipc_add_listener(ctx, path);
 	if (ret < 0) {
-		fprintf(stderr, "Warning: container listener %s: %s\n", path,
-			strerror(-ret));
+		lota_err(
+			"Cannot serve the container socket %s (%s), so no title can reach the agent through it",
+			path, strerror(-ret));
 		return;
 	}
 
-	/* log detected Steam Runtime environment */
 	ret = steam_runtime_detect(&rt_info);
 	if (ret == 0 && (rt_info.env_flags & STEAM_ENV_STEAM_ACTIVE))
 		steam_runtime_log_info(&rt_info);
@@ -621,7 +678,7 @@ int ipc_init_or_activate(struct ipc_context *ctx)
 	return ipc_init(ctx);
 }
 
-int self_measure(struct tpm_context *ctx)
+static int boot_commitment(struct tpm_context *ctx, bool write)
 {
 	uint8_t self_hash[LOTA_HASH_SIZE];
 	int fd;
@@ -640,21 +697,14 @@ int self_measure(struct tpm_context *ctx)
 		return ret;
 
 	/*
-	 * Bind PCR14 to self_hash, chained onto the value the initramfs lock
-	 * helper left. The digest folds in no clock counter: a TPM obfuscates
-	 * resetCount and restartCount per signing key.
-	 * The verifier rederives the chain from the pinned agent hash and the
-	 * baseline the signed event log replays to, and compares the register
-	 * against the one the client pinned.
+	 * Chained onto the value the initramfs lock helper left.
+	 * No clock counter goes in: a TPM obfuscates resetCount and
+	 * restartCount per signing key.
 	 */
-	ret = tpm_extend_boot_commitment(ctx, self_hash);
+	ret = write ? tpm_extend_boot_commitment(ctx, self_hash) :
+		      tpm_observe_boot_commitment(ctx, self_hash);
 	if (ret < 0) {
-		/*
-		 * -EBADMSG covers every refusal the commitment can produce,
-		 * so name which one it was.
-		 * A refusal an operator caused by running a build the register
-		 * does not commit to reads identically to a TPM fault otherwise.
-		 */
+		/* every refusal is -EBADMSG; the state names it */
 		if (ret == -EBADMSG) {
 			switch (ctx->boot_commitment_state) {
 			case TPM_PCR14_BINARY_CHANGED:
@@ -671,6 +721,13 @@ int self_measure(struct tpm_context *ctx)
 					"boot commitment was spent by a "
 					"shutdown requested here. Reboot to "
 					"attest again.");
+				break;
+			case TPM_PCR14_SPENT_BY_ERROR:
+				lota_err("An earlier run of the agent in this "
+					 "boot failed after loading BPF and "
+					 "spent the boot commitment. Fix the "
+					 "error in its log and reboot to "
+					 "attest again.");
 				break;
 			case TPM_PCR14_LOCK_MISSING:
 				lota_err(
@@ -700,20 +757,22 @@ int self_measure(struct tpm_context *ctx)
 		}
 		return ret;
 	}
+	if (!write)
+		return 0;
 
-	/*
-	 * Cache the hash so build_attestation_report() can pull the exact
-	 * bytes folded into PCR14 instead of re-reading /proc/self/exe and
-	 * risking a drift if the on-disk binary inode was replaced between
-	 * the boot-time hash and the next attestation round.
-	 */
+	/* reports carry the committed hash even after the file is replaced */
 	memcpy(ctx->self_hash, self_hash, LOTA_HASH_SIZE);
 	ctx->self_hash_ready = true;
 
-	/*
-	 * Extend succeeded either way; say which way, because a warm restart
-	 * that found the commitment already in the register has spent no boot
-	 * and the caller's log line is the only place that shows.
-	 */
 	return (int)tpm_boot_commitment_outcome(ctx->boot_commitment_state);
+}
+
+int self_measure(struct tpm_context *ctx)
+{
+	return boot_commitment(ctx, true);
+}
+
+int self_check_commitment(struct tpm_context *ctx)
+{
+	return boot_commitment(ctx, false);
 }

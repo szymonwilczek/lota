@@ -1,16 +1,7 @@
 /* SPDX-License-Identifier: MIT
  * Copyright (C) 2026 Szymon Wilczek
  *
- * lota-install - Guided, reboot-resumable Player Install
- *
- * Installer never trusts a state file for progress:
- * every stage owns a probe over live system state (installed files, fs-verity
- * bit, initramfs content, kernel cmdline, PCR14, certificate validity),
- * so a re-run after the mid-install reboot resumes at the first unmet stage
- * automatically.
- *
- * Stages that change the system print what is about to happen, why it is needed
- * and what it changes BEFORE asking for confirmation.
+ * lota-install - Guided, reboot-resumable install
  */
 
 #ifndef LOTA_INSTALL_H
@@ -20,14 +11,12 @@
 
 #include "ui.h"
 
-/* Exit codes */
 #define EXIT_INSTALL_OK 0
 #define EXIT_INSTALL_FAIL 1
 #define EXIT_INSTALL_USAGE 2
 #define EXIT_INSTALL_REBOOT 10 /* re-run after reboot to resume */
 #define EXIT_INSTALL_DEFERRED 11 /* boot-path stages left to a person */
 
-/* Well-known artifact paths laid down by the LOTA package */
 #define PATH_AGENT_BIN "/usr/bin/lota-agent"
 #define PATH_BPF_OBJ "/usr/lib/lota/lota_lsm.bpf.o"
 #define PATH_LOCK_HELPER "/usr/lib/lota/lota-pcr14-lock"
@@ -38,147 +27,215 @@
 #define PATH_LOTA_CONF_DIR "/etc/lota"
 #define PATH_LOTA_CONF "/etc/lota/lota.conf"
 
-/*
- * Enforcement key paths, in the order the agent resolves them:
- * fleet that signs enforcement itself owns the /etc file,
- * and the package owns the other.
- */
 #define PATH_POLICY_PUB_OVERRIDE "/etc/lota/policy.pub"
 #define PATH_ENFORCEMENT_PUB "/usr/lib/lota/enforcement.pub"
 #define PATH_LOTA_STATE_DIR "/var/lib/lota"
 
-/* Presence opts this host into unattended boot-path bring-up */
+/* present: unattended runs may change the boot path */
 #define PATH_AUTO_BRINGUP "/etc/lota/auto-bringup"
 #define PATH_SELINUX_PP_DEFAULT "/usr/share/lota/selinux/lota.pp"
 
 struct install_opts {
-	const char *ca_server; /* Attestation CA host (enrollment) */
-	const char *ca_port; /* Attestation CA port */
-	const char *ca_cert; /* CA TLS certificate (PEM) */
-	const char *verifier; /* Verifier host for the self-check */
-	const char *verifier_port; /* Verifier port */
-	const char *policy_pubkey; /* Key named with --policy-pubkey, or NULL */
-	const char *selinux_module; /* Compiled lota.pp policy package */
-	/*
-	 * Whether selinux_module above is the operator's word
-	 * or the built-in default.
-	 */
-	int selinux_module_named;
-	int yes; /* Skip confirmations */
-	int plain; /* Force non-TUI output */
-	int status_only; /* Probe + report, change nothing */
-	int pause; /* Graceful agent shutdown, then stop */
-	int resume; /* Explain that resume means a reboot */
-	/*
-	 * Driven by package post-install hook rather than by person:
-	 * never prompts, never touches the boot path unless the host opted in,
-	 * and stops at the reboot checkpoint.
-	 */
-	int unattended;
-	/*
-	 * Enable fs-verity on every object named by a runtime manifest,
-	 * then stop.
-	 * Title's own binaries are what its publisher can make measurable,
-	 * and this is the step that does it.
-	 */
+	const char *ca_server;
+	const char *ca_port;
+	const char *ca_cert;
+	const char *verifier;
+	const char *verifier_port;
+	const char *policy_pubkey; /* NULL unless --policy-pubkey */
+	const char *selinux_module;
+	int selinux_module_named; /* set by --selinux-module */
+	int yes;
+	int plain;
+	int status_only;
+	int pause;
+	int resume;
+	int unattended; /* sets yes and plain */
 	const char *verity_manifest;
 };
 
-/* Has this host opted into unattended boot-path changes?
- * Reads /etc/lota/auto-bringup and $LOTA_AUTO_BRINGUP. */
+/**
+ * install_auto_bringup_opted_in() - Whether unattended runs may change the
+ * boot path.
+ *
+ * Return: 1 when $LOTA_AUTO_BRINGUP is "1" or PATH_AUTO_BRINGUP exists,
+ * otherwise 0.
+ */
 int install_auto_bringup_opted_in(void);
 
 struct install_ctx {
 	struct install_opts opts;
 	struct ui ui;
-	int reboot_needed; /* finished stage requires a reboot */
-	/* a stage changed this host during this run, so state read from before it
-	 * no longer describes what the host would do now */
-	int applied;
+	int reboot_needed;
+	unsigned int reboot_stages; /* bit per stage that waits for the boot */
+	unsigned int boot_changed; /* bit per stage that changed the boot */
+	int applied; /* a stage was applied during this run */
+	/* loop status before this run reloaded it; empty if it did not */
+	char loop_status_before[256];
 };
 
-/* Probe verdict for one stage */
 enum stage_state {
 	STAGE_DONE = 0, /* satisfied, nothing to do */
 	STAGE_PENDING, /* apply() can satisfy it now */
 	STAGE_REBOOT, /* satisfied only after a reboot */
-	STAGE_BLOCKED, /* needs an action the installer must not take */
+	STAGE_BLOCKED, /* needs an action the installer does not take */
 	STAGE_SKIP, /* not applicable on this host */
 	STAGE_ERROR, /* the probe itself failed */
 };
 
-/* Fits the longest stage note, the Secure Boot remediation */
 #define STAGE_NOTE_CAP 1536
 
 struct stage {
 	const char *title;
-	/* printed before the confirmation of a pending stage */
-	const char *explain;
-	/* fills note with a reason for the returned state */
+	const char *explain; /* printed before confirming a pending stage */
 	enum stage_state (*probe)(struct install_ctx *ctx, char *note,
 				  size_t cap);
-	/* 0 on success; the engine re-probes afterwards */
-	int (*apply)(struct install_ctx *ctx);
-	/* reboot checkpoint:
-	 * REBOOT verdict stops the run (exit 10) instead of deferring to
-	 * a later checkpoint */
-	int barrier;
-	/*
-	 * Rewrites how this machine boots:
-	 * the initramfs, or the kernel command line.
-	 * Unattended run leaves these alone unless the host asked for them,
-	 * because package install that changes the boot path of machine nobody
-	 * was sitting at is how player ends up with system that does not come
-	 * back the way it went down.
-	 */
-	int boot_path;
+	int (*apply)(struct install_ctx *ctx); /* 0 on success; re-probed */
+	int barrier; /* REBOOT here ends the run with EXIT_INSTALL_REBOOT */
+	int boot_path; /* changes the initramfs or the kernel command line */
 };
 
-/* where the enforcement object's verification key comes from */
 enum trust_key_source {
-	TRUST_KEY_NONE = 0, /* nothing readable anywhere */
+	TRUST_KEY_NONE = 0, /* nothing readable */
 	TRUST_KEY_NAMED, /* --policy-pubkey */
 	TRUST_KEY_CONFIGURED, /* policy_pubkey in lota.conf */
-	TRUST_KEY_OVERRIDE, /* the operator's own key on disk */
-	TRUST_KEY_PACKAGED, /* the key the agent package shipped */
+	TRUST_KEY_OVERRIDE, /* PATH_POLICY_PUB_OVERRIDE */
+	TRUST_KEY_PACKAGED, /* PATH_ENFORCEMENT_PUB */
 };
 
-/*
- * installer_trust_key - which key the enforcement check will name
+/**
+ * installer_profile_recorded() - Whether lota.conf has a profile for a
+ * publisher.
+ * @conf_path: configuration file.
+ * @anchor:    the publisher's CA certificate.
  *
+ * A profile matches when its ca_cert resolves to the same profile id as
+ * @anchor, whatever its path.
+ *
+ * Return: 1 when a profile matches; 0 when none does, @conf_path does not
+ * exist or @anchor resolves to no profile id; otherwise -errno (-EFBIG for
+ * a file too large to read whole).
+ */
+int installer_profile_recorded(const char *conf_path, const char *anchor);
+
+/**
+ * installer_loop_reports_expected() - Reports one attestation round sends.
+ * @conf_path: the configuration.
+ *
+ * Return: the profiles that report continuously, at least 1, or -errno for
+ * a configuration that exists and cannot be read whole.
+ */
+int installer_loop_reports_expected(const char *conf_path);
+
+#define INSTALLER_ADD_PUBLISHER_ARGC 14 /* terminator included */
+
+/**
+ * installer_add_publisher_argv() - Build the lota-agent --add-publisher argv.
+ * @o:    install options.
+ * @argv: filled with a NULL-terminated argv.
+ *
+ * The publisher reports continuously. --server and --port are passed only
+ * when @o names a verifier.
+ */
+void installer_add_publisher_argv(
+	const struct install_opts *o,
+	const char *argv[INSTALLER_ADD_PUBLISHER_ARGC]);
+
+/**
+ * installer_trust_key() - Key the agent will verify the enforcement object
+ * against.
  * @named:         --policy-pubkey path, or NULL.
  * @conf_pubkey:   policy_pubkey from the configuration, or NULL.
- * @override_path: operator-owned key no package owns.
+ * @override_path: operator-owned key.
  * @packaged_path: key shipped beside the object.
  * @src:           set to the source of the returned path; may be NULL.
  *
- * Paths are parameters so tests need not touch /usr or /etc.
+ * @named is returned without checking that it is readable. Otherwise the
+ * first readable of @conf_pubkey, @override_path and @packaged_path.
+ *
+ * Return: the key path, or NULL when none is readable.
  */
 const char *installer_trust_key(const char *named, const char *conf_pubkey,
 				const char *override_path,
 				const char *packaged_path,
 				enum trust_key_source *src);
 
-/* human-readable @src */
+/**
+ * installer_trust_key_source_says() - Describe a key source.
+ * @src: the source.
+ *
+ * Return: a static phrase.
+ */
 const char *installer_trust_key_source_says(enum trust_key_source src);
 
-/*
- * installer_trust_fallback - the key the agent resolves once @key is gone
- *
+/**
+ * installer_trust_fallback() - Key the agent resolves without @src.
  * @key:           the key installer_trust_key() returned.
  * @src:           where it came from.
- * @conf_pubkey, @override_path, @packaged_path: as for installer_trust_key().
+ * @conf_pubkey:   as for installer_trust_key().
+ * @override_path: as for installer_trust_key().
+ * @packaged_path: as for installer_trust_key().
  *
- * Returns NULL when nothing else would verify the object in its place.
+ * Return: the next readable key in resolution order, or NULL when @src is
+ * TRUST_KEY_PACKAGED or TRUST_KEY_NONE, when none is readable, or when it
+ * is the same file as @key.
  */
 const char *installer_trust_fallback(const char *key, enum trust_key_source src,
 				     const char *conf_pubkey,
 				     const char *override_path,
 				     const char *packaged_path);
 
-/*
- * installer_trust_refusal - the note for an object @key does not verify
+/**
+ * installer_conf_pubkey() - policy_pubkey line of a configuration file.
+ * @conf_path: the file, read with the agent's parser.
+ * @key:       set to the path the last line in either spelling names,
+ *             readable or not.
+ * @cap:       size of @key.
  *
+ * Return: 1 with @key set, 0 when the file or the line is missing,
+ * or the -errno of a file the agent fails to start on; the parser names
+ * each refused line on stderr.
+ */
+int installer_conf_pubkey(const char *conf_path, char *key, size_t cap);
+
+/**
+ * installer_conf_set_pubkey() - Add a policy_pubkey line to a configuration.
+ * @conf_path: the file; a missing one is created.
+ * @key:       the path the line names.
+ *
+ * The line goes above the first section, so it stays a top-level key and
+ * follows any earlier policy_pubkey line. The file keeps its owner, mode and
+ * SELinux label, and is replaced only when the agent's parser reads @key back
+ * from it.
+ *
+ * Return: 0, -EPROTO when the read-back fails, with @conf_path untouched,
+ * or another -errno.
+ */
+int installer_conf_set_pubkey(const char *conf_path, const char *key);
+
+/**
+ * installer_trust_named() - State of the trust stage with --policy-pubkey.
+ * @named:         the --policy-pubkey path; its signature verifies.
+ * @conf_pubkey:   as for installer_trust_key().
+ * @override_path: as for installer_trust_key().
+ * @packaged_path: as for installer_trust_key().
+ * @note:          set to what the stage reports.
+ * @cap:           size of @note.
+ *
+ * Return: STAGE_DONE when @conf_pubkey is the same file as @named,
+ * otherwise STAGE_PENDING with the key the agent verifies against until then.
+ */
+enum stage_state installer_trust_named(const char *named,
+				       const char *conf_pubkey,
+				       const char *override_path,
+				       const char *packaged_path, char *note,
+				       size_t cap);
+
+/**
+ * installer_trust_refusal() - Note for an object @key does not verify.
+ * @buf:      output buffer.
+ * @cap:      size of @buf.
+ * @key:      the key that failed.
+ * @src:      where @key came from.
  * @fallback: what installer_trust_fallback() returned.
  * @obj:      the enforcement object.
  */
@@ -186,54 +243,115 @@ void installer_trust_refusal(char *buf, size_t cap, const char *key,
 			     enum trust_key_source src, const char *fallback,
 			     const char *obj);
 
-/*
- * install_unattended_checkpoint - an unattended run stops at the checkpoint
+/**
+ * install_unattended_checkpoint() - Message an unattended run stops with.
+ * @buf:      output buffer.
+ * @cap:      size of @buf.
+ * @deferred: indices into install_stages[] left to a person.
+ * @n:        number of entries in @deferred.
  *
- * @buf, @cap: filled with what the run prints there.
- * @deferred:  indices into install_stages[] the run left to a person.
- * @n:         how many.
- *
- * Returns the exit code the run ends with.
+ * Return: EXIT_INSTALL_DEFERRED.
  */
 int install_unattended_checkpoint(char *buf, size_t cap, const int *deferred,
 				  int n);
 
-/*
- * install_reboot_required - the sentence a run that stops for a reboot opens
- * with
- *
- * @buf, @cap: filled with the sentence.
- * @note:      why, as the stage that asked for the reboot put it.
+/**
+ * install_reboot_required() - Sentence a run that stops for a reboot opens
+ * with.
+ * @buf:  output buffer.
+ * @cap:  size of @buf.
+ * @note: reason given by the stage that asked for the reboot; may be NULL.
  */
 void install_reboot_required(char *buf, size_t cap, const char *note);
 
-/*
- * install_stage_result - the outcome a stage reports
+/**
+ * install_stage_waits_reboot() - Record a stage that waits for the next boot.
+ * @ctx:   the run.
+ * @stage: index into install_stages.
+ */
+void install_stage_waits_reboot(struct install_ctx *ctx, int stage);
+
+/**
+ * install_reboot_note() - Why the barrier waits for a reboot.
+ * @buf: receives the note.
+ * @cap: size of @buf.
+ * @ctx: the run; names the stages whose apply changed the boot chain in it
+ *       (boot_changed), then the others install_stage_waits_reboot()
+ *       recorded.
+ */
+void install_reboot_note(char *buf, size_t cap, const struct install_ctx *ctx);
+
+struct probe_service_state;
+
+/**
+ * install_service_state() - Read the agent, socket and attest unit states.
+ * @s: receives the states.
+ */
+void install_service_state(struct probe_service_state *s);
+
+/**
+ * install_resume_start() - What starts the agent after a --resume reboot.
+ * @s: the unit states.
  *
- * @st:      what the stage's probe says now.
- * @applied: 1 when this run applied the stage just before that probe.
+ * Return: a sentence for the enabled service, else the enabled socket,
+ * else one that says nothing starts the agent.
+ */
+const char *install_resume_start(const struct probe_service_state *s);
+
+/**
+ * install_stage_result() - Outcome a stage reports.
+ * @st:      the stage's latest probe verdict.
+ * @applied: 1 when this run applied the stage before that probe.
+ *
+ * Return: UI_APPLIED for STAGE_DONE with @applied, otherwise the result
+ * matching @st.
  */
 enum ui_result install_stage_result(enum stage_state st, int applied);
 
-/* Stage table (stages.c); barrier_index marks the reboot checkpoint */
+/**
+ * install_stage_after_apply() - Verdict of a stage probed after its apply.
+ * @s:   the stage.
+ * @ctx: the run; reboot_needed says the boot chain changed.
+ * @st:  the probe verdict.
+ *
+ * Return: STAGE_REBOOT for a boot-path stage still pending once the boot
+ * chain changed, otherwise @st.
+ */
+enum stage_state install_stage_after_apply(const struct stage *s,
+					   const struct install_ctx *ctx,
+					   enum stage_state st);
+
+/* what every attestation report carries, as the player is told */
+extern const char install_telemetry_summary[];
+
 extern const struct stage install_stages[];
 extern const int install_stage_count;
 
-/* stage rows the TUI can show; stages.c asserts the table fits */
-#define INSTALL_MAX_TUI_STAGES 32
+#define INSTALL_MAX_TUI_STAGES 32 /* stages.c asserts the table fits */
 
-/* Self-check: the last step of every run, outside the stage table;
- * install_step_count includes it */
+/* the self-check runs after install_stages[]; install_step_count counts it */
 extern const char install_selfcheck_title[];
 extern const int install_step_count;
 
-/* Read-only self-check for --status: floor, agent binary,
- * service and certificate; no attestation round-trip */
+/**
+ * install_selfcheck_probe() - Self-check readiness for --status.
+ * @ctx:  install context.
+ * @note: filled with the reason for the verdict.
+ * @cap:  size of @note.
+ *
+ * No attestation round-trip.
+ *
+ * Return: the stage verdict.
+ */
 enum stage_state install_selfcheck_probe(struct install_ctx *ctx, char *note,
 					 size_t cap);
 
-/* Final acceptance run + "what leaves this machine" summary.
- * Returns 0 or -1. */
+/**
+ * install_self_check() - Final self-check of an install run.
+ * @ctx: install context.
+ *
+ * Return: 0 on success, -1 on failure.
+ */
 int install_self_check(struct install_ctx *ctx);
 
 #endif /* LOTA_INSTALL_H */

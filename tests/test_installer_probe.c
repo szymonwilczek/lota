@@ -6,8 +6,9 @@
  * File-backed probes are exercised end to end by the installer's -status mode
  * on a live host.
  *
- * These tests pin the parsers and the PCR14 lock-constant derivation that
- * the reboot-resume logic depends on.
+ * These tests pin the parsers, the PCR14 lock-constant derivation that
+ * the reboot-resume logic depends on, and the stage verdicts and notes
+ * for a stated platform state.
  */
 
 #include <endian.h>
@@ -20,29 +21,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "test.h"
 #include "../installer/install.h"
 #include "../installer/probe.h"
 #include "../src/agent/tpm.h"
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-55s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
 
 /* Known answer for SHA256(0^32 || SHA256("LOTA-PCR14-INITRAMFS-LOCK-v1")),
  * the post-extend PCR14 the lock helper installs from zero PCR --
@@ -71,7 +53,7 @@ static void test_pcr14_baseline_path_is_the_shipped_one(void)
 		char msg[256];
 
 		snprintf(msg, sizeof(msg), "baseline path is %s", path);
-		FAIL(msg);
+		FAIL("%s", msg);
 		return;
 	}
 	/* a relative path would follow whichever directory started us */
@@ -79,7 +61,6 @@ static void test_pcr14_baseline_path_is_the_shipped_one(void)
 		FAIL("the baseline path is not absolute");
 		return;
 	}
-	PASS();
 }
 
 /* Cross-component KAT taken from live UEFI Secure Boot host:
@@ -129,7 +110,6 @@ static void test_pcr14_lock_value_baseline_aware(void)
 		FAIL("derived value ignores the persisted baseline");
 		return;
 	}
-	PASS();
 
 	TEST("PCR14 lock value falls back to a zero baseline when absent");
 	if (probe_hex_to_bytes(lock_kat_hex, zero_expect,
@@ -142,7 +122,21 @@ static void test_pcr14_lock_value_baseline_aware(void)
 		FAIL("absent baseline should derive the zero-based constant");
 		return;
 	}
-	PASS();
+
+	TEST("PCR14 lock value reads a baseline one byte too long as absent");
+	{
+		uint8_t longer[PROBE_HASH_SIZE + 1];
+
+		memcpy(longer, baseline, sizeof(baseline));
+		longer[PROBE_HASH_SIZE] = 0x0a;
+		write_raw_file(path, longer, sizeof(longer));
+	}
+	probe_pcr14_lock_value_at(path, got);
+	unlink(path);
+	if (memcmp(got, zero_expect, sizeof(zero_expect)) != 0) {
+		FAIL("a 33-byte baseline was taken from its first 32 bytes");
+		return;
+	}
 }
 
 static void test_hex_to_bytes(void)
@@ -156,7 +150,6 @@ static void test_hex_to_bytes(void)
 		FAIL("mixed-case parse");
 		return;
 	}
-	PASS();
 
 	TEST("hex parser rejects bad length and non-hex chars");
 	if (probe_hex_to_bytes("deadbe", out, sizeof(out)) != -EINVAL ||
@@ -165,7 +158,6 @@ static void test_hex_to_bytes(void)
 		FAIL("bad input accepted");
 		return;
 	}
-	PASS();
 }
 
 static void test_cmdline_ima(void)
@@ -176,38 +168,44 @@ static void test_cmdline_ima(void)
 		FAIL("enforce rejected");
 		return;
 	}
-	PASS();
 
-	TEST("ima_appraise=fix satisfies the floor");
-	if (probe_cmdline_ima_ok("ima_appraise=fix") != 0) {
-		FAIL("fix rejected");
+	TEST("absent ima_appraise leaves the kernel default, enforce");
+	if (probe_cmdline_ima_ok("ro root=UUID=x rhgb quiet") != 0) {
+		FAIL("the default mode rejected");
 		return;
 	}
-	PASS();
 
-	TEST("log, off and absent ima_appraise fail the floor");
-	if (probe_cmdline_ima_ok("ima_appraise=log") != -EPERM ||
-	    probe_cmdline_ima_ok("ima_appraise=off") != -EPERM ||
-	    probe_cmdline_ima_ok("ro root=UUID=x rhgb quiet") != -EPERM) {
+	TEST("fix, log and off fail the floor");
+	if (probe_cmdline_ima_ok("ima_appraise=fix") != -EPERM ||
+	    probe_cmdline_ima_ok("ima_appraise=log") != -EPERM ||
+	    probe_cmdline_ima_ok("ima_appraise=off") != -EPERM) {
 		FAIL("non-enforcing mode accepted");
 		return;
 	}
-	PASS();
 
-	TEST("first ima_appraise token wins, mirroring the agent gate");
+	TEST("last ima_appraise token wins, as in the kernel");
 	if (probe_cmdline_ima_ok("ima_appraise=log ima_appraise=enforce") !=
-	    -EPERM) {
-		FAIL("second token consulted");
+		    0 ||
+	    probe_cmdline_ima_ok("ima_appraise=enforce ima_appraise=fix") !=
+		    -EPERM) {
+		FAIL("an earlier token decided");
 		return;
 	}
-	PASS();
 
-	TEST("prefix tokens do not match (ima_appraise_x=enforce)");
-	if (probe_cmdline_ima_ok("ima_appraise_x=enforce") != -EPERM) {
+	TEST("ima_appraise= past -- and unknown values read as in the kernel");
+	if (probe_cmdline_ima_ok("ima_appraise=off -- ima_appraise=enforce") !=
+		    -EPERM ||
+	    probe_cmdline_ima_ok("ima_appraise=enforcex") != 0 ||
+	    probe_cmdline_ima_ok("ima_appraise=fixme") != -EPERM) {
+		FAIL("the mode differs from the kernel's");
+		return;
+	}
+
+	TEST("prefix tokens do not match (ima_appraise_x=off)");
+	if (probe_cmdline_ima_ok("ima_appraise_x=off") != 0) {
 		FAIL("prefix matched");
 		return;
 	}
-	PASS();
 }
 
 static void test_cmdline_token(void)
@@ -220,30 +218,6 @@ static void test_cmdline_token(void)
 		FAIL("token matching");
 		return;
 	}
-	PASS();
-}
-
-static void test_conf_key(void)
-{
-	TEST("conf scan finds an uncommented key = value line");
-	if (probe_conf_buf_has_key("# policy_pubkey = /x\n"
-				   "  policy_pubkey = /etc/lota/policy.pub\n",
-				   "policy_pubkey") != 1) {
-		FAIL("key not found");
-		return;
-	}
-	PASS();
-
-	TEST("conf scan ignores comments, prefixes and bare words");
-	if (probe_conf_buf_has_key("# policy_pubkey = /x\n", "policy_pubkey") !=
-		    0 ||
-	    probe_conf_buf_has_key("policy_pubkey_extra = /x\n",
-				   "policy_pubkey") != 0 ||
-	    probe_conf_buf_has_key("policy_pubkey\n", "policy_pubkey") != 0) {
-		FAIL("false positive");
-		return;
-	}
-	PASS();
 }
 
 static void write_text_file(const char *dir, const char *name, const char *val)
@@ -278,7 +252,6 @@ static void test_esrt_present(void)
 		FAIL("nonexistent base should be 0");
 		return;
 	}
-	PASS();
 
 	mkdir(base, 0755);
 	snprintf(dir, sizeof(dir), "%s/entry0", base);
@@ -290,7 +263,6 @@ static void test_esrt_present(void)
 		FAIL("device-only should be 0");
 		goto cleanup;
 	}
-	PASS();
 
 	snprintf(dir, sizeof(dir), "%s/entry1", base);
 	mkdir(dir, 0755);
@@ -301,83 +273,11 @@ static void test_esrt_present(void)
 		FAIL("system fw entry should be 1");
 		goto cleanup;
 	}
-	PASS();
 
 cleanup:
 	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", base);
 	if (system(cmd) != 0)
 		fprintf(stderr, "warning: cleanup failed\n");
-}
-
-/* statfs f_type magics, mirroring <linux/magic.h> */
-#define KAT_EXT_MAGIC 0xEF53
-#define KAT_XFS_MAGIC 0x58465342
-#define KAT_BTRFS_MAGIC 0x9123683E
-#define KAT_F2FS_MAGIC 0xF2F52010
-#define KAT_ZFS_MAGIC 0x2FC12FC1
-
-static void test_fstype_magic_mapping(void)
-{
-	TEST("statfs magic maps to the right filesystem class");
-	if (probe_fstype_from_magic(KAT_EXT_MAGIC) != PROBE_FS_EXT4 ||
-	    probe_fstype_from_magic(KAT_XFS_MAGIC) != PROBE_FS_XFS ||
-	    probe_fstype_from_magic(KAT_BTRFS_MAGIC) != PROBE_FS_BTRFS ||
-	    probe_fstype_from_magic(KAT_F2FS_MAGIC) != PROBE_FS_F2FS ||
-	    probe_fstype_from_magic(KAT_ZFS_MAGIC) != PROBE_FS_ZFS) {
-		FAIL("known magic misclassified");
-		return;
-	}
-	if (probe_fstype_from_magic(0x12345) != PROBE_FS_UNKNOWN) {
-		FAIL("unknown magic not reported as UNKNOWN");
-		return;
-	}
-	PASS();
-}
-
-static void test_fs_verity_capability(void)
-{
-	TEST("verity-capable filesystems are ext4/btrfs/f2fs only");
-	if (!probe_fs_supports_fsverity(PROBE_FS_EXT4) ||
-	    !probe_fs_supports_fsverity(PROBE_FS_BTRFS) ||
-	    !probe_fs_supports_fsverity(PROBE_FS_F2FS)) {
-		FAIL("a verity-capable filesystem reported as incapable");
-		return;
-	}
-	if (probe_fs_supports_fsverity(PROBE_FS_XFS) ||
-	    probe_fs_supports_fsverity(PROBE_FS_ZFS) ||
-	    probe_fs_supports_fsverity(PROBE_FS_UNKNOWN)) {
-		FAIL("a non-verity filesystem reported as capable");
-		return;
-	}
-	PASS();
-}
-
-static void test_verity_remediation_per_fs(void)
-{
-	char ext[512];
-	char xfs[512];
-	char zfs[512];
-
-	TEST("remediation steers ext4 to verity and XFS/ZFS to IMA");
-	probe_verity_remediation(PROBE_FS_EXT4, "/usr/bin/lota-agent", ext,
-				 sizeof(ext));
-	probe_verity_remediation(PROBE_FS_XFS, "/usr/bin/lota-agent", xfs,
-				 sizeof(xfs));
-	probe_verity_remediation(PROBE_FS_ZFS, "/usr/bin/lota-agent", zfs,
-				 sizeof(zfs));
-	if (!strstr(ext, "tune2fs")) {
-		FAIL("ext4 hint omits the tune2fs verity path");
-		return;
-	}
-	if (strstr(xfs, "tune2fs") || !strstr(xfs, "security.ima")) {
-		FAIL("XFS hint must drop tune2fs and name the IMA route");
-		return;
-	}
-	if (strstr(zfs, "tune2fs") || !strstr(zfs, "security.ima")) {
-		FAIL("ZFS hint must drop tune2fs and name the IMA route");
-		return;
-	}
-	PASS();
 }
 
 static void test_machine_description(void)
@@ -395,7 +295,6 @@ static void test_machine_description(void)
 		FAIL("empty DMI tree produced a description");
 		goto cleanup;
 	}
-	PASS();
 
 	TEST("vendor and product are joined as DMI spells them");
 	write_text_file(dir, "sys_vendor", "Example Corp\n");
@@ -405,7 +304,6 @@ static void test_machine_description(void)
 		FAIL("description is not the two DMI fields");
 		goto cleanup;
 	}
-	PASS();
 
 	TEST("an unfilled DMI field is left out, not read back");
 	/* boards ship these placeholders unfilled;
@@ -422,7 +320,6 @@ static void test_machine_description(void)
 		FAIL("two placeholders still produced a description");
 		goto cleanup;
 	}
-	PASS();
 
 cleanup:
 	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
@@ -470,7 +367,7 @@ static void test_efivar_payload(void)
 	 * Telling the second case to do the first is the kind of confidently
 	 * wrong step this project refuses to ship.
 	 */
-	TEST("UEFI is detected from the firmware directory, not from SecureBoot");
+	TEST("UEFI is detected from the firmware directory, not SecureBoot");
 	if (probe_firmware_is_uefi_at(dir) != 1) {
 		FAIL("an existing firmware directory not read as UEFI");
 		goto cleanup;
@@ -484,7 +381,6 @@ static void test_efivar_payload(void)
 			goto cleanup;
 		}
 	}
-	PASS();
 
 	TEST("efivar flag reads past the attribute header");
 	write_efivar(dir, "on", &one, sizeof(one));
@@ -499,7 +395,6 @@ static void test_efivar_payload(void)
 		FAIL("clear flag not read as 0");
 		goto cleanup;
 	}
-	PASS();
 
 	TEST("a header-only or missing variable is not read as a value");
 	write_efivar(dir, "empty", &one, 0);
@@ -513,7 +408,6 @@ static void test_efivar_payload(void)
 		FAIL("missing variable not reported as -ENOENT");
 		goto cleanup;
 	}
-	PASS();
 
 	TEST("OsIndicationsSupported is masked to the boot-to-setup bit");
 	write_efivar(dir, "mask", mask, sizeof(mask));
@@ -528,7 +422,6 @@ static void test_efivar_payload(void)
 		FAIL("other bits read as boot-to-setup support");
 		goto cleanup;
 	}
-	PASS();
 
 cleanup:
 	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
@@ -553,7 +446,7 @@ static void test_secureboot_remediation_when_the_request_fails(void)
 	cmd = strstr(msg, "systemctl reboot --firmware-setup");
 	screen = strstr(msg, "startup screen");
 	if (!cmd || !screen || !strstr(msg, "vendor logo")) {
-		FAIL(msg);
+		FAIL("%s", msg);
 		return;
 	}
 	if (screen < cmd) {
@@ -564,7 +457,6 @@ static void test_secureboot_remediation_when_the_request_fails(void)
 		FAIL("the refusal a full store gives is not named");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -584,10 +476,9 @@ static void test_secureboot_remediation_fits_a_note(void)
 	len = strlen(msg);
 	if (len + 1 >= sizeof(msg) ||
 	    strcmp(msg + len - 19, "'mokutil --import'.") != 0) {
-		FAIL(msg + (len > 60 ? len - 60 : 0));
+		FAIL("%s", msg + (len > 60 ? len - 60 : 0));
 		return;
 	}
-	PASS();
 }
 
 static void test_secureboot_remediation(void)
@@ -602,7 +493,6 @@ static void test_secureboot_remediation(void)
 		FAIL("boot-to-setup command missing");
 		return;
 	}
-	PASS();
 
 	TEST("the machine DMI names is echoed back");
 	if (!strstr(msg, "Example Corp Example Board X1")) {
@@ -614,7 +504,6 @@ static void test_secureboot_remediation(void)
 		FAIL("no description left no instructions either");
 		return;
 	}
-	PASS();
 
 	TEST("firmware without boot-to-setup defers to its startup screen");
 	/* key differs between firmware revisions of one model,
@@ -629,14 +518,12 @@ static void test_secureboot_remediation(void)
 		FAIL("no route into setup offered as the fallback");
 		return;
 	}
-	PASS();
 
 	TEST("every case names the setting and where it sits");
 	if (!strstr(msg, "Secure Boot") || !strstr(msg, "Security or Boot")) {
 		FAIL("the setting was not named");
 		return;
 	}
-	PASS();
 
 	TEST("setup mode adds the factory-keys step");
 	probe_secureboot_remediation("Example Corp", 0, 1, 1, msg, sizeof(msg));
@@ -649,18 +536,16 @@ static void test_secureboot_remediation(void)
 		FAIL("user mode told to restore keys it already has");
 		return;
 	}
-	PASS();
 
-	TEST("a guest is sent to the VM definition, not into a menu");
+	TEST("a guest is sent to its OVMF image");
 	probe_secureboot_remediation("QEMU Standard PC", 1, 0, 1, msg,
 				     sizeof(msg));
 	if (!strstr(msg, "OVMF") ||
 	    strstr(msg, "systemctl reboot --firmware-setup") ||
 	    strstr(msg, "Security or Boot")) {
-		FAIL("guest told to open a menu it does not have");
+		FAIL("guest given the physical-machine advice");
 		return;
 	}
-	PASS();
 
 	TEST("an unreadable probe reads as 'could not tell', not as yes");
 	/* -errno from either efivar must not claim setup mode or promise
@@ -672,7 +557,6 @@ static void test_secureboot_remediation(void)
 		FAIL("a failed probe was read as a positive answer");
 		return;
 	}
-	PASS();
 
 	TEST("the worst-case message fits a stage note whole");
 	probe_secureboot_remediation("Example Corp Example Board X1", 0, 1, 0,
@@ -681,7 +565,6 @@ static void test_secureboot_remediation(void)
 		FAIL("message fills STAGE_NOTE_CAP and is cut short");
 		return;
 	}
-	PASS();
 
 	TEST("a short buffer truncates without overrunning");
 	memset(small, 'X', sizeof(small));
@@ -695,7 +578,6 @@ static void test_secureboot_remediation(void)
 		FAIL("wrote past the buffer it was given");
 		return;
 	}
-	PASS();
 }
 
 static void test_auto_bringup_opt_in(void)
@@ -714,7 +596,6 @@ static void test_auto_bringup_opt_in(void)
 		FAIL("bring-up opted in with nothing saying so");
 		goto cleanup;
 	}
-	PASS();
 
 	TEST("the marker file opts this host in");
 	write_text_file(dir, "auto-bringup", "");
@@ -722,7 +603,6 @@ static void test_auto_bringup_opt_in(void)
 		FAIL("marker file ignored");
 		goto cleanup;
 	}
-	PASS();
 
 	TEST("only an exact 1 in the environment counts as consent");
 	unlink(marker);
@@ -744,13 +624,103 @@ static void test_auto_bringup_opt_in(void)
 		FAIL("a non-1 value read as consent");
 		goto cleanup;
 	}
-	PASS();
 
 cleanup:
 	unsetenv("LOTA_AUTO_BRINGUP");
 	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
 	if (system(cmd) != 0)
 		fprintf(stderr, "warning: cleanup failed\n");
+}
+
+/*
+ * A port only a range covers looks typed but the agent is refused there,
+ * and a port another service owns cannot be taken with semanage port -a.
+ */
+static void test_selinux_unmet_note(void)
+{
+	struct probe_selinux_unmet u = { 0 };
+	char note[512];
+
+	TEST("selinux: a missing port label names the port alone");
+	u.ca_port = "8444";
+	if (probe_selinux_unmet_note(&u, note, sizeof(note)) != 1 ||
+	    !strstr(note, "CA port 8444") || !strstr(note, "semanage port") ||
+	    strstr(note, "binary") || strstr(note, "TPM")) {
+		FAIL("%s", note);
+		return;
+	}
+
+	TEST("selinux: each unmet check is named");
+	memset(&u, 0, sizeof(u));
+	u.tpm = 1;
+	u.conf = 1;
+	u.ver_port = "8443";
+	if (probe_selinux_unmet_note(&u, note, sizeof(note)) != 3 ||
+	    !strstr(note, "TPM device") || !strstr(note, "config directory") ||
+	    !strstr(note, "verifier port 8443") || strstr(note, "state")) {
+		FAIL("%s", note);
+		return;
+	}
+
+	TEST("selinux: a port that cannot be checked is unmet");
+	memset(&u, 0, sizeof(u));
+	u.port_check = "semanage is not installed";
+	if (probe_selinux_unmet_note(&u, note, sizeof(note)) != 1 ||
+	    !strstr(note, "Cannot check the port labels: semanage is not "
+			  "installed.")) {
+		FAIL("%s", note);
+		return;
+	}
+
+	TEST("selinux: every check met is no note");
+	memset(&u, 0, sizeof(u));
+	if (probe_selinux_unmet_note(&u, note, sizeof(note)) != 0 ||
+	    note[0] != '\0') {
+		FAIL("%s", note);
+		return;
+	}
+}
+
+static void test_port_needs_label(void)
+{
+	static const char listing[] =
+		"SELinux Port Type              Proto    Port Number\n"
+		"\n"
+		"http_port_t                    tcp      80, 443, 8443\n"
+		"http_port_t                    udp      7443\n"
+		"lota_port_t                    tcp      8545\n"
+		"ssh_port_t                     tcp      22\n"
+		"amqp_port_t                    tcp      15672, 5671-5672\n"
+		"unreserved_port_t              tcp      61000-65535, 1024-32767\n";
+
+	TEST("a port the agent cannot reach needs a label");
+
+	if (probe_port_needs_label(listing, "8443") != 0 ||
+	    probe_port_needs_label(listing, "8545") != 0) {
+		FAIL("a type the agent reaches needs no label");
+		return;
+	}
+	if (probe_port_needs_label(listing, "22") != 0) {
+		FAIL("a port with a type of its own cannot be labelled");
+		return;
+	}
+	if (probe_port_needs_label(listing, "8444") != 1 ||
+	    probe_port_needs_label(listing, "5671") != 1 ||
+	    probe_port_needs_label(listing, "62000") != 1) {
+		FAIL("a port under a range only is refused at connect");
+		return;
+	}
+	if (probe_port_needs_label(listing, "7443") != 1) {
+		FAIL("a udp row says nothing about the tcp port");
+		return;
+	}
+	if (probe_port_needs_label(listing, "") != -EINVAL ||
+	    probe_port_needs_label(listing, "84x") != -EINVAL ||
+	    probe_port_needs_label(listing, "70000") != -EINVAL ||
+	    probe_port_needs_label(listing, "-1") != -EINVAL) {
+		FAIL("not a port number");
+		return;
+	}
 }
 
 /*
@@ -764,65 +734,53 @@ static void test_manifest_line(void)
 	char out[64];
 
 	TEST("a manifest line yields its path");
-	if (probe_manifest_line("/usr/lib64/libc.so.6\n", out, sizeof(out)) ==
-		    1 &&
-	    strcmp(out, "/usr/lib64/libc.so.6") == 0)
-		PASS();
-	else
+	if (!(probe_manifest_line("/usr/lib64/libc.so.6\n", out, sizeof(out)) ==
+		      1 &&
+	      strcmp(out, "/usr/lib64/libc.so.6") == 0))
 		FAIL("path not parsed");
 
 	TEST("surrounding whitespace is trimmed");
-	if (probe_manifest_line("  /usr/bin/title \t\n", out, sizeof(out)) ==
-		    1 &&
-	    strcmp(out, "/usr/bin/title") == 0)
-		PASS();
-	else
+	if (!(probe_manifest_line("  /usr/bin/title \t\n", out, sizeof(out)) ==
+		      1 &&
+	      strcmp(out, "/usr/bin/title") == 0))
 		FAIL("whitespace kept");
 
 	TEST("a comment and a blank line are skipped");
-	if (probe_manifest_line("# /usr/bin/title\n", out, sizeof(out)) == 0 &&
-	    probe_manifest_line("   \n", out, sizeof(out)) == 0 &&
-	    probe_manifest_line("", out, sizeof(out)) == 0)
-		PASS();
-	else
+	if (!(probe_manifest_line("# /usr/bin/title\n", out, sizeof(out)) ==
+		      0 &&
+	      probe_manifest_line("   \n", out, sizeof(out)) == 0 &&
+	      probe_manifest_line("", out, sizeof(out)) == 0))
 		FAIL("comment or blank line taken as a path");
 
 	TEST("a relative path is refused");
-	if (probe_manifest_line("lib/libfoo.so\n", out, sizeof(out)) ==
-		    -EINVAL &&
-	    probe_manifest_line("../../etc/shadow\n", out, sizeof(out)) ==
-		    -EINVAL)
-		PASS();
-	else
+	if (!(probe_manifest_line("lib/libfoo.so\n", out, sizeof(out)) ==
+		      -EINVAL &&
+	      probe_manifest_line("../../etc/shadow\n", out, sizeof(out)) ==
+		      -EINVAL))
 		FAIL("accepted a relative path");
 
 	TEST("an absolute path carrying '..' is refused");
-	if (probe_manifest_line("/usr/../etc/shadow\n", out, sizeof(out)) ==
-		    -EINVAL &&
-	    probe_manifest_line("/usr/lib64/..\n", out, sizeof(out)) ==
-		    -EINVAL &&
-	    probe_manifest_line("/..\n", out, sizeof(out)) == -EINVAL)
-		PASS();
-	else
+	if (!(probe_manifest_line("/usr/../etc/shadow\n", out, sizeof(out)) ==
+		      -EINVAL &&
+	      probe_manifest_line("/usr/lib64/..\n", out, sizeof(out)) ==
+		      -EINVAL &&
+	      probe_manifest_line("/..\n", out, sizeof(out)) == -EINVAL))
 		FAIL("accepted a path walking out with '..'");
 
 	TEST("a name that merely starts with dots is kept");
-	if (probe_manifest_line("/opt/title/..data/lib.so\n", out,
-				sizeof(out)) == 1 &&
-	    strcmp(out, "/opt/title/..data/lib.so") == 0 &&
-	    probe_manifest_line("/opt/title/.hidden\n", out, sizeof(out)) == 1)
-		PASS();
-	else
+	if (!(probe_manifest_line("/opt/title/..data/lib.so\n", out,
+				  sizeof(out)) == 1 &&
+	      strcmp(out, "/opt/title/..data/lib.so") == 0 &&
+	      probe_manifest_line("/opt/title/.hidden\n", out, sizeof(out)) ==
+		      1))
 		FAIL("refused a legitimate dotted name");
 
 	TEST("a path longer than the buffer is refused");
 	{
 		char small[8];
-		if (probe_manifest_line("/usr/lib64/libc.so.6\n", small,
-					sizeof(small)) == -EINVAL &&
-		    small[0] == '\0')
-			PASS();
-		else
+		if (!(probe_manifest_line("/usr/lib64/libc.so.6\n", small,
+					  sizeof(small)) == -EINVAL &&
+		      small[0] == '\0'))
 			FAIL("overran the buffer");
 	}
 }
@@ -887,7 +845,6 @@ static void test_installed_kernels(void)
 		FAIL("expected the two kernels that have an image");
 		goto cleanup;
 	}
-	PASS();
 
 	TEST("each entry names the image the lock has to be in");
 	{
@@ -911,7 +868,6 @@ static void test_installed_kernels(void)
 			goto cleanup;
 		}
 	}
-	PASS();
 
 	TEST("a host with no modules tree enumerates nothing, not an error");
 	rc = probe_installed_kernels_at("/nonexistent/modules",
@@ -921,7 +877,6 @@ static void test_installed_kernels(void)
 		FAIL("absence should read as no kernels");
 		goto cleanup;
 	}
-	PASS();
 
 cleanup:
 	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);
@@ -955,7 +910,6 @@ static void test_barrier_stage_verdicts(void)
 		FAIL("the note blames LOTA state that does not exist");
 		return;
 	}
-	PASS();
 
 	TEST("a genuinely stale commitment keeps its wording");
 	if (probe_pcr14_barrier_stage(PROBE_PCR14_OTHER, 1, 0, 0, 0, note,
@@ -967,7 +921,6 @@ static void test_barrier_stage_verdicts(void)
 		FAIL("the stale case lost its explanation");
 		return;
 	}
-	PASS();
 
 	TEST("a running agent's own commitment is satisfied");
 	if (probe_pcr14_barrier_stage(PROBE_PCR14_OTHER, 1, 1, 0, 0, note,
@@ -975,7 +928,6 @@ static void test_barrier_stage_verdicts(void)
 		FAIL("this boot's commitment is the satisfied state");
 		return;
 	}
-	PASS();
 
 	TEST("the lock value alone is satisfied");
 	if (probe_pcr14_barrier_stage(PROBE_PCR14_LOCK_ONLY, 1, 0, 0, 0, note,
@@ -983,7 +935,6 @@ static void test_barrier_stage_verdicts(void)
 		FAIL("a locked register is what this stage waits for");
 		return;
 	}
-	PASS();
 
 	TEST("an agent that already refused is not sent to another reboot");
 	if (probe_pcr14_barrier_stage(PROBE_PCR14_OTHER, 1, 0, 1, 0, note,
@@ -995,7 +946,6 @@ static void test_barrier_stage_verdicts(void)
 		FAIL("the note does not say where the refusal is written");
 		return;
 	}
-	PASS();
 
 	TEST("a running agent is not read as a failed one");
 	if (probe_pcr14_barrier_stage(PROBE_PCR14_OTHER, 1, 1, 1, 0, note,
@@ -1003,7 +953,6 @@ static void test_barrier_stage_verdicts(void)
 		FAIL("an earlier failed start outweighed the running agent");
 		return;
 	}
-	PASS();
 
 	TEST("a pristine register still says the lock has not run");
 	if (probe_pcr14_barrier_stage(PROBE_PCR14_ZERO, 0, 0, 0, 0, note,
@@ -1011,7 +960,6 @@ static void test_barrier_stage_verdicts(void)
 		FAIL("no lock this boot needs a reboot");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -1064,24 +1012,32 @@ static void test_agent_paused_reader(void)
 		FAIL("cannot write the snapshot");
 		return;
 	}
-	if (probe_agent_paused_at(path, spent) != 1)
+	if (probe_agent_paused_at(path, spent) != PROBE_AGENT_PAUSED)
 		FAIL("the agent's own pause record is not recognised");
-	else
-		PASS();
+
+	TEST("a commitment spent by a failed run is not read as a pause");
+	if (write_snapshot(path, spent,
+			   LOTA_CLOCK_STATE_FLAG_INITRAMFS_LOCK |
+				   LOTA_CLOCK_STATE_FLAG_ERROR_POISON) != 0 ||
+	    probe_agent_paused_at(path, spent) != PROBE_AGENT_SPENT_BY_ERROR)
+		FAIL("a failed run's poison reads as a pause");
+	if (write_snapshot(path, spent,
+			   LOTA_CLOCK_STATE_FLAG_INITRAMFS_LOCK |
+				   LOTA_CLOCK_STATE_FLAG_SHUTDOWN_POISON) !=
+	    0) {
+		FAIL("cannot write the snapshot");
+		return;
+	}
 
 	TEST("a register moved on since the pause is not a pause");
 	if (probe_agent_paused_at(path, other) != 0)
 		FAIL("a later extend still reads as paused");
-	else
-		PASS();
 
 	TEST("a snapshot without the pause flag is not a pause");
 	if (write_snapshot(path, spent, LOTA_CLOCK_STATE_FLAG_INITRAMFS_LOCK) !=
 		    0 ||
 	    probe_agent_paused_at(path, spent) != 0)
 		FAIL("an ordinary commitment reads as paused");
-	else
-		PASS();
 
 	TEST("a short or missing snapshot is not a pause");
 	fd = open(path, O_WRONLY | O_TRUNC);
@@ -1098,8 +1054,6 @@ static void test_agent_paused_reader(void)
 	unlink(path);
 	if (probe_agent_paused_at(path, spent) != 0)
 		FAIL("no snapshot reads as paused");
-	else
-		PASS();
 }
 
 static int barrier_says(int agent_active, int agent_failed, int agent_paused,
@@ -1111,11 +1065,11 @@ static int barrier_says(int agent_active, int agent_failed, int agent_paused,
 	if (probe_pcr14_barrier_stage(PROBE_PCR14_OTHER, 1, agent_active,
 				      agent_failed, agent_paused, note,
 				      sizeof(note)) != want) {
-		FAIL(note);
+		FAIL("%s", note);
 		return 0;
 	}
 	if ((has && !strstr(note, has)) || (lacks && strstr(note, lacks))) {
-		FAIL(note);
+		FAIL("%s", note);
 		return 0;
 	}
 	return 1;
@@ -1124,20 +1078,20 @@ static int barrier_says(int agent_active, int agent_failed, int agent_paused,
 static void test_barrier_after_a_pause(void)
 {
 	TEST("a paused agent's refused start is cleared by a reboot");
-	if (barrier_says(0, 1, 1, STAGE_REBOOT, "--resume", "does not clear"))
-		PASS();
+	barrier_says(0, 1, 1, STAGE_REBOOT, "--resume", "does not clear");
 
 	TEST("a paused agent nobody restarted is not stale state");
-	if (barrier_says(0, 0, 1, STAGE_REBOOT, "paused", "earlier agent run"))
-		PASS();
+	barrier_says(0, 0, 1, STAGE_REBOOT, "paused", "earlier agent run");
 
 	TEST("a refusal without a pause still names the log");
-	if (barrier_says(0, 1, 0, STAGE_BLOCKED, "journalctl", NULL))
-		PASS();
+	barrier_says(0, 1, 0, STAGE_BLOCKED, "journalctl", NULL);
+
+	TEST("a commitment spent by an error points to the log, not --resume");
+	barrier_says(0, 1, PROBE_AGENT_SPENT_BY_ERROR, STAGE_BLOCKED,
+		     "journalctl", "paused");
 
 	TEST("a running agent outweighs an old pause record");
-	if (barrier_says(1, 0, 1, STAGE_DONE, NULL, NULL))
-		PASS();
+	barrier_says(1, 0, 1, STAGE_DONE, NULL, NULL);
 }
 
 /*
@@ -1156,7 +1110,6 @@ static void test_conf_profile_count(void)
 		FAIL("wrong count");
 		return;
 	}
-	PASS();
 
 	TEST("a configuration naming no publisher counts none");
 	if (probe_conf_buf_profile_count("log_level = debug\n") != 0 ||
@@ -1165,7 +1118,58 @@ static void test_conf_profile_count(void)
 		FAIL("false positive");
 		return;
 	}
-	PASS();
+}
+
+static void test_read_text(void)
+{
+	char path[64];
+	char buf[16];
+	int fd;
+
+	snprintf(path, sizeof(path), "/tmp/lota-inst-read.%d", (int)getpid());
+
+	TEST("read_text: a missing file is -ENOENT");
+	unlink(path);
+	if (probe_read_text(path, buf, sizeof(buf)) != -ENOENT) {
+		FAIL("missing file not -ENOENT");
+		return;
+	}
+
+	TEST("read_text: a file that fills the buffer exactly is read");
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd < 0 || write(fd, "0123456789abcde", 15) != 15) {
+		FAIL("cannot write the file");
+		goto out;
+	}
+	close(fd);
+	if (probe_read_text(path, buf, sizeof(buf)) != 15 ||
+	    strcmp(buf, "0123456789abcde") != 0) {
+		FAIL("exact fit not read whole");
+		goto out;
+	}
+
+	TEST("read_text: a file larger than the buffer is -EFBIG");
+	fd = open(path, O_WRONLY | O_APPEND);
+	if (fd < 0 || write(fd, "f", 1) != 1) {
+		FAIL("cannot extend the file");
+		goto out;
+	}
+	close(fd);
+	if (probe_read_text(path, buf, sizeof(buf)) != -EFBIG) {
+		FAIL("oversized file not -EFBIG");
+		goto out;
+	}
+
+	TEST("read_text: a directory is an error");
+	unlink(path);
+	if (mkdir(path, 0700) < 0 ||
+	    probe_read_text(path, buf, sizeof(buf)) >= 0) {
+		FAIL("directory read as text");
+		goto out;
+	}
+out:
+	unlink(path);
+	rmdir(path);
 }
 
 /*
@@ -1183,35 +1187,183 @@ static void test_conf_profile_count(void)
 static void test_selfcheck_plan(void)
 {
 	TEST("a verifier and no publishers is one round against it");
-	if (probe_selfcheck_plan("verifier.example", 0) !=
+	if (probe_selfcheck_plan("verifier.example", 0, false) !=
 	    SELFCHECK_ONE_ROUND) {
 		FAIL("named verifier did not produce a round");
 		return;
 	}
-	PASS();
 
 	TEST("no verifier named leaves the round to the first title");
-	if (probe_selfcheck_plan(NULL, 0) != SELFCHECK_SKIP_NO_VERIFIER ||
-	    probe_selfcheck_plan("", 0) != SELFCHECK_SKIP_NO_VERIFIER) {
+	if (probe_selfcheck_plan(NULL, 0, false) !=
+		    SELFCHECK_SKIP_NO_VERIFIER ||
+	    probe_selfcheck_plan("", 0, false) != SELFCHECK_SKIP_NO_VERIFIER) {
 		FAIL("an unnamed verifier was treated as named");
 		return;
 	}
-	PASS();
 
-	TEST("configured publishers are the target list, so no verifier is named");
-	if (probe_selfcheck_plan("verifier.example", 5) !=
+	TEST("configured publishers are the targets, so no verifier is named");
+	if (probe_selfcheck_plan("verifier.example", 5, false) !=
 	    SELFCHECK_PUBLISHERS_REPORT) {
 		FAIL("the self-check still names one verifier");
 		return;
 	}
-	PASS();
 
 	TEST("publishers decide even when no verifier was given");
-	if (probe_selfcheck_plan(NULL, 5) != SELFCHECK_PUBLISHERS_REPORT) {
+	if (probe_selfcheck_plan(NULL, 5, false) !=
+	    SELFCHECK_PUBLISHERS_REPORT) {
 		FAIL("a host with publishers was told a title would do it");
 		return;
 	}
-	PASS();
+
+	/*
+	 * A fleet install records its verifier as a profile, and the loop is
+	 * what reports to it from then on: a one-shot round proves a process
+	 * that does not run after the installer exits.
+	 */
+	TEST("the fleet profile is proven by the loop that reports to it");
+	if (probe_selfcheck_plan("verifier.example", 1, true) !=
+	    SELFCHECK_LOOP_REPORTS) {
+		FAIL("the fleet verifier was not waited on through the loop");
+		return;
+	}
+
+	TEST("a fleet profile without a verifier has nobody to report to");
+	if (probe_selfcheck_plan(NULL, 1, true) !=
+	    SELFCHECK_PUBLISHERS_REPORT) {
+		FAIL("a token-only fleet was waited on");
+		return;
+	}
+}
+
+/*
+ * A fleet install enrolled with the operator's CA and wrote nothing into
+ * lota.conf, so after the reboot the loop had no target and the publisher
+ * it had enrolled with was invisible to the daemon.
+ * Whether the anchor is recorded is read from each profile's ca_cert.
+ */
+static void test_conf_profile_anchor(void)
+{
+	static const char conf[] = "log_level = debug\n"
+				   "ca_cert = /etc/lota/top.pem\n"
+				   "[profile \"pubA\"]\n"
+				   "ca = ca.a.example\n"
+				   "ca_cert = /etc/lota/a.pem\n"
+				   "[profile \"pubB\"]\n"
+				   "# ca_cert = /etc/lota/commented.pem\n"
+				   "ca-cert = /etc/lota/b.pem  \n"
+				   "[profile \"pubC\"]\n"
+				   "ca = ca.c.example\n";
+	char out[256];
+
+	TEST("each profile's anchor is read from its own section");
+	if (probe_conf_buf_profile_anchor(conf, 0, out, sizeof(out)) != 1 ||
+	    strcmp(out, "/etc/lota/a.pem") != 0) {
+		FAIL("first profile's anchor");
+		return;
+	}
+	if (probe_conf_buf_profile_anchor(conf, 1, out, sizeof(out)) != 1 ||
+	    strcmp(out, "/etc/lota/b.pem") != 0) {
+		FAIL("hyphenated key, comment or trailing blank");
+		return;
+	}
+
+	TEST("a profile without an anchor, or past the last, has none");
+	if (probe_conf_buf_profile_anchor(conf, 2, out, sizeof(out)) != 0 ||
+	    probe_conf_buf_profile_anchor(conf, 3, out, sizeof(out)) != 0 ||
+	    probe_conf_buf_profile_anchor(NULL, 0, out, sizeof(out)) != 0) {
+		FAIL("an anchor was invented");
+		return;
+	}
+
+	TEST("the top-level anchor is not a profile's");
+	if (probe_conf_buf_profile_anchor("ca_cert = /etc/lota/top.pem\n", 0,
+					  out, sizeof(out)) != 0) {
+		FAIL("top-level key read as a profile");
+		return;
+	}
+}
+
+/*
+ * The loop's status names how many publishers it attested to.
+ * Until it has picked up the profile the installer wrote, that count is
+ * short of the profiles that report continuously, so a status left over
+ * from before the reload is not taken for the fleet's.
+ */
+static void test_conf_continuous_count(void)
+{
+	TEST("only continuous profiles with a verifier are counted");
+	if (probe_conf_buf_continuous_count("[profile \"session\"]\n"
+					    "verifier = v.session.example\n"
+					    "[profile \"fleet\"]\n"
+					    "reporting = continuous\n"
+					    "verifier = v.fleet.example\n"
+					    "[profile \"tokens\"]\n"
+					    "reporting = continuous\n"
+					    "verifier = none\n"
+					    "[profile \"fleet2\"]\n"
+					    "verifier = v.fleet2.example\n"
+					    "reporting = continuous\n") != 2) {
+		FAIL("wrong count");
+		return;
+	}
+
+	TEST("top-level keys are not a profile");
+	if (probe_conf_buf_continuous_count("reporting = continuous\n"
+					    "verifier = v.example\n") != 0 ||
+	    probe_conf_buf_continuous_count(NULL) != 0) {
+		FAIL("false positive");
+		return;
+	}
+}
+
+static void test_attest_status_covers(void)
+{
+	TEST("an attested status covering every publisher is accepted");
+	if (!probe_attest_status_covers(
+		    "Attested (1 publisher), valid until 1700000000", NULL,
+		    1) ||
+	    !probe_attest_status_covers(
+		    "Attested (3 publishers), valid until 1700000000", NULL,
+		    2)) {
+		FAIL("attested status refused");
+		return;
+	}
+
+	TEST("a status short of the expected count is not the fleet's");
+	if (probe_attest_status_covers(
+		    "Attested (1 publisher), valid until 1700000000", NULL,
+		    2) ||
+	    probe_attest_status_covers("Idle: no publisher configured", NULL,
+				       1) ||
+	    probe_attest_status_covers("Attestation incomplete", NULL, 1) ||
+	    probe_attest_status_covers("Attested (x publishers)", NULL, 1) ||
+	    probe_attest_status_covers("", NULL, 1) ||
+	    probe_attest_status_covers(NULL, NULL, 1)) {
+		FAIL("unattested status accepted");
+		return;
+	}
+
+	/*
+	 * A host that already attested to one publisher reads the same count
+	 * after the reload that swaps it for the fleet's, until the loop has
+	 * taken the reload: only a status other than the one read before it
+	 * is the fleet's round.
+	 */
+	TEST("the status from before the reload is not taken for a new round");
+	if (probe_attest_status_covers(
+		    "Attested (1 publisher), valid until 1700000000",
+		    "Attested (1 publisher), valid until 1700000000", 1)) {
+		FAIL("stale status accepted");
+		return;
+	}
+	if (!probe_attest_status_covers(
+		    "Attested (1 publisher), valid until 1700000300",
+		    "Attested (1 publisher), valid until 1700000000", 1) ||
+	    !probe_attest_status_covers(
+		    "Attested (1 publisher), valid until 1700000300", "", 1)) {
+		FAIL("new round refused");
+		return;
+	}
 }
 
 /*
@@ -1239,8 +1391,6 @@ static void test_named_files(void)
 		note[0] = '\0';
 		if (probe_named_files(files, 2, note, sizeof(note)) != 0)
 			FAIL("a NULL path was treated as a missing file");
-		else
-			PASS();
 	}
 
 	fd = mkstemp(tmp);
@@ -1258,8 +1408,6 @@ static void test_named_files(void)
 		} else if (probe_named_files(files, 1, note, sizeof(note)) !=
 			   0) {
 			FAIL("a readable file was refused");
-		} else {
-			PASS();
 		}
 	}
 
@@ -1279,9 +1427,66 @@ static void test_named_files(void)
 			FAIL("the refusal does not name the flag");
 		else if (!strstr(note, "/nonexistent/lota-key.pub"))
 			FAIL("the refusal does not name the path");
-		else
-			PASS();
 	}
+
+	if (fd >= 0)
+		unlink(tmp);
+}
+
+/*
+ * The initrd stage holds an image current only when its helper is the
+ * installed one byte for byte; an upgrade changes the bytes, not the name.
+ */
+static void test_file_equals(void)
+{
+	char tmp[] = "/tmp/lota_equals_XXXXXX";
+	static char body[6000];
+	static char other[6000];
+	int fd;
+
+	for (size_t i = 0; i < sizeof(body); i++)
+		body[i] = (char)(i * 7);
+	memcpy(other, body, sizeof(other));
+	other[5000] ^= 1;
+
+	fd = mkstemp(tmp);
+	if (fd >= 0) {
+		if (write(fd, body, sizeof(body)) != (ssize_t)sizeof(body)) {
+			close(fd);
+			unlink(tmp);
+			fd = -1;
+		} else {
+			close(fd);
+		}
+	}
+
+	TEST("a file equal to the buffer matches");
+	if (fd < 0)
+		FAIL("cannot create a temporary file");
+	else if (probe_file_equals(tmp, body, sizeof(body)) != 1)
+		FAIL("equal bytes were reported as different");
+
+	TEST("a file of another length does not match");
+	if (fd < 0)
+		FAIL("cannot create a temporary file");
+	else if (probe_file_equals(tmp, body, sizeof(body) - 1) != 0 ||
+		 probe_file_equals(tmp, body, 0) != 0)
+		FAIL("a length mismatch was reported as equal");
+
+	TEST("one byte changed past the first read does not match");
+	if (fd < 0)
+		FAIL("cannot create a temporary file");
+	else if (probe_file_equals(tmp, other, sizeof(other)) != 0)
+		FAIL("a changed byte was reported as equal");
+
+	TEST("a missing file is an error");
+	if (probe_file_equals("/nonexistent/lota-pcr14-lock", body,
+			      sizeof(body)) != -ENOENT)
+		FAIL("a missing file did not report ENOENT");
+
+	TEST("a directory does not match");
+	if (probe_file_equals("/", body, 0) != 0)
+		FAIL("a directory was reported as equal");
 
 	if (fd >= 0)
 		unlink(tmp);
@@ -1297,29 +1502,22 @@ static void test_ima_mode_blocking(void)
 	TEST("a Secure Boot host appraises whatever the cmdline says");
 	if (!probe_ima_mode_blocking(1, "ro quiet ima_appraise=off"))
 		FAIL("the discarded parameter decided the mode");
-	else
-		PASS();
 
 	TEST("a Secure Boot host with no parameter still appraises");
 	if (!probe_ima_mode_blocking(1, "ro quiet"))
 		FAIL("the kernel's own default was read as absent");
-	else
-		PASS();
 
 	TEST("without Secure Boot the parameter is the answer");
-	if (!probe_ima_mode_blocking(0, "ro quiet ima_appraise=fix"))
-		FAIL("a honoured fix mode was refused");
-	else if (probe_ima_mode_blocking(0, "ro quiet ima_appraise=log"))
+	if (!probe_ima_mode_blocking(0, "ro quiet ima_appraise=enforce"))
+		FAIL("a honoured enforce mode was refused");
+	else if (probe_ima_mode_blocking(0, "ro quiet ima_appraise=fix"))
 		FAIL("a non-blocking mode passed");
-	else
-		PASS();
 }
 
 /*
- * The scope stage, which exists because the agent's startup gate reads the loaded
- * policy and the installer used to read only the cmdline. The unknown case
- * matters as much as the missing one: a kernel that publishes no policy is a host
- * the agent starts on, so the stage must not stop the install there.
+ * The scope stage reports what tokens will say about exec appraisal.
+ * The agent starts on any scope, so only a probe that could not look
+ * is an error.
  */
 static void test_ima_scope_stage_verdicts(void)
 {
@@ -1330,13 +1528,10 @@ static void test_ima_scope_stage_verdicts(void)
 	scope = (struct probe_ima_scope){ .scope = PROBE_IMA_SCOPE_EXEC,
 					  .is_root = 1 };
 	if (probe_ima_scope_stage(&scope, note, sizeof(note)) != STAGE_DONE)
-		FAIL("the scope the gate asks for was reported as work");
-	else
-		PASS();
+		FAIL("an appraised scope was reported as work");
 
-	TEST("an unappraised host whose agent verity holds is reported, not stopped");
+	TEST("an unappraised host is reported, not stopped");
 	scope = (struct probe_ima_scope){ .scope = PROBE_IMA_SCOPE_NONE,
-					  .agent_verity = 1,
 					  .is_root = 1 };
 	if (probe_ima_scope_stage(&scope, note, sizeof(note)) != STAGE_DONE)
 		FAIL("an install the agent would complete was stopped");
@@ -1344,78 +1539,65 @@ static void test_ima_scope_stage_verdicts(void)
 		FAIL("the note does not name the bit that carries the state");
 	else if (!strstr(note, "signatures"))
 		FAIL("the note does not name what the host is missing");
-	else
-		PASS();
-
-	TEST("without verity an unappraised host stops the install");
-	scope = (struct probe_ima_scope){ .scope = PROBE_IMA_SCOPE_NONE,
-					  .is_root = 1 };
-	if (probe_ima_scope_stage(&scope, note, sizeof(note)) != STAGE_BLOCKED)
-		FAIL("the host the agent refuses was walked past");
-	else if (!strstr(note, "refuses to start"))
-		FAIL("the note does not say what the host cannot do");
-	else
-		PASS();
 
 	TEST("an unsigned host is told a rule set would refuse everything");
 	scope = (struct probe_ima_scope){ .scope = PROBE_IMA_SCOPE_NONE,
 					  .secureboot = 1,
 					  .is_root = 1 };
-	if (probe_ima_scope_stage(&scope, note, sizeof(note)) != STAGE_BLOCKED)
+	if (probe_ima_scope_stage(&scope, note, sizeof(note)) != STAGE_DONE)
 		FAIL("the verdict changed with the reason");
 	else if (!strstr(note, "enforce"))
 		FAIL("the note does not say which mode a Secure Boot host "
 		     "appraises in");
 	else if (!strstr(note, "next boot would refuse them"))
 		FAIL("the note does not say what widening the scope costs");
-	else
-		PASS();
 
 	TEST("a host that already signs its executables is told so");
 	scope = (struct probe_ima_scope){ .scope = PROBE_IMA_SCOPE_NONE,
 					  .agent_signed = 1,
 					  .is_root = 1 };
-	if (probe_ima_scope_stage(&scope, note, sizeof(note)) != STAGE_BLOCKED)
-		FAIL("a signed host still needs the rules");
+	if (probe_ima_scope_stage(&scope, note, sizeof(note)) != STAGE_DONE)
+		FAIL("the verdict changed with the reason");
 	else if (strstr(note, "carry no signature"))
 		FAIL("a signing host was told it signs nothing");
-	else
-		PASS();
 
 	TEST("the longest report still fits the note");
 	scope = (struct probe_ima_scope){ .scope = PROBE_IMA_SCOPE_NONE,
 					  .policy_signed = 1,
 					  .secureboot = 1,
 					  .agent_signed = 1,
-					  .agent_verity = 1,
 					  .is_root = 1 };
 	probe_ima_scope_stage(&scope, note, sizeof(note));
 	if (strlen(note) >= sizeof(note) - 1)
 		FAIL("the note was truncated, losing its last clause");
 	else if (!strstr(note, ".ima keyring"))
 		FAIL("the route out did not survive to the end of the note");
-	else
-		PASS();
 
 	TEST("a signed-policy host is told why a rule set cannot be loaded");
 	scope = (struct probe_ima_scope){ .scope = PROBE_IMA_SCOPE_NONE,
 					  .policy_signed = 1,
 					  .is_root = 1 };
-	if (probe_ima_scope_stage(&scope, note, sizeof(note)) != STAGE_BLOCKED)
+	if (probe_ima_scope_stage(&scope, note, sizeof(note)) != STAGE_DONE)
 		FAIL("the verdict changed with the reason");
 	else if (!strstr(note, "POLICY_CHECK"))
 		FAIL("the note does not name the rule that refuses the write");
-	else
-		PASS();
 
-	TEST("a kernel publishing no policy leaves the mode deciding");
+	TEST("a kernel without IMA appraisal is reported, not stopped");
+	scope = (struct probe_ima_scope){ .scope = PROBE_IMA_SCOPE_EXEC,
+					  .no_appraisal = 1,
+					  .is_root = 1 };
+	if (probe_ima_scope_stage(&scope, note, sizeof(note)) != STAGE_DONE)
+		FAIL("a host the agent starts on was blocked by the installer");
+	else if (!strstr(note, "no IMA appraisal") ||
+		 strstr(note, "tokens can say"))
+		FAIL("appraise read as appraisal on a kernel without it");
+
+	TEST("a kernel publishing no policy is reported, not stopped");
 	scope = (struct probe_ima_scope){ .scope = -ENOTSUP, .is_root = 1 };
 	if (probe_ima_scope_stage(&scope, note, sizeof(note)) != STAGE_DONE)
 		FAIL("a host the agent starts on was blocked by the installer");
-	else if (!strstr(note, "unverified"))
+	else if (!strstr(note, "cannot be checked"))
 		FAIL("the note does not say the scope went unchecked");
-	else
-		PASS();
 
 	TEST("an unprivileged read is a caller problem, not a host verdict");
 	scope = (struct probe_ima_scope){ .scope = -EACCES, .is_root = 0 };
@@ -1423,8 +1605,6 @@ static void test_ima_scope_stage_verdicts(void)
 		FAIL("a probe that could not look reported about the host");
 	else if (!strstr(note, "root"))
 		FAIL("the note does not say how to get an answer");
-	else
-		PASS();
 }
 
 /* The reader behind that verdict, over the two policies a host actually loads */
@@ -1456,8 +1636,6 @@ static void test_ima_policy_scope_reader(void)
 		FAIL("a measure-only policy was read as appraising exec");
 	else if (signed_policy != 1)
 		FAIL("the POLICY_CHECK rule was not seen");
-	else
-		PASS();
 
 	TEST("the built-in appraisal policy answers the scope question");
 	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -1475,35 +1653,325 @@ static void test_ima_policy_scope_reader(void)
 		FAIL("a rule naming no hook was not counted for exec");
 	else if (signed_policy != 0)
 		FAIL("a policy that signs nothing was reported as signing");
-	else
-		PASS();
 
 	TEST("a policy nothing publishes is told apart from an empty one");
 	if (probe_ima_policy_scope("/nonexistent/ima/policy", &signed_policy) !=
 	    -ENOENT)
 		FAIL("the read failure was not passed up as an errno");
-	else
-		PASS();
+
+	TEST("any appraise rule, on any hook, keeps enforce off the cmdline");
+	{
+		static const struct {
+			const char *policy;
+			int want;
+		} cases[] = {
+			{ "measure func=BPRM_CHECK\n"
+			  "dont_appraise fsmagic=0x9fa0\n",
+			  0 },
+			{ "appraise func=MMAP_CHECK mask=MAY_EXEC "
+			  "appraise_type=imasig \n",
+			  1 },
+			{ "appraise func=POLICY_CHECK appraise_type=imasig \n",
+			  1 },
+			{ "appraise fowner=0\n", 1 },
+			{ "", 0 },
+		};
+		int bad = -1;
+
+		for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+			size_t len = strlen(cases[i].policy);
+
+			fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+			if (fd < 0 ||
+			    write(fd, cases[i].policy, len) != (ssize_t)len ||
+			    probe_ima_policy_appraises(path) != cases[i].want) {
+				bad = (int)i;
+				if (fd >= 0)
+					close(fd);
+				break;
+			}
+			close(fd);
+		}
+		if (bad >= 0)
+			FAIL("a policy was read wrong for its appraise rules");
+		else if (probe_ima_policy_appraises(
+				 "/nonexistent/ima/policy") != -ENOENT)
+			FAIL("an unreadable policy gave no errno");
+	}
 
 	unlink(path);
 }
 
+static void test_cmdline_next_boot_verdicts(void)
+{
+	static const struct {
+		struct probe_floor st;
+		const char *args;
+		enum stage_state want;
+		const char *note;
+	} cases[] = {
+		{ { .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .ima_built = 1,
+		    .appraises = 1 },
+		  "ro ima_appraise=enforce",
+		  STAGE_BLOCKED,
+		  "puts IMA appraisal in enforce" },
+		{ { .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .ima_built = 1,
+		    .appraises = 1 },
+		  "ro quiet",
+		  STAGE_BLOCKED,
+		  "puts IMA appraisal in enforce" },
+		{ { .lockdown_ok = 1, .ima_built = 1, .appraises = 1 },
+		  "ro ima_appraise=enforce",
+		  STAGE_BLOCKED,
+		  "rerunning the installer adds: module.sig_enforce=1." },
+		{ { .ima_built = 1, .appraises = 1 },
+		  "ro ima_appraise=enforce lockdown=integrity",
+		  STAGE_BLOCKED,
+		  "adds: module.sig_enforce=1." },
+		{ { .ima_built = 1, .appraises = 1 },
+		  "ro ima_appraise=enforce",
+		  STAGE_BLOCKED,
+		  "adds: module.sig_enforce=1 lockdown=integrity." },
+		{ { .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .ima_built = 1,
+		    .appraises = 1 },
+		  "ro ima_appraise=fix",
+		  STAGE_BLOCKED,
+		  "so it is not added" },
+		{ { .lockdown_ok = 1, .ima_built = 1, .appraises = 1 },
+		  "ro ima_appraise=fix",
+		  STAGE_PENDING,
+		  "is not added" },
+		{ { .sig_ok = 1, .lockdown_ok = 1, .ima_built = 1 },
+		  "ro ima_appraise=enforce",
+		  STAGE_REBOOT,
+		  "is configured" },
+		{ { .ima_ok = 1,
+		    .lockdown_ok = 1,
+		    .secureboot = 1,
+		    .ima_built = 1,
+		    .appraises = 1 },
+		  "ro module.sig_enforce=1",
+		  STAGE_REBOOT,
+		  "is configured" },
+		{ { .lockdown_ok = 1, .ima_built = 1 },
+		  NULL,
+		  STAGE_PENDING,
+		  "lacks: ima_appraise module" },
+	};
+	static const struct probe_floor sig_in_args = { .lockdown_ok = 1,
+							.ima_built = 1,
+							.appraises = 1 };
+	char note[512];
+	int bad = -1;
+
+	TEST("cmdline stage never sends a policy that appraises into enforce");
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		note[0] = '\0';
+		if (probe_cmdline_next_boot_stage(&cases[i].st, cases[i].args,
+						  note, sizeof(note)) !=
+			    cases[i].want ||
+		    !strstr(note, cases[i].note)) {
+			bad = (int)i;
+			break;
+		}
+	}
+	if (bad >= 0)
+		FAIL("a floor and cmdline got the wrong verdict");
+	else if (probe_cmdline_next_boot_stage(&cases[0].st, cases[0].args,
+					       note,
+					       sizeof(note)) != STAGE_BLOCKED ||
+		 strstr(note, "rerunning"))
+		FAIL("a blocked floor with nothing missing named an addition");
+	else if (probe_cmdline_next_boot_stage(&sig_in_args,
+					       "ro ima_appraise=enforce "
+					       "module.sig_enforce=1",
+					       note,
+					       sizeof(note)) != STAGE_BLOCKED ||
+		 strstr(note, "rerunning"))
+		FAIL("a parameter on the cmdline was named an addition");
+	else if (probe_cmdline_next_boot_stage(NULL, "ro", note,
+					       sizeof(note)) != STAGE_ERROR)
+		FAIL("a missing floor was not an error");
+}
+
+static void test_iommu_table(void)
+{
+	char dir[128];
+	char tables[192];
+	char cmd[320];
+	int fd;
+
+	snprintf(dir, sizeof(dir), "/tmp/lota-inst-acpi.%d", (int)getpid());
+	snprintf(tables, sizeof(tables), "%s/sys/firmware/acpi/tables", dir);
+	snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", tables);
+	if (system(cmd) != 0) {
+		TEST("the ACPI table names the IOMMU vendor");
+		FAIL("cannot create the ACPI tree");
+		return;
+	}
+
+	TEST("firmware with no DMAR or IVRS describes no IOMMU");
+	if (probe_iommu_table_at(dir) != PROBE_IOMMU_TABLE_NONE)
+		FAIL("an empty table directory named an IOMMU");
+
+	TEST("an IVRS table is AMD-Vi, a DMAR table Intel VT-d");
+	snprintf(cmd, sizeof(cmd), "%s/IVRS", tables);
+	fd = open(cmd, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd >= 0)
+		close(fd);
+	if (probe_iommu_table_at(dir) != PROBE_IOMMU_TABLE_IVRS) {
+		FAIL("IVRS was not read as AMD-Vi");
+		goto cleanup;
+	}
+	snprintf(cmd, sizeof(cmd), "%s/IVRS", tables);
+	unlink(cmd);
+	snprintf(cmd, sizeof(cmd), "%s/DMAR", tables);
+	fd = open(cmd, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd >= 0)
+		close(fd);
+	if (probe_iommu_table_at(dir) != PROBE_IOMMU_TABLE_DMAR)
+		FAIL("DMAR was not read as Intel VT-d");
+
+cleanup:
+	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+	if (system(cmd) != 0)
+		fprintf(stderr, "warning: cleanup failed\n");
+}
+
+static void test_cmdline_iommu_verdicts(void)
+{
+	static const struct {
+		struct probe_floor st;
+		const char *args;
+		enum stage_state want;
+		const char *note;
+	} cases[] = {
+		{ { .ima_ok = 1,
+		    .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .iommu_off = 1,
+		    .iommu_table = PROBE_IOMMU_TABLE_DMAR },
+		  "ro quiet",
+		  STAGE_PENDING,
+		  "lacks: IOMMU DMA remapping" },
+		{ { .ima_ok = 1,
+		    .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .iommu_off = 1,
+		    .iommu_table = PROBE_IOMMU_TABLE_DMAR },
+		  "ro intel_iommu=on",
+		  STAGE_REBOOT,
+		  "is configured" },
+		{ { .ima_ok = 1,
+		    .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .iommu_off = 1,
+		    .iommu_table = PROBE_IOMMU_TABLE_DMAR },
+		  "ro intel_iommu=on iommu=pt",
+		  STAGE_PENDING,
+		  "lacks: IOMMU DMA remapping" },
+		{ { .ima_ok = 1,
+		    .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .iommu_off = 1,
+		    .iommu_table = PROBE_IOMMU_TABLE_IVRS },
+		  "ro amd_iommu=off",
+		  STAGE_PENDING,
+		  "lacks: IOMMU DMA remapping" },
+		{ { .ima_ok = 1,
+		    .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .iommu_off = 1,
+		    .iommu_table = PROBE_IOMMU_TABLE_IVRS },
+		  "ro quiet",
+		  STAGE_REBOOT,
+		  "is configured" },
+		{ { .sig_ok = 1, .lockdown_ok = 1, .iommu_off = 1 },
+		  "ro intel_iommu=on",
+		  STAGE_BLOCKED,
+		  "firmware describes none" },
+		{ { .ima_ok = 1,
+		    .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .iommu_off = 1,
+		    .iommu_table = PROBE_IOMMU_TABLE_DMAR,
+		    .iommu_tried = 1 },
+		  "ro intel_iommu=on",
+		  STAGE_BLOCKED,
+		  "carries the IOMMU arguments" },
+		{ { .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .ima_built = 1,
+		    .appraises = 1,
+		    .iommu_off = 1,
+		    .iommu_table = PROBE_IOMMU_TABLE_DMAR },
+		  NULL,
+		  STAGE_PENDING,
+		  "IOMMU DMA remapping (ima_appraise=enforce is not added" },
+		{ { .sig_ok = 1,
+		    .lockdown_ok = 1,
+		    .ima_built = 1,
+		    .appraises = 1,
+		    .iommu_off = 1,
+		    .iommu_table = PROBE_IOMMU_TABLE_DMAR },
+		  "ro ima_appraise=enforce",
+		  STAGE_BLOCKED,
+		  "rerunning the installer adds: IOMMU DMA remapping." },
+	};
+	static const struct probe_floor whole = { .ima_ok = 1,
+						  .sig_ok = 1,
+						  .lockdown_ok = 1 };
+	struct probe_floor no_iommu = whole;
+	char note[512];
+	int bad = -1;
+
+	no_iommu.iommu_off = 1;
+
+	TEST("cmdline stage turns the IOMMU on, or names the firmware");
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		note[0] = '\0';
+		if (probe_cmdline_next_boot_stage(&cases[i].st, cases[i].args,
+						  note, sizeof(note)) !=
+			    cases[i].want ||
+		    !strstr(note, cases[i].note)) {
+			bad = (int)i;
+			break;
+		}
+	}
+	if (bad >= 0)
+		FAIL("an IOMMU state and cmdline got the wrong verdict");
+
+	TEST("the floor is not complete while the IOMMU remaps no DMA");
+	if (!probe_floor_complete(&whole))
+		FAIL("the whole floor was not complete");
+	else if (probe_floor_complete(&no_iommu))
+		FAIL("a floor without IOMMU remapping was complete");
+	else if (probe_floor_complete(NULL))
+		FAIL("a missing floor was complete");
+}
+
 int main(void)
 {
-	printf("installer probe helpers:\n");
+	test_begin("installer probe");
 
 	test_pcr14_baseline_path_is_the_shipped_one();
 	test_pcr14_lock_value_baseline_aware();
 	test_hex_to_bytes();
 	test_cmdline_ima();
 	test_cmdline_token();
-	test_conf_key();
 	test_conf_profile_count();
+	test_read_text();
 	test_selfcheck_plan();
+	test_conf_profile_anchor();
+	test_conf_continuous_count();
+	test_attest_status_covers();
 	test_esrt_present();
-	test_fstype_magic_mapping();
-	test_fs_verity_capability();
-	test_verity_remediation_per_fs();
 	test_machine_description();
 	test_efivar_payload();
 	test_secureboot_remediation();
@@ -1511,6 +1979,8 @@ int main(void)
 	test_secureboot_remediation_fits_a_note();
 	test_auto_bringup_opt_in();
 	test_manifest_line();
+	test_port_needs_label();
+	test_selinux_unmet_note();
 	test_installed_kernels();
 	test_barrier_stage_verdicts();
 	test_agent_paused_reader();
@@ -1518,8 +1988,11 @@ int main(void)
 	test_ima_mode_blocking();
 	test_ima_scope_stage_verdicts();
 	test_ima_policy_scope_reader();
+	test_cmdline_next_boot_verdicts();
+	test_cmdline_iommu_verdicts();
+	test_iommu_table();
 	test_named_files();
+	test_file_equals();
 
-	printf("%d/%d tests passed\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

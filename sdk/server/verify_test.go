@@ -74,10 +74,11 @@ func buildTestToken(t testing.TB, priv *rsa.PrivateKey, validUntil uint64,
 	t.Helper()
 
 	policyDigest := [32]byte{0x11, 0x22, 0x33}
-	runtimeDigest := computeRuntimeProtectDigest(nil)
+	runtimeDigest := computeRuntimeProtectDigest(nil, nil)
 
 	// compute expected nonce = SHA256(valid_until||flags||pcr_mask||nonce||policy_digest)
-	expectedNonce := ComputeTokenQuoteNonce(validUntil, flags, pcrMask, nonce, policyDigest, runtimeDigest, 0)
+	expectedNonce := ComputeTokenQuoteNonce(validUntil, flags, pcrMask,
+		nonce, policyDigest, runtimeDigest, 0)
 
 	// build TPMS_ATTEST with the expected nonce as extraData
 	attestData := buildFakeTPMSAttest(expectedNonce[:], pcrMask, pcrDigest)
@@ -87,7 +88,8 @@ func buildTestToken(t testing.TB, priv *rsa.PrivateKey, validUntil uint64,
 
 	// serialize
 	tok, err := SerializeToken(validUntil, flags, nonce,
-		TPMAlgRSASSA, 0x000B, pcrMask, policyDigest, runtimeDigest, nil, attestData, signature)
+		TPMAlgRSASSA, 0x000B, pcrMask, policyDigest, runtimeDigest, 0,
+		nil, nil, attestData, signature)
 	if err != nil {
 		t.Fatalf("SerializeToken: %v", err)
 	}
@@ -109,13 +111,14 @@ func TestSerializeParseRoundtrip(t *testing.T) {
 	validUntil := uint64(time.Now().Add(2 * time.Minute).Unix())
 	flags := uint32(0x07) // ATTESTED|TPM_OK|IOMMU_OK
 	policyDigest := [32]byte{0xAA, 0xBB}
-	runtimeDigest := computeRuntimeProtectDigest(nil)
+	runtimeDigest := computeRuntimeProtectDigest(nil, nil)
 
 	attestData := []byte("fake-attest-data-for-testing")
 	signature := []byte("fake-signature-for-testing")
 
 	tok, err := SerializeToken(validUntil, flags, nonce,
-		TPMAlgRSASSA, 0x000B, 0x4001, policyDigest, runtimeDigest, nil, attestData, signature)
+		TPMAlgRSASSA, 0x000B, 0x4001, policyDigest, runtimeDigest, 0,
+		nil, nil, attestData, signature)
 	if err != nil {
 		t.Fatalf("SerializeToken: %v", err)
 	}
@@ -253,9 +256,10 @@ func TestVerifyToken_TruncatedAttestRejected(t *testing.T) {
 	flags := uint32(0x07)
 	pcrMask := uint32(0x4001)
 	policyDigest := [32]byte{0x11, 0x22, 0x33}
-	runtimeDigest := computeRuntimeProtectDigest(nil)
+	runtimeDigest := computeRuntimeProtectDigest(nil, nil)
 
-	expectedNonce := ComputeTokenQuoteNonce(validUntil, flags, pcrMask, nonce, policyDigest, runtimeDigest, 0)
+	expectedNonce := ComputeTokenQuoteNonce(validUntil, flags, pcrMask,
+		nonce, policyDigest, runtimeDigest, 0)
 
 	fullAttest := buildFakeTPMSAttest(expectedNonce[:], pcrMask, bytes.Repeat([]byte{0x42}, 32))
 	if len(fullAttest) < 2 {
@@ -267,7 +271,8 @@ func TestVerifyToken_TruncatedAttestRejected(t *testing.T) {
 
 	signature := signAttest(t, key, truncatedAttest)
 	tok, err := SerializeToken(validUntil, flags, nonce,
-		TPMAlgRSASSA, TPMAlgSHA256, pcrMask, policyDigest, runtimeDigest, nil, truncatedAttest, signature)
+		TPMAlgRSASSA, TPMAlgSHA256, pcrMask, policyDigest,
+		runtimeDigest, 0, nil, nil, truncatedAttest, signature)
 	if err != nil {
 		t.Fatalf("SerializeToken: %v", err)
 	}
@@ -278,6 +283,36 @@ func TestVerifyToken_TruncatedAttestRejected(t *testing.T) {
 	}
 	if !errors.Is(err, ErrAttestParse) {
 		t.Fatalf("expected ErrAttestParse, got: %v", err)
+	}
+}
+
+func TestVerifyToken_BadAttestMagic(t *testing.T) {
+	key := generateTestKey(t)
+
+	nonce := [32]byte{0x5C}
+	validUntil := uint64(time.Now().Add(2 * time.Minute).Unix())
+	flags := uint32(0x07)
+	pcrMask := uint32(0x4001)
+	policyDigest := [32]byte{0x11, 0x22, 0x33}
+	runtimeDigest := computeRuntimeProtectDigest(nil, nil)
+
+	expectedNonce := ComputeTokenQuoteNonce(validUntil, flags, pcrMask,
+		nonce, policyDigest, runtimeDigest, 0)
+	attest := buildFakeTPMSAttest(expectedNonce[:], pcrMask,
+		bytes.Repeat([]byte{0x42}, 32))
+	attest[0] ^= 0xFF
+
+	signature := signAttest(t, key, attest)
+	tok, err := SerializeToken(validUntil, flags, nonce,
+		TPMAlgRSASSA, TPMAlgSHA256, pcrMask, policyDigest,
+		runtimeDigest, 0, nil, nil, attest, signature)
+	if err != nil {
+		t.Fatalf("SerializeToken: %v", err)
+	}
+
+	_, err = VerifyToken(tok, &key.PublicKey, nonce[:])
+	if !errors.Is(err, ErrAttestParse) || !errors.Is(err, ErrBadMagic) {
+		t.Fatalf("expected ErrAttestParse and ErrBadMagic: %v", err)
 	}
 }
 
@@ -391,11 +426,12 @@ func TestVerifyToken_RSAPSS(t *testing.T) {
 	validUntil := uint64(time.Now().Add(2 * time.Minute).Unix())
 	flags := uint32(0x07)
 	policyDigest := [32]byte{0x10, 0x20}
-	runtimeDigest := computeRuntimeProtectDigest(nil)
+	runtimeDigest := computeRuntimeProtectDigest(nil, nil)
 	pcrDigest := make([]byte, 32)
 	rand.Read(pcrDigest)
 
-	expectedNonce := computeExpectedNonce(validUntil, flags, 0x4001, nonce, policyDigest, runtimeDigest, 0)
+	expectedNonce := computeExpectedNonce(validUntil, flags, 0x4001, nonce,
+		policyDigest, runtimeDigest, 0)
 	attestData := buildFakeTPMSAttest(expectedNonce[:], 0x4001, pcrDigest)
 
 	// sign with PSS
@@ -410,7 +446,8 @@ func TestVerifyToken_RSAPSS(t *testing.T) {
 	}
 
 	tok, err := SerializeToken(validUntil, flags, nonce,
-		TPMAlgRSAPSS, 0x000B, 0x4001, policyDigest, runtimeDigest, nil, attestData, signature)
+		TPMAlgRSAPSS, 0x000B, 0x4001, policyDigest, runtimeDigest, 0,
+		nil, nil, attestData, signature)
 	if err != nil {
 		t.Fatalf("SerializeToken: %v", err)
 	}
@@ -431,13 +468,14 @@ func TestVerifyToken_RSASSA_SHA384(t *testing.T) {
 	validUntil := uint64(time.Now().Add(2 * time.Minute).Unix())
 	flags := uint32(0x07)
 	policyDigest := [32]byte{0x10, 0x20}
-	runtimeDigest := computeRuntimeProtectDigest(nil)
+	runtimeDigest := computeRuntimeProtectDigest(nil, nil)
 	pcrMask := uint32(0x4001)
 
 	pcrDigest := make([]byte, 32)
 	rand.Read(pcrDigest)
 
-	expectedNonce := computeExpectedNonce(validUntil, flags, pcrMask, nonce, policyDigest, runtimeDigest, 0)
+	expectedNonce := computeExpectedNonce(validUntil, flags, pcrMask, nonce,
+		policyDigest, runtimeDigest, 0)
 	attestData := buildFakeTPMSAttest(expectedNonce[:], pcrMask, pcrDigest)
 
 	digest := sha512.Sum384(attestData)
@@ -447,7 +485,8 @@ func TestVerifyToken_RSASSA_SHA384(t *testing.T) {
 	}
 
 	tok, err := SerializeToken(validUntil, flags, nonce,
-		TPMAlgRSASSA, TPMAlgSHA384, pcrMask, policyDigest, runtimeDigest, nil, attestData, signature)
+		TPMAlgRSASSA, TPMAlgSHA384, pcrMask, policyDigest,
+		runtimeDigest, 0, nil, nil, attestData, signature)
 	if err != nil {
 		t.Fatalf("SerializeToken: %v", err)
 	}
@@ -468,13 +507,14 @@ func TestVerifyToken_UnsupportedHashAlgRejected(t *testing.T) {
 	validUntil := uint64(time.Now().Add(2 * time.Minute).Unix())
 	flags := uint32(0x07)
 	policyDigest := [32]byte{0x10, 0x20}
-	runtimeDigest := computeRuntimeProtectDigest(nil)
+	runtimeDigest := computeRuntimeProtectDigest(nil, nil)
 	pcrMask := uint32(0x4001)
 
 	pcrDigest := make([]byte, 32)
 	rand.Read(pcrDigest)
 
-	expectedNonce := computeExpectedNonce(validUntil, flags, pcrMask, nonce, policyDigest, runtimeDigest, 0)
+	expectedNonce := computeExpectedNonce(validUntil, flags, pcrMask, nonce,
+		policyDigest, runtimeDigest, 0)
 	attestData := buildFakeTPMSAttest(expectedNonce[:], pcrMask, pcrDigest)
 
 	hash := sha256.Sum256(attestData)
@@ -484,7 +524,8 @@ func TestVerifyToken_UnsupportedHashAlgRejected(t *testing.T) {
 	}
 
 	tok, err := SerializeToken(validUntil, flags, nonce,
-		TPMAlgRSASSA, 0x1234, pcrMask, policyDigest, runtimeDigest, nil, attestData, signature)
+		TPMAlgRSASSA, 0x1234, pcrMask, policyDigest, runtimeDigest, 0,
+		nil, nil, attestData, signature)
 	if err != nil {
 		t.Fatalf("SerializeToken: %v", err)
 	}
@@ -498,18 +539,20 @@ func TestVerifyToken_UnsupportedHashAlgRejected(t *testing.T) {
 func TestSerializeToken_Limits(t *testing.T) {
 	nonce := [32]byte{}
 	policyDigest := [32]byte{}
-	runtimeDigest := computeRuntimeProtectDigest(nil)
+	runtimeDigest := computeRuntimeProtectDigest(nil, nil)
 
 	// attest_data too large
 	bigAttest := make([]byte, MaxAttestSize+1)
-	_, err := SerializeToken(0, 0, nonce, 0, 0, 0, policyDigest, runtimeDigest, nil, bigAttest, nil)
+	_, err := SerializeToken(0, 0, nonce, 0, 0, 0, policyDigest,
+		runtimeDigest, 0, nil, nil, bigAttest, nil)
 	if err == nil {
 		t.Fatal("expected error for too-large attest_data")
 	}
 
 	// signature too large
 	bigSig := make([]byte, MaxSigSize+1)
-	_, err = SerializeToken(0, 0, nonce, 0, 0, 0, policyDigest, runtimeDigest, nil, nil, bigSig)
+	_, err = SerializeToken(0, 0, nonce, 0, 0, 0, policyDigest,
+		runtimeDigest, 0, nil, nil, nil, bigSig)
 	if err == nil {
 		t.Fatal("expected error for too-large signature")
 	}
@@ -518,8 +561,9 @@ func TestSerializeToken_Limits(t *testing.T) {
 func TestParseToken_NoAttest(t *testing.T) {
 	nonce := [32]byte{}
 	policyDigest := [32]byte{}
-	runtimeDigest := computeRuntimeProtectDigest(nil)
-	tok, err := SerializeToken(200, 0x03, nonce, TPMAlgRSASSA, 0x000B, 0x4001, policyDigest, runtimeDigest, nil, nil, nil)
+	runtimeDigest := computeRuntimeProtectDigest(nil, nil)
+	tok, err := SerializeToken(200, 0x03, nonce, TPMAlgRSASSA, 0x000B,
+		0x4001, policyDigest, runtimeDigest, 0, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("SerializeToken: %v", err)
 	}
@@ -536,15 +580,18 @@ func TestParseToken_NoAttest(t *testing.T) {
 func TestComputeExpectedNonce_Deterministic(t *testing.T) {
 	nonce := [32]byte{1, 2, 3}
 	policyDigest := [32]byte{0x01}
-	runtimeDigest := computeRuntimeProtectDigest(nil)
-	n1 := computeExpectedNonce(200, 7, 0x4001, nonce, policyDigest, runtimeDigest, 0)
-	n2 := computeExpectedNonce(200, 7, 0x4001, nonce, policyDigest, runtimeDigest, 0)
+	runtimeDigest := computeRuntimeProtectDigest(nil, nil)
+	n1 := computeExpectedNonce(200, 7, 0x4001, nonce, policyDigest,
+		runtimeDigest, 0)
+	n2 := computeExpectedNonce(200, 7, 0x4001, nonce, policyDigest,
+		runtimeDigest, 0)
 	if n1 != n2 {
 		t.Error("computeExpectedNonce should be deterministic")
 	}
 
 	// different flags -> different result
-	n3 := computeExpectedNonce(200, 8, 0x4001, nonce, policyDigest, runtimeDigest, 0)
+	n3 := computeExpectedNonce(200, 8, 0x4001, nonce, policyDigest,
+		runtimeDigest, 0)
 	if n1 == n3 {
 		t.Error("different flags should produce different nonce")
 	}
@@ -644,28 +691,30 @@ func TestVerifyToken_V2_Success(t *testing.T) {
 	policyDigest := [32]byte{0x11, 0x22, 0x33}
 	pids := []uint32{4242}
 	images := [][32]byte{{0xAB, 0xCD, 0xEF}}
-	runtimeDigest := ComputeRuntimeProtectDigestV2(pids, images)
+	runtimeDigest := ComputeRuntimeProtectDigest(pids, images)
 
-	expectedNonce := ComputeTokenQuoteNonce(validUntil, flags, pcrMask, nonce, policyDigest, runtimeDigest, 0)
+	expectedNonce := ComputeTokenQuoteNonce(validUntil, flags, pcrMask,
+		nonce, policyDigest, runtimeDigest, 0)
 	attestData := buildFakeTPMSAttest(expectedNonce[:], pcrMask, pcrDigest)
 	signature := signAttest(t, key, attestData)
 
-	tok, err := SerializeTokenV2(validUntil, flags, nonce, TPMAlgRSASSA, 0x000B,
-		pcrMask, policyDigest, runtimeDigest, 0, pids, images, attestData, signature)
+	tok, err := SerializeToken(validUntil, flags, nonce, TPMAlgRSASSA, 0x000B,
+		pcrMask, policyDigest, runtimeDigest, 0, pids, images,
+		attestData, signature)
 	if err != nil {
-		t.Fatalf("SerializeTokenV2: %v", err)
+		t.Fatalf("SerializeToken: %v", err)
 	}
 
 	claims, err := VerifyToken(tok, &key.PublicKey, nonce[:])
 	if err != nil {
-		t.Fatalf("VerifyToken (v2): %v", err)
+		t.Fatalf("VerifyToken: %v", err)
 	}
 	if claims.ProtectPIDCount != 1 {
 		t.Errorf("ProtectPIDCount = %d, want 1", claims.ProtectPIDCount)
 	}
 }
 
-func TestVerifyToken_V2_TamperedImageDigest(t *testing.T) {
+func TestVerifyToken_V2_TamperedRegistryDigest(t *testing.T) {
 	key := generateTestKey(t)
 
 	nonce := [32]byte{}
@@ -679,26 +728,28 @@ func TestVerifyToken_V2_TamperedImageDigest(t *testing.T) {
 	policyDigest := [32]byte{0x11, 0x22, 0x33}
 	pids := []uint32{4242}
 	images := [][32]byte{{0xAB, 0xCD, 0xEF}}
-	runtimeDigest := ComputeRuntimeProtectDigestV2(pids, images)
+	runtimeDigest := ComputeRuntimeProtectDigest(pids, images)
 
-	expectedNonce := ComputeTokenQuoteNonce(validUntil, flags, pcrMask, nonce, policyDigest, runtimeDigest, 0)
+	expectedNonce := ComputeTokenQuoteNonce(validUntil, flags, pcrMask,
+		nonce, policyDigest, runtimeDigest, 0)
 	attestData := buildFakeTPMSAttest(expectedNonce[:], pcrMask, pcrDigest)
 	signature := signAttest(t, key, attestData)
 
-	tok, err := SerializeTokenV2(validUntil, flags, nonce, TPMAlgRSASSA, 0x000B,
-		pcrMask, policyDigest, runtimeDigest, 0, pids, images, attestData, signature)
+	tok, err := SerializeToken(validUntil, flags, nonce, TPMAlgRSASSA, 0x000B,
+		pcrMask, policyDigest, runtimeDigest, 0, pids, images,
+		attestData, signature)
 	if err != nil {
-		t.Fatalf("SerializeTokenV2: %v", err)
+		t.Fatalf("SerializeToken: %v", err)
 	}
 
-	// flip a byte inside the carried image digest (after the 144-byte header
-	// and the 4-byte PID list); the recomputed v2 digest must then diverge
-	// from the quote-bound value
+	// flip a byte inside the carried registry digest (after the 144-byte
+	// header and the 4-byte PID list); the recomputed digest must then
+	// diverge from the quote-bound value
 	tok[TokenHeaderSize+4] ^= 0xFF
 
 	_, err = VerifyToken(tok, &key.PublicKey, nonce[:])
 	if err == nil {
-		t.Fatalf("VerifyToken accepted a tampered image digest")
+		t.Fatalf("VerifyToken accepted a tampered registry digest")
 	}
 
 	// The refusal is right either way; what it is called decides where
@@ -711,8 +762,8 @@ func TestVerifyToken_V2_TamperedImageDigest(t *testing.T) {
 	// so a backend must not get a different answer for one event depending
 	// on which SDK it links.
 	if !errors.Is(err, ErrRuntimeImage) {
-		t.Fatalf("tampered image digest reported as %v, want ErrRuntimeImage",
-			err)
+		t.Fatalf("tampered registry digest reported as %v, "+
+			"want ErrRuntimeImage", err)
 	}
 	if errors.Is(err, ErrNonceFail) {
 		t.Fatalf("a runtime image mismatch must not read as a nonce failure")
@@ -751,35 +802,23 @@ func TestVerifyToken_NonceMismatchStaysNonceFail(t *testing.T) {
 func TestRuntimeProtectDigest_KAT(t *testing.T) {
 	// cross-language known-answer vector shared with the C unit test
 	// test_runtime_protect_digest.c
-	// Relying party binds this value under the quote of every v1 token it mints,
+	// Relying party binds this value under the quote of every token it mints,
 	// so the two implementations of the fold have to stay one answer.
-	got := ComputeRuntimeProtectDigest([]uint32{1, 2})
-	want := "35e77d3b26cae89df46673a3ccec9b85cc707ab6941a83bf299885441245be02"
-	if hex.EncodeToString(got[:]) != want {
-		t.Fatalf("v1 KAT = %s, want %s", hex.EncodeToString(got[:]), want)
-	}
-}
-
-func TestRuntimeProtectDigestV2_KAT(t *testing.T) {
-	// cross-language known-answer vector shared with the C unit test
-	// test_runtime_protect_digest.c.
-	// pids {1,2}, image digests 0xAA*32, 0xBB*32
+	// pids {1,2}, registry digests 0xAA*32, 0xBB*32
 	pids := []uint32{1, 2}
 	var a, b [32]byte
 	for i := range a {
 		a[i] = 0xAA
 		b[i] = 0xBB
 	}
-	got := ComputeRuntimeProtectDigestV2(pids, [][32]byte{a, b})
-	want := "8d451c6d0e1ea511dfc0a05c8be37f3502c73ffd7a06736a0affbce3dbd51e9d"
+	got := ComputeRuntimeProtectDigest(pids, [][32]byte{a, b})
+	want := "6f4fe5ba701023bd8407e392bf83c541e15127fcc70a35d3bafd22b4bf6a6a5c"
 	if hex.EncodeToString(got[:]) != want {
-		t.Fatalf("v2 KAT = %s, want %s", hex.EncodeToString(got[:]), want)
+		t.Fatalf("KAT = %s, want %s", hex.EncodeToString(got[:]), want)
 	}
 }
 
-// zero runtime_protect_version used to fall through the "is it v2" checks
-// and be handled as v1.
-// The field now has to say which version it is, so token that leaves it unset
+// The field has to say which version it is, so token that leaves it unset
 // is refused.
 func TestVerifyToken_ZeroRuntimeProtectVersionRejected(t *testing.T) {
 	priv := generateTestKey(t)
@@ -788,14 +827,230 @@ func TestVerifyToken_ZeroRuntimeProtectVersionRejected(t *testing.T) {
 	tok := buildTestToken(t, priv, uint64(time.Now().Add(time.Hour).Unix()),
 		0, nonce, 0x00000001, pcrDigest)
 
-	// serializer writes v1
 	// force the field back to the unset value
-	if got := binary.LittleEndian.Uint16(tok[142:144]); got != runtimeProtectV1 {
+	got := binary.LittleEndian.Uint16(tok[134:136])
+	if got != runtimeProtectV1 {
 		t.Fatalf("serializer wrote runtime_protect_version %d, want %d", got, runtimeProtectV1)
 	}
-	binary.LittleEndian.PutUint16(tok[142:144], 0)
+	binary.LittleEndian.PutUint16(tok[134:136], 0)
 
 	if _, err := ParseToken(tok); err == nil {
 		t.Fatal("ParseToken accepted a zero runtime_protect_version")
+	}
+}
+
+// stopped time reaches the claims, and only under the quote
+func TestStoppedMSBoundToQuote(t *testing.T) {
+	key := generateTestKey(t)
+	nonce := [32]byte{0x42}
+	validUntil := uint64(time.Now().Add(2 * time.Minute).Unix())
+	flags := uint32(0x07)
+	pcrMask := uint32(0x4001)
+	policyDigest := [32]byte{0xAA}
+	runtimeDigest := computeRuntimeProtectDigest(nil, nil)
+	pcrDigest := make([]byte, 32)
+	const stopped = uint64(4242)
+
+	expected := ComputeTokenQuoteNonce(validUntil, flags, pcrMask, nonce,
+		policyDigest, runtimeDigest, stopped)
+	attestData := buildFakeTPMSAttest(expected[:], pcrMask, pcrDigest)
+	signature := signAttest(t, key, attestData)
+	tok, err := SerializeToken(validUntil, flags, nonce, TPMAlgRSASSA, 0x000B,
+		pcrMask, policyDigest, runtimeDigest, stopped, nil, nil,
+		attestData, signature)
+	if err != nil {
+		t.Fatalf("SerializeToken: %v", err)
+	}
+
+	claims, err := VerifyToken(tok, &key.PublicKey, nonce[:])
+	if err != nil {
+		t.Fatalf("VerifyToken: %v", err)
+	}
+	if claims.StoppedMS != stopped {
+		t.Fatalf("StoppedMS = %d, want %d", claims.StoppedMS, stopped)
+	}
+
+	binary.LittleEndian.PutUint64(tok[136:144], 0)
+	if _, err := VerifyToken(tok, &key.PublicKey, nonce[:]); !errors.Is(err, ErrNonceFail) {
+		t.Fatalf("zeroed stopped_ms: got %v, want ErrNonceFail", err)
+	}
+}
+
+// one PCR 7 event: what the firmware measured and what the evidence sends
+type testEvent struct {
+	measured []byte
+	sent     []byte
+}
+
+const testEvidenceMask = 1<<0 | 1<<1 | 1<<7 | 1<<14
+
+// UEFI_VARIABLE_DATA for the EFI global SecureBoot variable
+func secureBootVar(value []byte) []byte {
+	out := append([]byte{}, efiGlobalGUID...)
+	out = binary.LittleEndian.AppendUint64(out, uint64(len(secureBootName)/2))
+	out = binary.LittleEndian.AppendUint64(out, uint64(len(value)))
+	out = append(out, secureBootName...)
+	return append(out, value...)
+}
+
+// evidence for evs and the claims a token quoting the PCR 7 they replay to
+// would carry
+func buildEvidence(evs []testEvent) ([]byte, *Claims) {
+	var pcrs [24][32]byte
+	var chain [64]byte
+	for _, ev := range evs {
+		d := sha256.Sum256(ev.measured)
+		copy(chain[32:], d[:])
+		next := sha256.Sum256(chain[:])
+		copy(chain[:32], next[:])
+	}
+	copy(pcrs[0][:], bytes.Repeat([]byte{0x10}, 32))
+	copy(pcrs[1][:], bytes.Repeat([]byte{0x11}, 32))
+	copy(pcrs[7][:], chain[:32])
+	copy(pcrs[14][:], bytes.Repeat([]byte{0x14}, 32))
+
+	out := binary.LittleEndian.AppendUint16(nil, BootEvidenceVersion)
+	out = binary.LittleEndian.AppendUint16(out, uint16(len(evs)))
+	out = binary.LittleEndian.AppendUint32(out, testEvidenceMask)
+	h := sha256.New()
+	for i := range pcrs {
+		if testEvidenceMask&(1<<i) == 0 {
+			continue
+		}
+		out = append(out, pcrs[i][:]...)
+		h.Write(pcrs[i][:])
+	}
+	for _, ev := range evs {
+		d := sha256.Sum256(ev.measured)
+		out = append(out, d[:]...)
+		out = binary.LittleEndian.AppendUint16(out, uint16(len(ev.sent)))
+		out = append(out, ev.sent...)
+	}
+	return out, &Claims{PCRMask: testEvidenceMask, PCRDigest: h.Sum(nil)}
+}
+
+func evidenceSays(evs []testEvent) (bool, error) {
+	evidence, claims := buildEvidence(evs)
+	return VerifyBootEvidence(claims, evidence)
+}
+
+var (
+	evOn        = secureBootVar([]byte{1})
+	evOff       = secureBootVar([]byte{0})
+	evSeparator = make([]byte, 4)
+	evPK        = []byte("synthetic platform key")
+	evAuthority = []byte("synthetic boot authority")
+)
+
+func TestVerifyBootEvidence_Honest(t *testing.T) {
+	sb, err := evidenceSays([]testEvent{
+		{evOn, evOn}, {evPK, nil}, {evSeparator, nil}, {evAuthority, nil},
+	})
+	if err != nil || !sb {
+		t.Fatalf("a Secure Boot boot read sb=%v err=%v", sb, err)
+	}
+
+	sb, err = evidenceSays([]testEvent{
+		{evOff, evOff}, {evPK, nil}, {evSeparator, nil},
+	})
+	if err != nil || sb {
+		t.Fatalf("a boot without Secure Boot read sb=%v err=%v", sb, err)
+	}
+}
+
+// what root can extend into PCR 7 after boot, and what it can leave out
+func TestVerifyBootEvidence_RootExtends(t *testing.T) {
+	wide := secureBootVar([]byte{1, 1})
+	cases := []struct {
+		name string
+		evs  []testEvent
+		err  error
+	}{
+		{"SecureBoot=1 extended after the separator", []testEvent{
+			{evOff, nil}, {evPK, nil}, {evSeparator, nil}, {evOn, evOn},
+		}, nil},
+		{"a later separator does not reopen the window", []testEvent{
+			{evOff, nil}, {evSeparator, nil}, {evSeparator, nil}, {evOn, evOn},
+		}, nil},
+		{"no separator", []testEvent{
+			{evOff, nil}, {evPK, nil}, {evOn, evOn},
+		}, nil},
+		{"a SecureBoot measurement sent hidden", []testEvent{
+			{evOn, nil}, {evSeparator, nil},
+		}, nil},
+		{"conflicting SecureBoot measurements", []testEvent{
+			{evOn, evOn}, {evOff, evOff}, {evSeparator, nil},
+		}, nil},
+		{"a SecureBoot value wider than a byte", []testEvent{
+			{wide, wide}, {evSeparator, nil},
+		}, nil},
+		{"data that is not what was measured", []testEvent{
+			{evOff, evOn}, {evSeparator, nil},
+		}, ErrBadEvidence},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sb, err := evidenceSays(tc.evs)
+			if !errors.Is(err, tc.err) || sb {
+				t.Fatalf("sb=%v err=%v, want off with %v", sb, err, tc.err)
+			}
+		})
+	}
+}
+
+// evidence edited after the fact no longer matches its token
+func TestVerifyBootEvidence_Edits(t *testing.T) {
+	evidence, claims := buildEvidence([]testEvent{
+		{evOn, evOn}, {evPK, nil}, {evSeparator, nil},
+	})
+	if sb, err := VerifyBootEvidence(claims, evidence); err != nil || !sb {
+		t.Fatalf("baseline sb=%v err=%v", sb, err)
+	}
+	edit := func(f func(b []byte) []byte) []byte {
+		return f(append([]byte{}, evidence...))
+	}
+	cases := []struct {
+		name     string
+		evidence []byte
+		claims   *Claims
+	}{
+		{"an edited PCR value", edit(func(b []byte) []byte {
+			b[BootEvidenceHeaderSize] ^= 1
+			return b
+		}), claims},
+		{"an event left out", edit(func(b []byte) []byte {
+			binary.LittleEndian.PutUint16(b[2:], 2)
+			return b[:len(b)-BootEvidenceEventSize]
+		}), claims},
+		{"an event count past the data", edit(func(b []byte) []byte {
+			binary.LittleEndian.PutUint16(b[2:], 4)
+			return b
+		}), claims},
+		{"a trailing byte", edit(func(b []byte) []byte {
+			return append(b, 0)
+		}), claims},
+		{"a truncated buffer", evidence[:len(evidence)-1], claims},
+		{"another version", edit(func(b []byte) []byte {
+			b[0] = 2
+			return b
+		}), claims},
+		{"another token's PCR mask", evidence,
+			&Claims{PCRMask: claims.PCRMask &^ (1 << 14), PCRDigest: claims.PCRDigest}},
+		{"another token's PCR digest", evidence,
+			&Claims{PCRMask: claims.PCRMask, PCRDigest: append([]byte{^claims.PCRDigest[0]}, claims.PCRDigest[1:]...)}},
+		{"a SHA-384 PCR digest", evidence,
+			&Claims{PCRMask: claims.PCRMask, PCRDigest: make([]byte, 48)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sb, err := VerifyBootEvidence(tc.claims, tc.evidence)
+			if !errors.Is(err, ErrBadEvidence) || sb {
+				t.Fatalf("sb=%v err=%v, want ErrBadEvidence", sb, err)
+			}
+		})
+	}
+
+	if sb, err := VerifyBootEvidence(nil, evidence); !errors.Is(err, ErrInvalidArg) || sb {
+		t.Fatalf("nil claims: sb=%v err=%v", sb, err)
 	}
 }

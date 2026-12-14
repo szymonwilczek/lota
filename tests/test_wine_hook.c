@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,35 +36,15 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "test.h"
+
 #include "../src/sdk/lota_wine_hook.c"
+int lota_protect_main(int argc, char **argv);
+#define main lota_protect_main
+#include "../src/sdk/lota_protect.c"
+#undef main
 #include "lota_gaming.h"
 #include "lota_ipc.h"
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                        \
-	do {                                              \
-		tests_run++;                              \
-		printf("  [%d] %-50s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
-
-static void SKIP(const char *msg)
-{
-	tests_passed++;
-	printf("SKIP (%s)\n", msg);
-}
 
 /* temp directory for test artifacts */
 static char tmpdir[64];
@@ -72,7 +53,7 @@ static void setup_tmpdir(void)
 {
 	snprintf(tmpdir, sizeof(tmpdir), "/tmp/lota_test_hook_XXXXXX");
 	if (!mkdtemp(tmpdir)) {
-		fprintf(stderr, "mkdtemp failed: %s\n", strerror(errno));
+		FAIL("mkdtemp failed: %s", strerror(errno));
 		exit(1);
 	}
 }
@@ -131,7 +112,6 @@ static void test_parse_log_level_debug(void)
 		FAIL("wrong level");
 		return;
 	}
-	PASS();
 }
 
 static void test_parse_log_level_info(void)
@@ -141,7 +121,6 @@ static void test_parse_log_level_info(void)
 		FAIL("wrong level");
 		return;
 	}
-	PASS();
 }
 
 static void test_parse_log_level_warn(void)
@@ -151,7 +130,6 @@ static void test_parse_log_level_warn(void)
 		FAIL("wrong level");
 		return;
 	}
-	PASS();
 }
 
 static void test_parse_log_level_error(void)
@@ -161,7 +139,6 @@ static void test_parse_log_level_error(void)
 		FAIL("wrong level");
 		return;
 	}
-	PASS();
 }
 
 static void test_parse_log_level_silent(void)
@@ -171,7 +148,6 @@ static void test_parse_log_level_silent(void)
 		FAIL("wrong level");
 		return;
 	}
-	PASS();
 }
 
 static void test_parse_log_level_null(void)
@@ -181,7 +157,6 @@ static void test_parse_log_level_null(void)
 		FAIL("wrong default");
 		return;
 	}
-	PASS();
 }
 
 static void test_parse_log_level_invalid(void)
@@ -191,7 +166,6 @@ static void test_parse_log_level_invalid(void)
 		FAIL("wrong default");
 		return;
 	}
-	PASS();
 }
 
 static void test_token_dir_candidate_explicit(void)
@@ -214,7 +188,6 @@ static void test_token_dir_candidate_explicit(void)
 		FAIL("wrong dir");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -241,7 +214,6 @@ static void test_token_dir_candidate_xdg(void)
 		FAIL("wrong dir");
 		return;
 	}
-	PASS();
 }
 
 static void test_token_dir_candidates_never_the_socket_dir(void)
@@ -263,7 +235,6 @@ static void test_token_dir_candidates_never_the_socket_dir(void)
 	}
 
 	unsetenv("XDG_RUNTIME_DIR");
-	PASS();
 }
 
 static void test_token_dir_candidate_fallback(void)
@@ -288,7 +259,6 @@ static void test_token_dir_candidate_fallback(void)
 		FAIL("wrong fallback dir");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -331,7 +301,6 @@ static void test_setup_token_dir_falls_through(void)
 		FAIL("did not settle on the fallback");
 		return;
 	}
-	PASS();
 }
 
 static void test_setup_token_dir_explicit_refused_falls_through(void)
@@ -370,7 +339,6 @@ static void test_setup_token_dir_explicit_refused_falls_through(void)
 		return;
 	}
 	rmdir(expected);
-	PASS();
 }
 
 static void test_ensure_token_dir_creates(void)
@@ -398,7 +366,6 @@ static void test_ensure_token_dir_creates(void)
 		FAIL("wrong mode");
 		return;
 	}
-	PASS();
 }
 
 static void test_ensure_token_dir_exists(void)
@@ -412,7 +379,6 @@ static void test_ensure_token_dir_exists(void)
 		FAIL("ensure_token_dir failed");
 		return;
 	}
-	PASS();
 }
 
 static void test_ensure_token_dir_not_a_dir(void)
@@ -438,7 +404,6 @@ static void test_ensure_token_dir_not_a_dir(void)
 		FAIL("expected -ENOTDIR");
 		return;
 	}
-	PASS();
 }
 
 static void test_ensure_token_dir_rejects_symlink(void)
@@ -470,8 +435,41 @@ static void test_ensure_token_dir_rejects_symlink(void)
 		FAIL("expected -ELOOP or -ENOTDIR");
 		return;
 	}
+}
 
-	PASS();
+/* a trailing slash makes open() follow the link despite O_NOFOLLOW */
+static void test_token_dir_override_trailing_slash_symlink(void)
+{
+	char target[sizeof(g_hook.token_dir)];
+	char linkpath[sizeof(g_hook.token_dir)];
+	char env[sizeof(g_hook.token_dir) + 2];
+	int ret;
+
+	TEST("a token dir override with a trailing slash is still no symlink");
+
+	snprintf(target, sizeof(target), "%s/slash_real", tmpdir);
+	snprintf(linkpath, sizeof(linkpath), "%s/slash_link", tmpdir);
+	if (mkdir(target, 0700) != 0 || symlink(target, linkpath) != 0) {
+		FAIL("setup");
+		return;
+	}
+	snprintf(env, sizeof(env), "%s//", linkpath);
+	setenv("LOTA_HOOK_TOKEN_DIR", env, 1);
+
+	ret = token_dir_candidate(0);
+	unsetenv("LOTA_HOOK_TOKEN_DIR");
+	if (ret != 0) {
+		FAIL("the override was not offered");
+		return;
+	}
+	g_hook.log_level = HOOK_LOG_SILENT;
+	ret = ensure_token_dir(NULL);
+	g_hook.log_level = HOOK_LOG_WARN;
+
+	if (ret != -ELOOP && ret != -ENOTDIR) {
+		FAIL("the symlink was followed");
+		return;
+	}
 }
 
 static void test_ensure_token_dir_existing_mode_tightened(void)
@@ -503,8 +501,6 @@ static void test_ensure_token_dir_existing_mode_tightened(void)
 		FAIL("mode was not tightened to 0700");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_atomic_write_creates_file(void)
@@ -526,7 +522,6 @@ static void test_atomic_write_creates_file(void)
 		FAIL("content mismatch");
 		return;
 	}
-	PASS();
 }
 
 static void test_atomic_write_overwrites(void)
@@ -549,7 +544,6 @@ static void test_atomic_write_overwrites(void)
 		FAIL("content mismatch");
 		return;
 	}
-	PASS();
 }
 
 static void test_atomic_write_no_tmp_leftover(void)
@@ -575,7 +569,6 @@ static void test_atomic_write_no_tmp_leftover(void)
 		FAIL(".tmp files left behind");
 		return;
 	}
-	PASS();
 }
 
 static void test_atomic_write_ignores_predictable_symlink_tmp(void)
@@ -650,7 +643,6 @@ static void test_atomic_write_ignores_predictable_symlink_tmp(void)
 	}
 
 	unlink(planted_tmp);
-	PASS();
 }
 
 static void test_atomic_write_file_mode(void)
@@ -670,10 +662,9 @@ static void test_atomic_write_file_mode(void)
 	if ((st.st_mode & 0777) != 0600) {
 		char msg[64];
 		snprintf(msg, sizeof(msg), "mode=%o", st.st_mode & 0777);
-		FAIL(msg);
+		FAIL("%s", msg);
 		return;
 	}
-	PASS();
 }
 
 static void test_write_status_attested(void)
@@ -731,7 +722,56 @@ static void test_write_status_attested(void)
 		FAIL("missing LOTA_PID");
 		return;
 	}
-	PASS();
+}
+
+/* a hook that has nothing new to say still rewrites LOTA_UPDATED */
+static void test_status_heartbeat(void)
+{
+	struct lota_status status = { .flags = LOTA_FLAG_ATTESTED };
+	char path[PATH_MAX], buf[1024];
+
+	TEST("heartbeat: rewrites a status refresh_sec old, not a fresh one");
+
+	snprintf(path, sizeof(path), "%s/status_beat", tmpdir);
+	snprintf(g_hook.status_path, sizeof(g_hook.status_path), "%s", path);
+	g_hook.refresh_sec = 60;
+	atomic_store(&g_hook.offline_published, 0);
+	hook_cache_status(&status);
+
+	atomic_store(&g_hook.status_written, (long)time(NULL));
+	hook_status_heartbeat();
+	if (access(path, F_OK) == 0) {
+		FAIL("a status written just now was rewritten");
+		goto out;
+	}
+
+	atomic_store(&g_hook.status_written, (long)time(NULL) - 60);
+	hook_status_heartbeat();
+	if (read_file_contents(path, buf, sizeof(buf)) <= 0 ||
+	    !strstr(buf, "LOTA_ATTESTED=1")) {
+		FAIL("a status refresh_sec old was not rewritten");
+		goto out;
+	}
+	if (time(NULL) - atomic_load(&g_hook.status_written) > 1) {
+		FAIL("the rewrite did not move the write time");
+		goto out;
+	}
+out:
+	atomic_store(&g_hook.have_status, 0);
+	unlink(path);
+}
+
+static void test_rate_limit_reason(void)
+{
+	const char *why = hook_token_reason(LOTA_ERR_RATE_LIMITED);
+
+	TEST("token reason: a rate limit names its scope and the retry");
+
+	if (!why || !strstr(why, "this user or this session") ||
+	    !strstr(why, "the next refresh asks again")) {
+		FAIL("%s", why ? why : "no reason");
+		return;
+	}
 }
 
 static void test_write_status_not_attested(void)
@@ -761,7 +801,6 @@ static void test_write_status_not_attested(void)
 		FAIL("missing LOTA_ATTESTED=0");
 		return;
 	}
-	PASS();
 }
 
 static void test_write_status_zero_flags(void)
@@ -794,7 +833,6 @@ static void test_write_status_zero_flags(void)
 		FAIL("wrong flags");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -811,86 +849,74 @@ static void test_write_status_zero_flags(void)
 static void test_policy_default_skips_usr_bin(void)
 {
 	TEST("policy: default skips /usr/bin/* (FHS system path)");
-	if (!policy_should_activate("/usr/bin/bash", NULL, NULL) &&
-	    !policy_should_activate("/usr/bin/basename", NULL, NULL) &&
-	    !policy_should_activate("/usr/bin/sudo", NULL, NULL) &&
-	    !policy_should_activate("/usr/sbin/ldconfig", NULL, NULL) &&
-	    !policy_should_activate("/usr/libexec/foo", NULL, NULL))
-		PASS();
-	else
+	if (!(!policy_should_activate("/usr/bin/bash", NULL, NULL) &&
+	      !policy_should_activate("/usr/bin/basename", NULL, NULL) &&
+	      !policy_should_activate("/usr/bin/sudo", NULL, NULL) &&
+	      !policy_should_activate("/usr/sbin/ldconfig", NULL, NULL) &&
+	      !policy_should_activate("/usr/libexec/foo", NULL, NULL)))
 		FAIL("FHS /usr path must be skipped by default");
 }
 
 static void test_policy_default_skips_legacy_bin(void)
 {
 	TEST("policy: default skips /bin /sbin /lib /lib64 (non-usrmerge)");
-	if (!policy_should_activate("/bin/sh", NULL, NULL) &&
-	    !policy_should_activate("/sbin/init", NULL, NULL) &&
-	    !policy_should_activate("/lib/x86_64-linux-gnu/ld-linux.so.2", NULL,
-				    NULL) &&
-	    !policy_should_activate("/lib64/ld-linux-x86-64.so.2", NULL, NULL))
-		PASS();
-	else
+	if (!(!policy_should_activate("/bin/sh", NULL, NULL) &&
+	      !policy_should_activate("/sbin/init", NULL, NULL) &&
+	      !policy_should_activate("/lib/x86_64-linux-gnu/ld-linux.so.2",
+				      NULL, NULL) &&
+	      !policy_should_activate("/lib64/ld-linux-x86-64.so.2", NULL,
+				      NULL)))
 		FAIL("legacy /bin /sbin /lib /lib64 must be skipped by default");
 }
 
 static void test_policy_default_skips_pressure_vessel_host(void)
 {
 	TEST("policy: default skips /run/host/usr/* (pressure-vessel)");
-	if (!policy_should_activate("/run/host/usr/bin/basename", NULL, NULL) &&
-	    !policy_should_activate("/run/host/usr/sbin/ldconfig", NULL,
-				    NULL) &&
-	    !policy_should_activate("/run/host/lib64/ld-linux.so.2", NULL,
-				    NULL))
-		PASS();
-	else
+	if (!(!policy_should_activate("/run/host/usr/bin/basename", NULL,
+				      NULL) &&
+	      !policy_should_activate("/run/host/usr/sbin/ldconfig", NULL,
+				      NULL) &&
+	      !policy_should_activate("/run/host/lib64/ld-linux.so.2", NULL,
+				      NULL)))
 		FAIL("pressure-vessel /run/host/usr path must be skipped");
 }
 
 static void test_policy_default_activates_steam_path(void)
 {
 	TEST("policy: default activates Steam install paths");
-	if (policy_should_activate(
-		    "~/.local/share/Steam/steamapps/common/"
-		    "Counter-Strike Global Offensive/game/bin/linuxsteamrt64/cs2",
-		    NULL, NULL) &&
-	    policy_should_activate("~/.local/share/Steam/ubuntu12_32/reaper",
-				   NULL, NULL))
-		PASS();
-	else
+	if (!(policy_should_activate(
+		      "~/.local/share/Steam/steamapps/common/"
+		      "Counter-Strike Global Offensive/game/bin/linuxsteamrt64/cs2",
+		      NULL, NULL) &&
+	      policy_should_activate("~/.local/share/Steam/ubuntu12_32/reaper",
+				     NULL, NULL)))
 		FAIL("Steam-tree binaries must activate by default");
 }
 
 static void test_policy_default_activates_opt_and_home(void)
 {
 	TEST("policy: default activates /opt, /home, /srv (non-FHS-system)");
-	if (policy_should_activate("/opt/games/cs2", NULL, NULL) &&
-	    policy_should_activate("/home/user/games/foo", NULL, NULL) &&
-	    policy_should_activate("/srv/games/bar", NULL, NULL))
-		PASS();
-	else
+	if (!(policy_should_activate("/opt/games/cs2", NULL, NULL) &&
+	      policy_should_activate("/home/user/games/foo", NULL, NULL) &&
+	      policy_should_activate("/srv/games/bar", NULL, NULL)))
 		FAIL("/opt /home /srv must activate by default");
 }
 
 static void test_policy_default_activates_snap_and_flatpak(void)
 {
 	TEST("policy: default activates /snap and Flatpak paths");
-	if (policy_should_activate("/snap/cs2/current/cs2", NULL, NULL) &&
-	    policy_should_activate(
-		    "/var/lib/flatpak/app/com.valvesoftware.Steam/current/cs2",
-		    NULL, NULL))
-		PASS();
-	else
+	if (!(policy_should_activate("/snap/cs2/current/cs2", NULL, NULL) &&
+	      policy_should_activate(
+		      "/var/lib/flatpak/app/com.valvesoftware.Steam/current/cs2",
+		      NULL, NULL)))
 		FAIL("Snap and Flatpak operator-installed paths must activate");
 }
 
 static void test_policy_empty_exe_defaults_to_activate(void)
 {
-	TEST("policy: empty exe falls back to activate (read_self_exe failure)");
-	if (policy_should_activate("", NULL, NULL) &&
-	    policy_should_activate(NULL, NULL, NULL))
-		PASS();
-	else
+	TEST("policy: empty exe falls back to activate (read_self_exe fails)");
+	if (!(policy_should_activate("", NULL, NULL) &&
+	      policy_should_activate(NULL, NULL, NULL)))
 		FAIL("empty/NULL exe must fall back to activate");
 }
 
@@ -898,11 +924,9 @@ static void test_policy_handles_deleted_suffix(void)
 {
 	TEST("policy: handles '(deleted)' suffix on /proc/self/exe");
 	/* unlinked binary in /usr/ -> still matches /usr/ prefix -> skip */
-	if (!policy_should_activate("/usr/bin/cat (deleted)", NULL, NULL) &&
-	    /* unlinked binary outside /usr/ -> still activates */
-	    policy_should_activate("~/Steam/cs2 (deleted)", NULL, NULL))
-		PASS();
-	else
+	if (!(!policy_should_activate("/usr/bin/cat (deleted)", NULL, NULL) &&
+	      /* unlinked binary outside /usr/ -> still activates */
+	      policy_should_activate("~/Steam/cs2 (deleted)", NULL, NULL)))
 		FAIL("(deleted) suffix must not change prefix match outcome");
 }
 
@@ -910,15 +934,13 @@ static void test_policy_activate_pin_is_positive(void)
 {
 	TEST("policy: LOTA_HOOK_ACTIVATE_PATH is a positive pin");
 	const char *allow = "~/.local/share/Steam,/opt/games";
-	if (policy_should_activate(
-		    "~/.local/share/Steam/steamapps/common/cs2/cs2", allow,
-		    NULL) &&
-	    policy_should_activate("/opt/games/foo", allow, NULL) &&
-	    !policy_should_activate("/usr/bin/bash", allow, NULL) &&
-	    !policy_should_activate("/tmp/random/binary", allow, NULL) &&
-	    !policy_should_activate("~/other/path", allow, NULL))
-		PASS();
-	else
+	if (!(policy_should_activate(
+		      "~/.local/share/Steam/steamapps/common/cs2/cs2", allow,
+		      NULL) &&
+	      policy_should_activate("/opt/games/foo", allow, NULL) &&
+	      !policy_should_activate("/usr/bin/bash", allow, NULL) &&
+	      !policy_should_activate("/tmp/random/binary", allow, NULL) &&
+	      !policy_should_activate("~/other/path", allow, NULL)))
 		FAIL("ACTIVATE_PATH must be exclusive whitelist");
 }
 
@@ -931,10 +953,8 @@ static void test_policy_activate_pin_overrides_fhs_skip(void)
 	 * the explicit pin must win because the operator has spoken.
 	 */
 	const char *allow = "/usr/local/games/";
-	if (policy_should_activate("/usr/local/games/foo", allow, NULL) &&
-	    !policy_should_activate("/usr/bin/bash", allow, NULL))
-		PASS();
-	else
+	if (!(policy_should_activate("/usr/local/games/foo", allow, NULL) &&
+	      !policy_should_activate("/usr/bin/bash", allow, NULL)))
 		FAIL("ACTIVATE_PATH must override the FHS default");
 }
 
@@ -942,15 +962,14 @@ static void test_policy_skip_extends_default(void)
 {
 	TEST("policy: LOTA_HOOK_SKIP_PATH extends the FHS skip list");
 	const char *skip = "/nix/store/,/run/current-system/";
-	if (!policy_should_activate("/nix/store/abcdef/bin/bash", NULL, skip) &&
-	    !policy_should_activate("/run/current-system/sw/bin/foo", NULL,
-				    skip) &&
-	    /* FHS default still applies */
-	    !policy_should_activate("/usr/bin/cat", NULL, skip) &&
-	    /* paths outside both skip lists activate */
-	    policy_should_activate("~/Steam/cs2", NULL, skip))
-		PASS();
-	else
+	if (!(!policy_should_activate("/nix/store/abcdef/bin/bash", NULL,
+				      skip) &&
+	      !policy_should_activate("/run/current-system/sw/bin/foo", NULL,
+				      skip) &&
+	      /* FHS default still applies */
+	      !policy_should_activate("/usr/bin/cat", NULL, skip) &&
+	      /* paths outside both skip lists activate */
+	      policy_should_activate("~/Steam/cs2", NULL, skip)))
 		FAIL("SKIP_PATH must extend FHS without replacing it");
 }
 
@@ -960,23 +979,19 @@ static void test_policy_activate_pin_ignores_skip(void)
 	const char *allow = "~/Steam/";
 	const char *skip = "~/Steam/";
 	/* ACTIVATE_PATH is evaluated first; SKIP_PATH never consulted */
-	if (policy_should_activate("~/Steam/cs2", allow, skip) &&
-	    !policy_should_activate("/usr/bin/cat", allow, skip))
-		PASS();
-	else
+	if (!(policy_should_activate("~/Steam/cs2", allow, skip) &&
+	      !policy_should_activate("/usr/bin/cat", allow, skip)))
 		FAIL("ACTIVATE_PATH must take precedence over SKIP_PATH");
 }
 
 static void test_policy_empty_env_strings_ignored(void)
 {
 	TEST("policy: empty env strings behave as unset");
-	if (!policy_should_activate("/usr/bin/cat", "", "") &&
-	    policy_should_activate("~/Steam/cs2", "", "") &&
-	    /* whitespace-only entries inside lists are ignored */
-	    !policy_should_activate("/usr/bin/cat", NULL, "   ,, ") &&
-	    policy_should_activate("~/Steam/cs2", "", NULL))
-		PASS();
-	else
+	if (!(!policy_should_activate("/usr/bin/cat", "", "") &&
+	      policy_should_activate("~/Steam/cs2", "", "") &&
+	      /* whitespace-only entries inside lists are ignored */
+	      !policy_should_activate("/usr/bin/cat", NULL, "   ,, ") &&
+	      policy_should_activate("~/Steam/cs2", "", NULL)))
 		FAIL("empty env strings must not flip the decision");
 }
 
@@ -985,13 +1000,11 @@ static void test_policy_prefix_must_match_at_start(void)
 	TEST("policy: prefix match anchors at the start of the path");
 	/* "/usrlocal/..." must not match "/usr/" (no trailing slash boundary)
 	 */
-	if (policy_should_activate("/usrlocal/bin/foo", NULL, NULL) &&
-	    /* "/home/usr/x" must not be skipped just because "usr" appears */
-	    policy_should_activate("/home/usr/x", NULL, NULL) &&
-	    /* "/usr/" exact prefix still skips */
-	    !policy_should_activate("/usr/bin/cat", NULL, NULL))
-		PASS();
-	else
+	if (!(policy_should_activate("/usrlocal/bin/foo", NULL, NULL) &&
+	      /* "/home/usr/x" must not be skipped just because "usr" appears */
+	      policy_should_activate("/home/usr/x", NULL, NULL) &&
+	      /* "/usr/" exact prefix still skips */
+	      !policy_should_activate("/usr/bin/cat", NULL, NULL)))
 		FAIL("prefix match must anchor at index 0");
 }
 
@@ -999,14 +1012,137 @@ static void test_policy_whitespace_tolerant(void)
 {
 	TEST("policy: comma list tolerates whitespace around entries");
 	const char *allow = " /opt/games ,  /home/games/ ,/srv/games/";
-	if (policy_should_activate("/opt/games/foo", allow, NULL) &&
-	    policy_should_activate("/home/games/bar", allow, NULL) &&
-	    policy_should_activate("/srv/games/baz", allow, NULL) &&
-	    !policy_should_activate("/usr/bin/cat", allow, NULL))
-		PASS();
-	else
+	if (!(policy_should_activate("/opt/games/foo", allow, NULL) &&
+	      policy_should_activate("/home/games/bar", allow, NULL) &&
+	      policy_should_activate("/srv/games/baz", allow, NULL) &&
+	      !policy_should_activate("/usr/bin/cat", allow, NULL)))
 		FAIL("path_has_prefix_in must strip leading/trailing "
 		     "whitespace");
+}
+
+/*
+ * Every process of a Wine prefix runs the same pinned loader, so a Wine
+ * process is decided by its Windows program (argv[1]) against the title's
+ * directory.
+ *
+ * Made-up library; only Wine's loader and system32 names are real.
+ */
+#define TEST_LIBRARY "/srv/library"
+#define TEST_TOOL TEST_LIBRARY "/steamapps/common/Compat Tool"
+#define TEST_TITLE TEST_LIBRARY "/steamapps/common/A Title"
+#define TEST_WINE TEST_TOOL "/files/lib/wine/"
+#define TEST_TITLE_DIR "steamapps/common/A Title/"
+#define TEST_PIN TEST_TITLE "/," TEST_TOOL "/"
+
+static void test_policy_wine_title_is_attested(void)
+{
+	TEST("policy: the Windows title under Wine's loader is attested");
+	if (!policy_should_activate_process(
+		    TEST_WINE "i386-unix/wine-preloader",
+		    "D:\\steamapps\\common\\A Title\\title.exe", TEST_TITLE_DIR,
+		    TEST_PIN, NULL))
+		FAIL("the title's program must activate the hook");
+}
+
+static void test_policy_wine_prefix_processes_are_skipped(void)
+{
+	TEST("policy: the prefix Wine starts beside the title is not");
+	const char *loader = TEST_WINE "i386-unix/wine64-preloader";
+	if (!(!policy_should_activate_process(
+		      loader, "C:\\windows\\system32\\services.exe",
+		      TEST_TITLE_DIR, TEST_PIN, NULL) &&
+	      !policy_should_activate_process(
+		      loader, "C:\\windows\\system32\\explorer.exe",
+		      TEST_TITLE_DIR, TEST_PIN, NULL) &&
+	      !policy_should_activate_process(
+		      loader,
+		      "\\\\?\\D:\\steamapps\\common\\Compat Tool\\files\\"
+		      "share\\wine/../../helper/helper.exe",
+		      TEST_TITLE_DIR, TEST_PIN, NULL) &&
+	      !policy_should_activate_process(
+		      TEST_WINE "x86_64-unix/wine-preloader",
+		      "c:\\windows\\system32\\launcher.exe", TEST_TITLE_DIR,
+		      TEST_PIN, NULL)))
+		FAIL("a prefix service must not be attested for the title");
+}
+
+static void test_policy_wine_title_any_drive_any_case(void)
+{
+	TEST("policy: the title is found through any drive, in any case");
+	if (!(policy_should_activate_process(
+		      TEST_WINE "x86_64-unix/wine",
+		      "Z:\\SRV\\library\\STEAMAPPS\\common\\a title\\bin\\"
+		      "title.exe",
+		      TEST_TITLE_DIR, TEST_PIN, NULL) &&
+	      policy_should_activate_process(
+		      TEST_WINE "x86_64-unix/wine64",
+		      "d:/steamapps/common/A Title/title.exe", TEST_TITLE_DIR,
+		      TEST_PIN, NULL)))
+		FAIL("drive letter, separator and case must not matter");
+}
+
+static void test_policy_wine_title_matches_whole_components(void)
+{
+	TEST("policy: the title directory matches whole components");
+	const char *loader = TEST_WINE "i386-unix/wine-preloader";
+	if (!(!policy_should_activate_process(
+		      loader, "D:\\steamapps\\common\\A Title II\\title.exe",
+		      TEST_TITLE_DIR, TEST_PIN, NULL) &&
+	      !policy_should_activate_process(
+		      loader, "D:\\oldsteamapps\\common\\A Title\\title.exe",
+		      TEST_TITLE_DIR, TEST_PIN, NULL) &&
+	      !policy_should_activate_process(loader,
+					      "D:\\steamapps\\common\\A Title",
+					      TEST_TITLE_DIR, TEST_PIN, NULL)))
+		FAIL("a neighbour whose name only starts the same matched");
+}
+
+static void test_policy_wine_loader_without_program_is_skipped(void)
+{
+	TEST("policy: Wine's loader with no program is not the title");
+	const char *loader = TEST_WINE "i386-unix/wine-preloader";
+	if (!(!policy_should_activate_process(loader, NULL, TEST_TITLE_DIR,
+					      TEST_PIN, NULL) &&
+	      !policy_should_activate_process(loader, "", TEST_TITLE_DIR,
+					      TEST_PIN, NULL) &&
+	      policy_should_activate_process(
+		      TEST_WINE "i386-unix/wine-preloader (deleted)",
+		      "D:\\steamapps\\common\\A Title\\title.exe",
+		      TEST_TITLE_DIR, TEST_PIN, NULL)))
+		FAIL("a loader hosting nothing must not be attested");
+}
+
+static void test_policy_program_leaves_native_processes_alone(void)
+{
+	TEST("policy: a native process is still decided by its path");
+	if (!(policy_should_activate_process(TEST_TITLE "/title", NULL,
+					     TEST_TITLE_DIR, TEST_PIN, NULL) &&
+	      !policy_should_activate_process(
+		      TEST_LIBRARY "/client/helper",
+		      "D:\\steamapps\\common\\A Title\\title.exe",
+		      TEST_TITLE_DIR, TEST_PIN, NULL) &&
+	      !policy_should_activate_process("/usr/bin/python3",
+					      TEST_TOOL "/launch",
+					      TEST_TITLE_DIR, TEST_PIN, NULL) &&
+	      policy_should_activate_process(TEST_TOOL "/files/bin/wineserver",
+					     NULL, TEST_TITLE_DIR, TEST_PIN,
+					     NULL)))
+		FAIL("the program rule must answer for Wine's loader only");
+}
+
+static void test_policy_wine_without_title_dir_uses_the_pin(void)
+{
+	TEST("policy: with no title directory Wine's loader uses the pin");
+	const char *loader = TEST_WINE "i386-unix/wine-preloader";
+	if (!(policy_should_activate_process(
+		      loader, "C:\\windows\\system32\\explorer.exe", NULL,
+		      TEST_PIN, NULL) &&
+	      policy_should_activate_process(
+		      loader, "C:\\windows\\system32\\explorer.exe", "",
+		      TEST_PIN, NULL) &&
+	      !policy_should_activate_process(loader, "C:\\game.exe", NULL,
+					      "/opt/games/", NULL)))
+		FAIL("an unset title directory must leave the pin in charge");
 }
 
 static void test_write_status_marks_online_branch(void)
@@ -1039,7 +1175,6 @@ static void test_write_status_marks_online_branch(void)
 		FAIL("missing LOTA_ATTESTED=1");
 		return;
 	}
-	PASS();
 }
 
 static void test_write_status_payload_offline_marker(void)
@@ -1071,7 +1206,6 @@ static void test_write_status_payload_offline_marker(void)
 		FAIL("attested flag leaked into offline payload");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -1134,7 +1268,7 @@ static void test_offline_publish_replaces_the_last_good_status(void)
 		return;
 	}
 
-	hook_offline_publish();
+	hook_offline_publish(false);
 
 	if (read_file_contents(offline_status, buf, sizeof(buf)) <= 0) {
 		FAIL("read failed");
@@ -1156,7 +1290,6 @@ static void test_offline_publish_replaces_the_last_good_status(void)
 		FAIL("snapshot survived the disconnect");
 		return;
 	}
-	PASS();
 }
 
 static void test_offline_publish_writes_once_per_episode(void)
@@ -1166,19 +1299,18 @@ static void test_offline_publish_writes_once_per_episode(void)
 	offline_paths("repeat");
 	hook_offline_clear();
 
-	hook_offline_publish();
+	hook_offline_publish(false);
 	if (touch_file(offline_token, "token") != 0) {
 		FAIL("setup failed");
 		return;
 	}
 
-	hook_offline_publish();
+	hook_offline_publish(false);
 
 	if (access(offline_token, F_OK) != 0) {
 		FAIL("the same episode published twice");
 		return;
 	}
-	PASS();
 }
 
 static void test_offline_clear_arms_the_next_disconnect(void)
@@ -1188,7 +1320,7 @@ static void test_offline_clear_arms_the_next_disconnect(void)
 	offline_paths("rearm");
 	hook_offline_clear();
 
-	hook_offline_publish();
+	hook_offline_publish(false);
 	if (touch_file(offline_token, "token") != 0) {
 		FAIL("setup failed");
 		return;
@@ -1196,89 +1328,126 @@ static void test_offline_clear_arms_the_next_disconnect(void)
 
 	/* what a successful connect does */
 	hook_offline_clear();
-	hook_offline_publish();
+	hook_offline_publish(false);
 
 	if (access(offline_token, F_OK) == 0) {
 		FAIL("the second disconnect never reached the sink");
 		return;
 	}
-	PASS();
 }
 
-static void test_hook_active_when_not_started(void)
+/* a refusal or a registration between agents must not revive the cache */
+static void test_a_republish_while_offline_stays_offline(void)
 {
-	TEST("lota_hook_active() returns 0 when not initialized");
+	struct lota_status status;
+	char buf[1024];
 
-	g_hook.thread_started = 0;
-	g_hook.running = 0;
+	TEST("offline publish: a republish keeps the agent lost");
 
-	if (lota_hook_active() != 0) {
-		FAIL("expected 0");
+	offline_paths("republish");
+	hook_offline_clear();
+
+	memset(&status, 0, sizeof(status));
+	status.flags = LOTA_FLAG_ATTESTED;
+	status.valid_until = 1;
+	hook_cache_status(&status);
+	hook_offline_publish(false);
+	hook_publish_state();
+	hook_offline_clear();
+	atomic_store(&g_hook.have_status, 0);
+
+	if (read_file_contents(offline_status, buf, sizeof(buf)) <= 0) {
+		FAIL("read failed");
 		return;
 	}
-	PASS();
+	if (!strstr(buf, "LOTA_OFFLINE=1")) {
+		FAIL("the republish reports the agent as reachable");
+		return;
+	}
+	if (!strstr(buf, "LOTA_ATTESTED=0")) {
+		FAIL("the republish restored the cached verdict");
+		return;
+	}
 }
 
-static void test_hook_status_path_when_set(void)
+/* a publisher refusal is the agent saying no, not an agent gone */
+static void test_a_publisher_refusal_is_not_offline(void)
 {
-	TEST("lota_hook_status_path() returns path when set");
+	char buf[1024];
 
-	snprintf(g_hook.status_path, sizeof(g_hook.status_path),
-		 "/run/user/1000/lota-hook/lota-status");
+	TEST("offline publish: a publisher refusal is no lost agent");
 
-	const char *p = lota_hook_status_path();
-	if (!p || strcmp(p, "/run/user/1000/lota-hook/lota-status") != 0) {
-		FAIL("wrong path");
+	offline_paths("refused");
+	hook_offline_clear();
+
+	if (touch_file(offline_token, "token") != 0) {
+		FAIL("setup failed");
 		return;
 	}
-	PASS();
+	hook_offline_publish(true);
+	hook_publish_state();
+	if (read_file_contents(offline_status, buf, sizeof(buf)) <= 0) {
+		FAIL("read failed");
+		return;
+	}
+	if (!strstr(buf, "LOTA_OFFLINE=0") || !strstr(buf, "LOTA_ATTESTED=0")) {
+		FAIL("the refusal was published as a lost agent");
+		return;
+	}
+	if (access(offline_token, F_OK) == 0) {
+		FAIL("the token survived the refusal");
+		return;
+	}
+
+	hook_offline_publish(false);
+	hook_offline_clear();
+	if (read_file_contents(offline_status, buf, sizeof(buf)) <= 0 ||
+	    !strstr(buf, "LOTA_OFFLINE=1")) {
+		FAIL("an agent lost after the refusal stayed reachable");
+		return;
+	}
 }
 
-static void test_hook_status_path_when_empty(void)
+/* lota_poll_events() returns a count; only below zero is a failure */
+static void test_a_quiet_wait_is_not_a_failure(void)
 {
-	TEST("lota_hook_status_path() returns NULL when empty");
+	TEST("a poll that delivered nothing is not a failure");
 
-	g_hook.status_path[0] = '\0';
-
-	if (lota_hook_status_path() != NULL) {
-		FAIL("expected NULL");
+	if (hook_poll_failed(0)) {
+		FAIL("zero events read as a failure");
 		return;
 	}
-	PASS();
 }
 
-static void test_hook_token_path_when_set(void)
+static void test_a_delivered_event_is_not_a_failure(void)
 {
-	TEST("lota_hook_token_path() returns path when set");
+	TEST("a poll that delivered events is not a failure");
 
-	snprintf(g_hook.token_path, sizeof(g_hook.token_path),
-		 "/run/user/1000/lota-hook/lota-token.bin");
-
-	const char *p = lota_hook_token_path();
-	if (!p || strcmp(p, "/run/user/1000/lota-hook/lota-token.bin") != 0) {
-		FAIL("wrong path");
+	if (hook_poll_failed(1) || hook_poll_failed(7)) {
+		FAIL("a delivered event read as a failure");
 		return;
 	}
-	PASS();
 }
 
-static void test_hook_token_path_when_empty(void)
+static void test_a_refusal_is_a_failure(void)
 {
-	TEST("lota_hook_token_path() returns NULL when empty");
+	TEST("a refused poll is a failure");
 
-	g_hook.token_path[0] = '\0';
-
-	if (lota_hook_token_path() != NULL) {
-		FAIL("expected NULL");
+	if (!hook_poll_failed(LOTA_ERR_PROTOCOL) ||
+	    !hook_poll_failed(LOTA_ERR_NOT_CONNECTED)) {
+		FAIL("a refusal read as success");
 		return;
 	}
-	PASS();
 }
 
 /* mock agent: a child answers the SDK and logs each command id it gets */
 static char mock_socket[104];
 static char mock_cmdlog[PATH_MAX];
 static int mock_agent_errno;
+static uint32_t mock_protect_result = LOTA_IPC_OK;
+/* GET_REFUSAL answers this object, "" for none; stale dates it at boot */
+static char mock_refusal_object[256];
+static int mock_refusal_stale;
 
 static int mock_errno_is_sandbox(int err)
 {
@@ -1355,6 +1524,29 @@ static void mock_agent_serve(int client_fd)
 			memset(&status, 0, sizeof(status));
 			if (mock_send_response(client_fd, LOTA_IPC_OK, &status,
 					       sizeof(status)) < 0)
+				break;
+			continue;
+		}
+
+		if (req.cmd == LOTA_IPC_CMD_PROTECT_PID) {
+			if (mock_send_response(client_fd, mock_protect_result,
+					       NULL, 0) < 0)
+				break;
+			continue;
+		}
+
+		if (req.cmd == LOTA_IPC_CMD_GET_REFUSAL) {
+			struct lota_ipc_refusal r;
+
+			memset(&r, 0, sizeof(r));
+			if (mock_refusal_object[0]) {
+				r.at_ns = mock_refusal_stale ? 1 :
+							       hook_now_ns();
+				snprintf(r.object, sizeof(r.object), "%s",
+					 mock_refusal_object);
+			}
+			if (mock_send_response(client_fd, LOTA_IPC_OK, &r,
+					       sizeof(r)) < 0)
 				break;
 			continue;
 		}
@@ -1517,8 +1709,6 @@ static void test_the_launch_path_registers_the_title(void)
 		FAIL("PROTECT_PID never sent, the title is not protected");
 		return;
 	}
-
-	PASS();
 }
 
 /* The latch holds: a later refresh does not re-register the process. */
@@ -1574,75 +1764,15 @@ static void test_the_registration_is_not_repeated(void)
 		FAIL("registration repeated after the first success");
 		return;
 	}
-
-	PASS();
 }
 
-/*
- * A protected task maps only allowlisted or trusted libraries, so a title
- * registered mid-load is refused its own. Registration waits a grace period.
- */
-static void test_the_loader_grace_period_holds_the_registration(void)
-{
-	TEST("the grace period holds the registration until the loader is done");
-
-	if (hook_protect_due(1000, 20, 1000)) {
-		FAIL("registered at init, before the loader has mapped a thing");
-		return;
-	}
-	if (hook_protect_due(1000, 20, 1019)) {
-		FAIL("registered one second before the grace period ends");
-		return;
-	}
-	if (!hook_protect_due(1000, 20, 1020)) {
-		FAIL("the grace period elapsed and the title is still not registered");
-		return;
-	}
-	if (!hook_protect_due(1000, 0, 1000)) {
-		FAIL("a zero delay must register on the first connect");
-		return;
-	}
-
-	PASS();
-}
-
-/* A host whose objects carry verity digests can ask for no wait at all. */
-static void test_the_grace_period_is_configurable(void)
-{
-	TEST("the grace period reads its length from the environment");
-
-	if (hook_protect_delay(NULL) != LOTA_HOOK_DEFAULT_PROTECT_DELAY_SEC) {
-		FAIL("unset must fall back to the default grace period");
-		return;
-	}
-	if (hook_protect_delay("0") != 0) {
-		FAIL("0 must disable the wait");
-		return;
-	}
-	if (hook_protect_delay("45") != 45) {
-		FAIL("an explicit length must be honoured");
-		return;
-	}
-	if (hook_protect_delay("-5") != LOTA_HOOK_DEFAULT_PROTECT_DELAY_SEC) {
-		FAIL("a negative length must fall back to the default");
-		return;
-	}
-	if (hook_protect_delay("later") !=
-	    LOTA_HOOK_DEFAULT_PROTECT_DELAY_SEC) {
-		FAIL("a value that is not a number must fall back");
-		return;
-	}
-
-	PASS();
-}
-
-/* The same rule on the wire: nothing is sent until the grace period ends. */
-static void test_a_refresh_inside_the_grace_period_does_not_register(void)
+/* lota-protect protects from exec, so nothing is left to wait for. */
+static void test_the_first_refresh_registers(void)
 {
 	pid_t agent;
 	int count;
 
-	TEST("a refresh inside the grace period does not register");
+	TEST("the first refresh registers the title");
 
 	agent = start_mock_agent();
 	if (agent < 0) {
@@ -1654,9 +1784,7 @@ static void test_a_refresh_inside_the_grace_period_does_not_register(void)
 		return;
 	}
 
-	hook_state_for_mock_agent("grace");
-	g_hook.init_time = time(NULL);
-	g_hook.protect_delay_sec = 30;
+	hook_state_for_mock_agent("first_refresh");
 
 	g_hook.client = hook_connect();
 	if (!g_hook.client) {
@@ -1665,18 +1793,6 @@ static void test_a_refresh_inside_the_grace_period_does_not_register(void)
 		return;
 	}
 	refresh_once();
-
-	count = mock_cmd_count(LOTA_IPC_CMD_PROTECT_PID);
-	if (count != 0) {
-		lota_disconnect(g_hook.client);
-		g_hook.client = NULL;
-		stop_mock_agent(agent);
-		FAIL("registered while the loader is still mapping libraries");
-		return;
-	}
-
-	/* the title is up: the grace period has passed */
-	g_hook.init_time -= 31;
 	refresh_once();
 
 	lota_disconnect(g_hook.client);
@@ -1685,50 +1801,9 @@ static void test_a_refresh_inside_the_grace_period_does_not_register(void)
 
 	count = mock_cmd_count(LOTA_IPC_CMD_PROTECT_PID);
 	if (count != 1) {
-		FAIL("the title is never registered once its loader is done");
+		FAIL("the title is not registered exactly once");
 		return;
 	}
-
-	PASS();
-}
-
-/*
- * Reading dlerror() would consume the caller's message, so the hook judges
- * the object: an existing readable path was refused, an absent one is missing.
- */
-static void test_a_gate_refusal_is_told_apart_from_a_missing_file(void)
-{
-	char present[PATH_MAX];
-	char absent[PATH_MAX];
-
-	TEST("a gate refusal is told apart from a missing file");
-
-	snprintf(present, sizeof(present), "%s/libpresent.so", tmpdir);
-	snprintf(absent, sizeof(absent), "%s/libabsent.so", tmpdir);
-	if (touch_file(present, "not really an ELF") != 0) {
-		FAIL("could not create the test object");
-		return;
-	}
-
-	if (!hook_refusal_is_gate(present)) {
-		FAIL("an object that is there was refused, not missing");
-		return;
-	}
-	if (hook_refusal_is_gate(absent)) {
-		FAIL("a file that is not there must not be blamed on the gate");
-		return;
-	}
-	if (hook_refusal_is_gate("libfoo.so.1")) {
-		FAIL("a soname the loader never found is not a refusal");
-		return;
-	}
-	if (hook_refusal_is_gate(NULL)) {
-		FAIL("a load of nothing is not a refusal");
-		return;
-	}
-
-	unlink(present);
-	PASS();
 }
 
 /* The player's file sink says it happened, not only the agent journal. */
@@ -1772,70 +1847,320 @@ static void test_the_status_file_names_the_refused_object(void)
 	}
 
 	atomic_store(&g_hook.self_protected, 0);
-	g_hook.refused_object[0] = '\0';
-	PASS();
+	g_refusal->object[0] = '\0';
+}
+
+/* A forked child's refusal survives the parent's next status write. */
+static void test_a_child_refusal_reaches_the_parent_status(void)
+{
+	struct lota_status status;
+	char path[PATH_MAX];
+	char buf[1024];
+	int wstatus;
+	pid_t pid;
+	ssize_t n;
+
+	TEST("a forked child's refusal reaches the parent's status file");
+
+	snprintf(path, sizeof(path), "%s/status_child_refused", tmpdir);
+	snprintf(g_hook.status_path, sizeof(g_hook.status_path), "%s", path);
+	hook_share_refusal();
+
+	pid = fork();
+	if (pid < 0) {
+		FAIL("fork failed");
+		return;
+	}
+	if (pid == 0) {
+		hook_record_refusal("/opt/game/lib/libchild.so");
+		_exit(0);
+	}
+	if (waitpid(pid, &wstatus, 0) != pid || !WIFEXITED(wstatus)) {
+		FAIL("the child did not exit");
+		return;
+	}
+
+	memset(&status, 0, sizeof(status));
+	status.flags = LOTA_FLAG_ATTESTED;
+	if (write_status(&status) != 0) {
+		FAIL("write_status failed");
+		return;
+	}
+	n = read_file_contents(path, buf, sizeof(buf));
+	g_refusal->object[0] = '\0';
+	if (n <= 0) {
+		FAIL("read failed");
+		return;
+	}
+	if (!strstr(buf, "LOTA_REFUSED_OBJECT=/opt/game/lib/libchild.so")) {
+		FAIL("the parent's status dropped the child's refusal");
+		return;
+	}
+}
+
+#define TORN_WRITERS 4
+#define TORN_ROUNDS 20000
+
+/* one path per writer, each a long run of the writer's own letter */
+static void torn_path(char *buf, size_t len, int writer)
+{
+	size_t off = (size_t)snprintf(buf, len, "/opt/game/lib/");
+
+	memset(buf + off, 'a' + writer, len - off - 1);
+	buf[len - 1] = '\0';
+}
+
+static void *torn_writer(void *arg)
+{
+	char path[200];
+
+	torn_path(path, sizeof(path), (int)(long)arg);
+	for (int i = 0; i < TORN_ROUNDS; i++)
+		hook_record_refusal(path);
+	return NULL;
+}
+
+/* Threads and forked children record at once; the status names one whole. */
+static void test_a_concurrent_refusal_is_never_torn(void)
+{
+	struct lota_status status = { .flags = LOTA_FLAG_ATTESTED };
+	char paths[TORN_WRITERS][200];
+	pthread_t threads[2];
+	pid_t children[2];
+	char path[PATH_MAX];
+	char buf[1024];
+	int torn = 0;
+	int seen = 0;
+
+	TEST("a refusal recorded concurrently reaches the status whole");
+
+	snprintf(path, sizeof(path), "%s/status_torn", tmpdir);
+	snprintf(g_hook.status_path, sizeof(g_hook.status_path), "%s", path);
+	hook_share_refusal();
+	for (int w = 0; w < TORN_WRITERS; w++)
+		torn_path(paths[w], sizeof(paths[w]), w);
+
+	for (int c = 0; c < 2; c++) {
+		children[c] = fork();
+		if (children[c] == 0) {
+			torn_writer((void *)(long)(2 + c));
+			_exit(0);
+		}
+	}
+	for (int t = 0; t < 2; t++)
+		pthread_create(&threads[t], NULL, torn_writer, (void *)(long)t);
+
+	for (int i = 0; i < 2000; i++) {
+		char *line;
+		char *end;
+		int whole = 0;
+
+		if (write_status(&status) != 0 ||
+		    read_file_contents(path, buf, sizeof(buf)) <= 0)
+			continue;
+		line = strstr(buf, "LOTA_REFUSED_OBJECT=");
+		if (!line)
+			continue;
+		line += strlen("LOTA_REFUSED_OBJECT=");
+		end = strchr(line, '\n');
+		if (end)
+			*end = '\0';
+		seen++;
+		for (int w = 0; w < TORN_WRITERS; w++)
+			whole |= strcmp(line, paths[w]) == 0;
+		torn += !whole;
+	}
+
+	for (int t = 0; t < 2; t++)
+		pthread_join(threads[t], NULL);
+	for (int c = 0; c < 2; c++)
+		waitpid(children[c], NULL, 0);
+	g_refusal->object[0] = '\0';
+
+	if (!seen) {
+		FAIL("no status named a refusal");
+		return;
+	}
+	if (torn) {
+		FAIL("%d of %d names torn", torn, seen);
+		FAIL("the status named a torn refusal");
+		return;
+	}
+}
+
+/* A child dead inside the lock leaves no half name and no stuck lock. */
+static void test_a_child_dead_in_the_lock_frees_it(void)
+{
+	pid_t pid;
+
+	TEST("a child that died holding the refusal lock does not stop it");
+
+	hook_share_refusal();
+	pid = fork();
+	if (pid == 0) {
+		pthread_mutex_lock(&g_refusal->lock);
+		snprintf(g_refusal->object, sizeof(g_refusal->object),
+			 "/opt/ga");
+		_exit(0);
+	}
+	waitpid(pid, NULL, 0);
+
+	if (hook_refusal_lock() != 0) {
+		FAIL("the lock stayed dead");
+		return;
+	}
+	if (g_refusal->object[0]) {
+		pthread_mutex_unlock(&g_refusal->lock);
+		FAIL("the half written name was kept");
+		return;
+	}
+	pthread_mutex_unlock(&g_refusal->lock);
+
+	hook_record_refusal("/opt/game/lib/libnext.so");
+	if (strcmp(g_refusal->object, "/opt/game/lib/libnext.so") != 0) {
+		FAIL("the next refusal was not recorded");
+		return;
+	}
+	g_refusal->object[0] = '\0';
 }
 
 /* Nothing the hook does to explain a refusal may change what loads. */
 static void test_the_loader_wrapper_hands_back_what_it_got(void)
 {
-	char broken[PATH_MAX];
+	const char *missing = "/nonexistent/lota-no-such-object.so";
 	void *handle;
+	pid_t agent;
 
 	TEST("the dlopen wrapper hands back what the loader returned");
 
+	mock_refusal_object[0] = '\0';
+	mock_refusal_stale = 0;
+	agent = start_mock_agent();
+	if (agent < 0) {
+		if (mock_errno_is_sandbox(mock_agent_errno)) {
+			SKIP("no unix socket in this sandbox");
+			return;
+		}
+		FAIL("mock agent did not start");
+		return;
+	}
+	hook_state_for_mock_agent("wrapper");
 	g_hook.log_level = HOOK_LOG_SILENT;
 	atomic_store(&g_hook.self_protected, 1);
-	g_hook.refused_object[0] = '\0';
+	g_refusal->object[0] = '\0';
 
 	handle = dlopen("libm.so.6", RTLD_NOW);
-	if (!handle) {
-		atomic_store(&g_hook.self_protected, 0);
-		SKIP("libm.so.6 is not loadable here");
-		return;
-	}
-	dlclose(handle);
-	if (g_hook.refused_object[0]) {
-		atomic_store(&g_hook.self_protected, 0);
-		FAIL("a load that succeeded was recorded as a refusal");
-		return;
-	}
-
-	handle = dlopen("/nonexistent/lota-no-such-object.so", RTLD_NOW);
 	if (handle) {
 		dlclose(handle);
-		atomic_store(&g_hook.self_protected, 0);
-		FAIL("a load of nothing returned a handle");
-		return;
-	}
-	if (g_hook.refused_object[0]) {
-		atomic_store(&g_hook.self_protected, 0);
-		FAIL("a missing file was recorded as a gate refusal");
-		return;
+		if (g_refusal->object[0] ||
+		    mock_cmd_count(LOTA_IPC_CMD_GET_REFUSAL) > 0) {
+			atomic_store(&g_hook.self_protected, 0);
+			stop_mock_agent(agent);
+			FAIL("a load that succeeded was taken for a refusal");
+			return;
+		}
 	}
 
-	/* an object that is there and did not load: what a refusal is */
-	snprintf(broken, sizeof(broken), "%s/libbroken.so", tmpdir);
-	if (touch_file(broken, "not really an ELF") != 0) {
-		atomic_store(&g_hook.self_protected, 0);
-		FAIL("could not create the test object");
-		return;
-	}
-	handle = dlopen(broken, RTLD_NOW);
+	handle = dlopen(missing, RTLD_NOW);
+	stop_mock_agent(agent);
 	atomic_store(&g_hook.self_protected, 0);
 	if (handle) {
 		dlclose(handle);
-		FAIL("a file that is not an object returned a handle");
+		FAIL("a load of nothing returned a handle");
 		return;
 	}
-	if (strcmp(g_hook.refused_object, broken) != 0) {
-		FAIL("a failed load of an object that is there went unrecorded");
+	if (mock_cmd_count(LOTA_IPC_CMD_GET_REFUSAL) != 1) {
+		FAIL("a failed load did not ask the agent what was refused");
+		return;
+	}
+	if (g_refusal->object[0]) {
+		FAIL("a failed load the gate did not refuse was recorded");
+		return;
+	}
+}
+
+/*
+ * The title asks for a trusted object and the gate refuses a dependency
+ * the loader pulls in: the agent names the dependency.
+ */
+static void test_a_refused_dependency_is_named(void)
+{
+	const char *dep = "/opt/game/lib/libdep.so";
+	char logpath[PATH_MAX], log[1024];
+	int fd, saved;
+	pid_t agent;
+
+	TEST("a refused dependency is named, not the object asked for");
+
+	snprintf(mock_refusal_object, sizeof(mock_refusal_object), "%s", dep);
+	mock_refusal_stale = 0;
+	agent = start_mock_agent();
+	if (agent < 0) {
+		mock_refusal_object[0] = '\0';
+		if (mock_errno_is_sandbox(mock_agent_errno)) {
+			SKIP("no unix socket in this sandbox");
+			return;
+		}
+		FAIL("mock agent did not start");
+		return;
+	}
+	hook_state_for_mock_agent("dependency");
+	g_hook.log_level = HOOK_LOG_SILENT;
+	atomic_store(&g_hook.self_protected, 1);
+	g_refusal->object[0] = '\0';
+
+	snprintf(logpath, sizeof(logpath), "%s/dependency.log", tmpdir);
+	fd = open(logpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	fflush(stderr);
+	saved = dup(STDERR_FILENO);
+	if (fd >= 0 && saved >= 0)
+		dup2(fd, STDERR_FILENO);
+	g_hook.log_level = HOOK_LOG_ERROR;
+	(void)dlopen("/nonexistent/lota-trusted-title.so", RTLD_NOW);
+	g_hook.log_level = HOOK_LOG_SILENT;
+	fflush(stderr);
+	if (saved >= 0) {
+		dup2(saved, STDERR_FILENO);
+		close(saved);
+	}
+	if (fd >= 0)
+		close(fd);
+	stop_mock_agent(agent);
+	if (strcmp(g_refusal->object, dep) != 0) {
+		atomic_store(&g_hook.self_protected, 0);
+		mock_refusal_object[0] = '\0';
+		FAIL("the refused dependency went unnamed");
+		return;
+	}
+	if (read_file_contents(logpath, log, sizeof(log)) <= 0 ||
+	    !strstr(log, "an allow_verity or trust_lib entry in lota.conf")) {
+		atomic_store(&g_hook.self_protected, 0);
+		mock_refusal_object[0] = '\0';
+		FAIL("the refusal named no lota.conf key");
 		return;
 	}
 
-	unlink(broken);
-	g_hook.refused_object[0] = '\0';
-	PASS();
+	/* a refusal from before this load is not its cause */
+	g_refusal->object[0] = '\0';
+	mock_refusal_stale = 1;
+	agent = start_mock_agent();
+	if (agent < 0) {
+		atomic_store(&g_hook.self_protected, 0);
+		mock_refusal_object[0] = '\0';
+		mock_refusal_stale = 0;
+		FAIL("mock agent did not start again");
+		return;
+	}
+	(void)dlopen("/nonexistent/lota-trusted-title.so", RTLD_NOW);
+	stop_mock_agent(agent);
+	atomic_store(&g_hook.self_protected, 0);
+	mock_refusal_object[0] = '\0';
+	mock_refusal_stale = 0;
+	if (g_refusal->object[0]) {
+		g_refusal->object[0] = '\0';
+		FAIL("an earlier refusal was blamed for this load");
+		return;
+	}
 }
 
 /*
@@ -1863,8 +2188,6 @@ static void test_a_registration_publishes_itself(void)
 
 	hook_state_for_mock_agent("publish");
 	snprintf(path, sizeof(path), "%s/publish.status", tmpdir);
-	g_hook.init_time = time(NULL);
-	g_hook.protect_delay_sec = 3600; /* the loader is still running */
 
 	g_hook.client = hook_connect();
 	if (!g_hook.client) {
@@ -1872,10 +2195,6 @@ static void test_a_registration_publishes_itself(void)
 		FAIL("hook did not connect to the mock agent");
 		return;
 	}
-	refresh_once();
-
-	/* the loader is done: what every cycle of the thread loop does */
-	g_hook.protect_delay_sec = 0;
 	hook_register_self();
 
 	lota_disconnect(g_hook.client);
@@ -1892,24 +2211,26 @@ static void test_a_registration_publishes_itself(void)
 		FAIL("the sink still says the title is not in the gates");
 		return;
 	}
-
-	PASS();
 }
 
 /* likewise a refusal: no agent event follows it */
 static void test_a_refusal_publishes_itself(void)
 {
+	const char *refused = "/opt/game/lib/libpublish.so";
 	pid_t agent;
 	char path[PATH_MAX];
-	char broken[PATH_MAX];
 	char buf[1024];
 	void *handle;
 	ssize_t n;
 
 	TEST("a refusal reaches the status file when the load fails");
 
+	snprintf(mock_refusal_object, sizeof(mock_refusal_object), "%s",
+		 refused);
+	mock_refusal_stale = 0;
 	agent = start_mock_agent();
 	if (agent < 0) {
+		mock_refusal_object[0] = '\0';
 		if (mock_errno_is_sandbox(mock_agent_errno)) {
 			SKIP("no unix socket in this sandbox");
 			return;
@@ -1920,50 +2241,227 @@ static void test_a_refusal_publishes_itself(void)
 
 	hook_state_for_mock_agent("refused_publish");
 	snprintf(path, sizeof(path), "%s/refused_publish.status", tmpdir);
-	g_hook.init_time = time(NULL);
-	g_hook.protect_delay_sec = 0;
 
 	g_hook.client = hook_connect();
 	if (!g_hook.client) {
 		stop_mock_agent(agent);
+		mock_refusal_object[0] = '\0';
 		FAIL("hook did not connect to the mock agent");
 		return;
 	}
 	refresh_once();
 	lota_disconnect(g_hook.client);
 	g_hook.client = NULL;
-	stop_mock_agent(agent);
-
-	snprintf(broken, sizeof(broken), "%s/libpublish.so", tmpdir);
-	if (touch_file(broken, "not really an ELF") != 0) {
-		atomic_store(&g_hook.self_protected, 0);
-		FAIL("could not create the test object");
-		return;
-	}
 
 	atomic_store(&g_hook.self_protected, 1);
-	handle = dlopen(broken, RTLD_NOW);
+	handle = dlopen("/nonexistent/lota-publish.so", RTLD_NOW);
 	atomic_store(&g_hook.self_protected, 0);
+	stop_mock_agent(agent);
+	mock_refusal_object[0] = '\0';
 	if (handle) {
 		dlclose(handle);
-		unlink(broken);
-		FAIL("a file that is not an object returned a handle");
+		FAIL("a load of nothing returned a handle");
 		return;
 	}
 
 	n = read_file_contents(path, buf, sizeof(buf));
-	unlink(broken);
-	g_hook.refused_object[0] = '\0';
+	g_refusal->object[0] = '\0';
 	if (n <= 0) {
 		FAIL("no status file to read");
 		return;
 	}
-	if (!strstr(buf, "LOTA_REFUSED_OBJECT=")) {
+	if (!strstr(buf, "LOTA_REFUSED_OBJECT=/opt/game/lib/libpublish.so")) {
 		FAIL("the sink does not carry the refusal the title just met");
 		return;
 	}
+}
 
-	PASS();
+/*
+ * Run lota-protect against @socket on a program that leaves a marker
+ * and exits 7. Returns its exit status, or -1; *@ran says if it ran.
+ */
+static int run_lota_protect(const char *socket, int *ran)
+{
+	char marker[PATH_MAX];
+	char script[PATH_MAX + 32];
+	char *argv[] = { "lota-protect", "--", "/bin/sh", "-c", script, NULL };
+	int status;
+	pid_t pid;
+
+	snprintf(marker, sizeof(marker), "%s/protect.ran", tmpdir);
+	snprintf(script, sizeof(script), "touch '%s'; exit 7", marker);
+	unlink(marker);
+
+	pid = fork();
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		int null_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+
+		if (null_fd >= 0)
+			dup2(null_fd, STDERR_FILENO);
+		setenv(LOTA_HOOK_ENV_SOCKET, socket, 1);
+		unsetenv(LOTA_HOOK_ENV_PUBLISHER);
+		_exit(lota_protect_main(5, argv));
+	}
+
+	if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
+		return -1;
+
+	*ran = access(marker, F_OK) == 0;
+	unlink(marker);
+	return WEXITSTATUS(status);
+}
+
+static void test_lota_protect_protects_then_starts(void)
+{
+	pid_t agent;
+	int ran = 0;
+	int rc;
+
+	TEST("lota-protect asks for protection, then becomes the program");
+
+	mock_protect_result = LOTA_IPC_OK;
+	agent = start_mock_agent();
+	if (agent < 0) {
+		if (mock_errno_is_sandbox(mock_agent_errno)) {
+			SKIP("no unix socket in this sandbox");
+			return;
+		}
+		FAIL("mock agent did not start");
+		return;
+	}
+
+	rc = run_lota_protect(mock_socket, &ran);
+	stop_mock_agent(agent);
+
+	if (rc != 7 || !ran) {
+		FAIL("the program did not run with its own exit status");
+		return;
+	}
+	if (mock_cmd_count(LOTA_IPC_CMD_PROTECT_PID) != 1) {
+		FAIL("the agent was not asked exactly once");
+		return;
+	}
+}
+
+/* a tracer holding the process: the game must not start unprotected */
+static void test_lota_protect_refused_does_not_start(void)
+{
+	pid_t agent;
+	int ran = 0;
+	int rc;
+
+	TEST("lota-protect does not start a program the agent refused");
+
+	mock_protect_result = LOTA_IPC_ERR_ACCESS_DENIED;
+	agent = start_mock_agent();
+	mock_protect_result = LOTA_IPC_OK;
+	if (agent < 0) {
+		if (mock_errno_is_sandbox(mock_agent_errno)) {
+			SKIP("no unix socket in this sandbox");
+			return;
+		}
+		FAIL("mock agent did not start");
+		return;
+	}
+
+	rc = run_lota_protect(mock_socket, &ran);
+	stop_mock_agent(agent);
+
+	if (ran) {
+		FAIL("the program ran after the agent refused it");
+		return;
+	}
+	if (rc != PROTECT_EXIT_REFUSED) {
+		FAIL("the refusal did not exit with 125");
+		return;
+	}
+}
+
+/* the thread asks again every cycle; the player's log hears it once */
+static void test_a_repeated_registration_refusal_warns_once(void)
+{
+	char logpath[PATH_MAX];
+	char line[256];
+	int saved, fd, warned = 0;
+	pid_t agent;
+	FILE *f;
+
+	TEST("a refused registration asked again warns once");
+
+	mock_protect_result = LOTA_IPC_ERR_ACCESS_DENIED;
+	agent = start_mock_agent();
+	mock_protect_result = LOTA_IPC_OK;
+	if (agent < 0) {
+		if (mock_errno_is_sandbox(mock_agent_errno)) {
+			SKIP("no unix socket in this sandbox");
+			return;
+		}
+		FAIL("mock agent did not start");
+		return;
+	}
+
+	hook_state_for_mock_agent("refused");
+	g_hook.client = hook_connect();
+	if (!g_hook.client) {
+		stop_mock_agent(agent);
+		FAIL("hook did not connect to the mock agent");
+		return;
+	}
+
+	snprintf(logpath, sizeof(logpath), "%s/refused.log", tmpdir);
+	fd = open(logpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	fflush(stderr);
+	saved = dup(STDERR_FILENO);
+	if (fd >= 0 && saved >= 0)
+		dup2(fd, STDERR_FILENO);
+	g_hook.log_level = HOOK_LOG_WARN;
+	for (int i = 0; i < 3; i++)
+		hook_register_self();
+	g_hook.log_level = HOOK_LOG_SILENT;
+	fflush(stderr);
+	if (saved >= 0) {
+		dup2(saved, STDERR_FILENO);
+		close(saved);
+	}
+	if (fd >= 0)
+		close(fd);
+
+	lota_disconnect(g_hook.client);
+	g_hook.client = NULL;
+	stop_mock_agent(agent);
+	atomic_store(&g_hook.protect_errno, 0);
+
+	f = fopen(logpath, "r");
+	while (f && fgets(line, sizeof(line), f))
+		warned += strstr(line, "lota_protect_self") != NULL;
+	if (f)
+		fclose(f);
+
+	if (warned != 1) {
+		FAIL("%d warnings", warned);
+		return;
+	}
+}
+
+/* no agent: the game starts, and the agent's absence is what reports it */
+static void test_lota_protect_without_agent_starts(void)
+{
+	char socket[PATH_MAX];
+	int ran = 0;
+	int rc;
+
+	TEST("lota-protect starts the program when no agent answers");
+
+	snprintf(socket, sizeof(socket), "%s/no-agent.sock", tmpdir);
+	unlink(socket);
+
+	rc = run_lota_protect(socket, &ran);
+	if (rc != 7 || !ran) {
+		FAIL("the program did not run without an agent");
+		return;
+	}
 }
 
 /* a token directory repaired to 0700 must log the mode it had */
@@ -1998,8 +2496,6 @@ static void test_a_repaired_token_dir_mode_is_reported(void)
 		FAIL("the repair does not name the mode it found");
 		return;
 	}
-
-	PASS();
 }
 
 /* A directory that was already 0700 was not repaired and says nothing. */
@@ -2025,8 +2521,6 @@ static void test_an_untouched_token_dir_reports_no_repair(void)
 		FAIL("a directory that was not repaired reports a repair");
 		return;
 	}
-
-	PASS();
 }
 
 /*
@@ -2081,8 +2575,6 @@ static void test_an_unreachable_socket_is_classified(void)
 		FAIL("a socket this process may not open is not reported as refused");
 		return;
 	}
-
-	PASS();
 }
 
 /* The reason a player can act on, not the errno alone. */
@@ -2109,13 +2601,11 @@ static void test_a_refused_socket_names_the_group(void)
 		FAIL("an errno with nothing to say invents a reason");
 		return;
 	}
-
-	PASS();
 }
 
 int main(void)
 {
-	printf("=== LOTA Wine Hook Unit Tests ===\n\n");
+	test_begin("wine hook");
 
 	setup_tmpdir();
 
@@ -2144,6 +2634,7 @@ int main(void)
 	test_ensure_token_dir_exists();
 	test_ensure_token_dir_not_a_dir();
 	test_ensure_token_dir_rejects_symlink();
+	test_token_dir_override_trailing_slash_symlink();
 	test_ensure_token_dir_existing_mode_tightened();
 	test_a_repaired_token_dir_mode_is_reported();
 	test_an_untouched_token_dir_reports_no_repair();
@@ -2161,6 +2652,8 @@ int main(void)
 	test_write_status_attested();
 	test_write_status_not_attested();
 	test_write_status_zero_flags();
+	test_status_heartbeat();
+	test_rate_limit_reason();
 	test_write_status_marks_online_branch();
 	test_write_status_payload_offline_marker();
 
@@ -2168,6 +2661,8 @@ int main(void)
 	test_offline_publish_replaces_the_last_good_status();
 	test_offline_publish_writes_once_per_episode();
 	test_offline_clear_arms_the_next_disconnect();
+	test_a_republish_while_offline_stays_offline();
+	test_a_publisher_refusal_is_not_offline();
 
 	/* process activation policy */
 	test_policy_default_skips_usr_bin();
@@ -2185,28 +2680,39 @@ int main(void)
 	test_policy_empty_env_strings_ignored();
 	test_policy_prefix_must_match_at_start();
 	test_policy_whitespace_tolerant();
+	test_policy_wine_title_is_attested();
+	test_policy_wine_prefix_processes_are_skipped();
+	test_policy_wine_title_any_drive_any_case();
+	test_policy_wine_title_matches_whole_components();
+	test_policy_wine_loader_without_program_is_skipped();
+	test_policy_program_leaves_native_processes_alone();
+	test_policy_wine_without_title_dir_uses_the_pin();
 
 	/* connect-then-register sequence */
 	test_the_launch_path_registers_the_title();
 	test_the_registration_is_not_repeated();
-	test_the_loader_grace_period_holds_the_registration();
-	test_the_grace_period_is_configurable();
-	test_a_refresh_inside_the_grace_period_does_not_register();
-	test_a_gate_refusal_is_told_apart_from_a_missing_file();
+	test_the_first_refresh_registers();
 	test_the_status_file_names_the_refused_object();
+	test_a_child_refusal_reaches_the_parent_status();
+	test_a_concurrent_refusal_is_never_torn();
+	test_a_child_dead_in_the_lock_frees_it();
 	test_the_loader_wrapper_hands_back_what_it_got();
+	test_a_refused_dependency_is_named();
 	test_a_registration_publishes_itself();
 	test_a_refusal_publishes_itself();
 
-	/* exported query functions */
-	test_hook_active_when_not_started();
-	test_hook_status_path_when_set();
-	test_hook_status_path_when_empty();
-	test_hook_token_path_when_set();
-	test_hook_token_path_when_empty();
+	/* lota-protect: protected before the program's first instruction */
+	test_lota_protect_protects_then_starts();
+	test_lota_protect_refused_does_not_start();
+	test_a_repeated_registration_refusal_warns_once();
+	test_lota_protect_without_agent_starts();
+
+	/* how the refresh thread reads a poll */
+	test_a_quiet_wait_is_not_a_failure();
+	test_a_delivered_event_is_not_a_failure();
+	test_a_refusal_is_a_failure();
 
 	cleanup_tmpdir();
 
-	printf("\n=== Results: %d/%d passed ===\n", tests_passed, tests_run);
-	return (tests_passed == tests_run) ? 0 : 1;
+	return test_end();
 }

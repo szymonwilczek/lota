@@ -20,12 +20,17 @@
 #include "../../include/lota_ipc.h"
 #include "agent.h"
 #include "attest.h"
+#include "daemon.h"
 #include "enroll.h"
 #include "io_utils.h"
 #include "main_utils.h"
 #include "selftest.h"
+#include "status_cmd.h"
+#include "terminate_report.h"
 #include "test_servers.h"
 #include "tpm.h"
+
+#define SHUTDOWN_WAIT_MS 60000
 
 static int ipc_request_shutdown(void)
 {
@@ -77,19 +82,9 @@ static int ipc_request_shutdown(void)
 	return 0;
 }
 
-/*
- * Ask the agent to end a protected process.
- *
- * Socket owner is the only thing on the machine that can:
- * protected task takes no signal from a terminal, task manager or a root shell.
- * The agent answers for a caller kill(2) would already have allowed,
- * so this runs as the player who owns the title, without sudo.
- *
- * @out_count receives the protected-set size the agent reported,
- * which is what the caller can observe rather than a promise the process has gone.
- */
+/* the agent ends it for its owner or root, so the player needs no sudo */
 static int ipc_request_terminate_protected(uint32_t pid, uint32_t sig,
-					   uint32_t *out_count)
+					   uint32_t *out_others, bool *asked)
 {
 	struct sockaddr_un addr;
 	struct lota_ipc_request req = {
@@ -120,6 +115,7 @@ static int ipc_request_terminate_protected(uint32_t pid, uint32_t sig,
 		close(fd);
 		return ret;
 	}
+	*asked = true;
 
 	ret = lota_write_full(fd, &req, sizeof(req));
 	if (ret == 0)
@@ -142,23 +138,7 @@ static int ipc_request_terminate_protected(uint32_t pid, uint32_t sig,
 
 	if (resp.result != LOTA_IPC_OK) {
 		close(fd);
-		/*
-		 * Each refusal keeps its own errno so the caller can say what
-		 * happened rather than guessing:
-		 * a process nobody protected, a target no caller may end this way,
-		 * one that is not there at all,
-		 * and a request that is not this caller's to make.
-		 */
-		switch (resp.result) {
-		case LOTA_IPC_ERR_NOT_PROTECTED:
-			return -EINVAL;
-		case LOTA_IPC_ERR_TARGET_REFUSED:
-			return -EPERM;
-		case LOTA_IPC_ERR_BAD_REQUEST:
-			return -ESRCH;
-		default:
-			return -EACCES;
-		}
+		return terminate_result_errno(resp.result);
 	}
 
 	if (resp.payload_len != sizeof(body)) {
@@ -171,8 +151,8 @@ static int ipc_request_terminate_protected(uint32_t pid, uint32_t sig,
 	if (ret < 0)
 		return ret;
 
-	if (out_count)
-		*out_count = body.protect_pid_count;
+	if (out_others)
+		*out_others = body.other_protect_pid_count;
 
 	return 0;
 }
@@ -184,18 +164,17 @@ static int diagnostic_exit_code(int ret)
 	return ret;
 }
 
+/* --server, or the file's server key: the CLI copies the latter into opts */
+static bool opts_name_a_server(const struct cli_options *opts)
+{
+	return opts->server_addr && opts->server_addr[0] != '\0';
+}
+
 int diagnostics_dispatch(struct cli_options *opts, struct lota_config *cfg)
 {
-	/*
-	 * Interactive one-shots (seal/unseal, enroll, attest, test servers,
-	 * ...) may redirect the TPM endpoint and AIK key store via
-	 * LOTA_TCTI / LOTA_AIK_META_PATH for the swtpm demo and tests. The
-	 * persistent daemon must not: it is reached only when this function
-	 * falls through to "return -1" below, where the flag is cleared again.
-	 */
 	g_agent.tpm_ctx.allow_env_tpm_overrides = attest_env_overrides_allowed(
 		opts->attest_flag, opts->attest_interval,
-		cfg ? cfg->profile_count : 0);
+		cfg ? cfg->profile_count : 0, opts_name_a_server(opts));
 
 	if (opts->shutdown_flag) {
 		int sret = ipc_request_shutdown();
@@ -204,19 +183,62 @@ int diagnostics_dispatch(struct cli_options *opts, struct lota_config *cfg)
 				strerror(-sret));
 			return 1;
 		}
+
+		/*
+		 * The daemon answers before it poisons PCR 14 and unloads its
+		 * LSM; a start before then meets it still running.
+		 */
+		sret = pidfile_wait_released(opts->pid_file_path,
+					     SHUTDOWN_WAIT_MS);
+		if (sret < 0) {
+			fprintf(stderr,
+				"The agent accepted the shutdown but is still "
+				"running after %d s (%s); its journal says "
+				"where it stopped\n",
+				SHUTDOWN_WAIT_MS / 1000, strerror(-sret));
+			return 1;
+		}
+		fprintf(stderr,
+			"Agent stopped. PCR14 is spent, so this host attests "
+			"again only after a reboot; starting the agent before "
+			"then is refused\n");
+		return 0;
+	}
+
+	if (opts->status_flag) {
+		struct lota_ipc_status st;
+		char out[1024];
+		int sret = status_request(LOTA_IPC_SOCKET_PATH, &st);
+
+		if (sret < 0) {
+			fprintf(stderr,
+				"Cannot read the agent's status on %s: %s\n",
+				LOTA_IPC_SOCKET_PATH, strerror(-sret));
+			return 1;
+		}
+		status_format(&st, out, sizeof(out));
+		fputs(out, stdout);
 		return 0;
 	}
 
 	if (opts->terminate_protected_flag) {
 		uint32_t sig = opts->force_flag ? SIGKILL : SIGTERM;
-		uint32_t count = 0;
+		uint32_t others = 0;
+		char line[256];
+		bool asked = false;
 		int tret = ipc_request_terminate_protected(
-			opts->terminate_protected_pid, sig, &count);
+			opts->terminate_protected_pid, sig, &others, &asked);
 
-		if (tret == -EINVAL) {
+		if (!asked) {
 			fprintf(stderr,
-				"PID %u is not a protected process, so an "
-				"ordinary kill reaches it.\n",
+				"Cannot reach the agent on %s to end PID %u: "
+				"%s\n",
+				LOTA_IPC_SOCKET_PATH,
+				opts->terminate_protected_pid, strerror(-tret));
+			return 1;
+		}
+		if (tret == -EINVAL) {
+			fprintf(stderr, "PID %u is not a protected process.\n",
 				opts->terminate_protected_pid);
 			return 1;
 		}
@@ -238,7 +260,15 @@ int diagnostics_dispatch(struct cli_options *opts, struct lota_config *cfg)
 		if (tret == -EACCES) {
 			fprintf(stderr,
 				"The agent refused to end PID %u: it belongs "
-				"to another user, so ending it needs root. Its "
+				"to another user, so ending it needs root, or "
+				"this command runs outside the host's PID "
+				"namespace. Its journal names the reason.\n",
+				opts->terminate_protected_pid);
+			return 1;
+		}
+		if (tret == -EIO) {
+			fprintf(stderr,
+				"The agent could not signal PID %u. Its "
 				"journal names the reason.\n",
 				opts->terminate_protected_pid);
 			return 1;
@@ -250,11 +280,10 @@ int diagnostics_dispatch(struct cli_options *opts, struct lota_config *cfg)
 			return 1;
 		}
 
-		printf("Sent %s to protected PID %u; %u process%s still "
-		       "protected.\n",
-		       opts->force_flag ? "SIGKILL" : "SIGTERM",
-		       opts->terminate_protected_pid, count,
-		       count == 1 ? "" : "es");
+		terminate_sent_message(opts->terminate_protected_pid,
+				       opts->force_flag, others, line,
+				       sizeof(line));
+		printf("%s\n", line);
 		return 0;
 	}
 
@@ -308,18 +337,8 @@ int diagnostics_dispatch(struct cli_options *opts, struct lota_config *cfg)
 		return diagnostic_exit_code(run_signed_ipc_test_server(cfg));
 
 	/*
-	 * The verbs a player runs and reads the output of.
-	 *
-	 * The TSS library logs its own WARNING/ERROR lines, with a source path
-	 * and a hex code, to the same stderr these verbs write their answer to
-	 * Everything these paths can go wrong with is reported by LOTA in LOTA's
-	 * words through tpm_strerror(), so the library's copy is noise here
-	 * and nothing else.
-	 *
-	 * The daemon and the attestation loop are deliberately not included:
-	 * their stderr is the journal, where an operator debugging a TPM wants
-	 * every layer's account.
-	 * overwrite=0 leaves an operator-set TSS2_LOG alone for the same reason.
+	 * These verbs answer a player on stderr, where the TSS library would
+	 * add its own log lines; overwrite=0 keeps a TSS2_LOG the operator set.
 	 */
 	if (opts->list_publishers_flag || opts->forget_publisher ||
 	    opts->allow_publisher || opts->add_publisher ||
@@ -338,22 +357,24 @@ int diagnostics_dispatch(struct cli_options *opts, struct lota_config *cfg)
 			do_allow_publisher(opts->allow_publisher));
 
 	/*
-	 * --server is the only thing that names this publisher's verifier.
-	 * opts->server_addr always holds one -- the single-verifier default,
-	 * or the top-level `server` key -- and neither is a choice anybody
-	 * made about the publisher being added.
-	 * A publisher who runs no verifier is a supported arrangement,
-	 * so the writer has to be told "not given".
+	 * Only a typed --server names this publisher's verifier; the file's
+	 * server key belongs to the top level. NULL writes a publisher that
+	 * runs none.
 	 */
 	if (opts->add_publisher)
 		return diagnostic_exit_code(do_add_publisher(
 			opts->config_path, opts->publisher_name,
 			opts->add_publisher, opts->ca_port, opts->ca_cert_path,
 			opts->server_overridden ? opts->server_addr : NULL,
-			opts->server_port, opts->attest_interval, true));
+			opts->server_port, opts->attest_interval,
+			!opts->reporting_continuous));
 
+	/* only a typed --ca-port or --ca-cert overrides the recorded one */
 	if (opts->reenroll_flag)
-		return diagnostic_exit_code(do_reenroll(opts->ca_cert_path));
+		return diagnostic_exit_code(do_reenroll(
+			opts->reenroll_publisher, opts->ca_server,
+			opts->ca_port_given ? opts->ca_port : 0,
+			opts->ca_cert_given ? opts->ca_cert_path : NULL));
 
 	if (opts->enroll_flag) {
 		if (!opts->ca_server) {
@@ -391,16 +412,11 @@ int diagnostics_dispatch(struct cli_options *opts, struct lota_config *cfg)
 		}
 		if (opts->no_verify_tls && opts->ca_cert_path) {
 			fprintf(stderr,
-				"Warning: --ca-cert is not verified against "
-				"when --no-verify-tls is set; it still names "
-				"the publisher profile the AIK certificate is "
-				"read from\n");
+				"Warning: with --no-verify-tls the server "
+				"certificate is not checked against --ca-cert; "
+				"--ca-cert still names the publisher profile "
+				"the AIK certificate is read from\n");
 		}
-		/*
-		 * profile list is the target list, so the single-verifier flags
-		 * no longer have one target to apply to.
-		 * Refusing beats ignoring them: operator who passed --server means it
-		 */
 		if (cfg && cfg->profile_count > 0) {
 			if (opts->server_overridden) {
 				fprintf(stderr,
@@ -426,17 +442,9 @@ int diagnostics_dispatch(struct cli_options *opts, struct lota_config *cfg)
 			}
 		}
 
-		/*
-		 * Profile list is the target list, so host that names publishers
-		 * attests to them continuously.
-		 * Unset cadence says the host never chose one, not that it wants
-		 * the single-verifier one-shot below:
-		 * that path has no target list and would attest to the top-level
-		 * verifier -- unset on consumer install -- while every configured
-		 * publisher waited.
-		 */
 		interval = attest_effective_interval(
-			opts->attest_interval, cfg ? cfg->profile_count : 0);
+			opts->attest_interval, cfg ? cfg->profile_count : 0,
+			opts_name_a_server(opts));
 
 		if (interval > 0)
 			return diagnostic_exit_code(do_continuous_attest(
@@ -444,16 +452,14 @@ int diagnostics_dispatch(struct cli_options *opts, struct lota_config *cfg)
 				opts->server_port, opts->ca_cert_path,
 				opts->no_verify_tls,
 				opts->has_pin ? opts->pin_sha256_bin : NULL,
-				interval, opts->aik_ttl));
+				interval));
 		return diagnostic_exit_code(
 			do_attest(opts->server_addr, opts->server_port,
 				  opts->ca_cert_path, opts->no_verify_tls,
 				  opts->has_pin ? opts->pin_sha256_bin : NULL));
 	}
 
-	/* No one-shot matched: the caller will start the daemon.
-	 * Clear the override permission so the daemon ignores
-	 * LOTA_TCTI / LOTA_AIK_META_PATH. */
+	/* the daemon does not take LOTA_TCTI or LOTA_AIK_META_PATH */
 	g_agent.tpm_ctx.allow_env_tpm_overrides = false;
 	return -1;
 }

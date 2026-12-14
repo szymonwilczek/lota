@@ -21,8 +21,7 @@ set -euo pipefail
 MANIFEST_NAME="ek-roots.manifest"
 PLACEHOLDER="REPLACE_ME"
 
-# A manufacturer root anchors a chain; an intermediate only completes a path
-# to one. The CA enforces the difference, so the sources file has to state it.
+# The CA enforces the class, so the sources file has to state it.
 CLASS_ROOT="root"
 CLASS_INTERMEDIATE="intermediate"
 
@@ -56,7 +55,6 @@ MANIFEST="$WORK/$MANIFEST_NAME"
 	echo "# (path material the CA builds through but never anchors at)."
 } >"$MANIFEST"
 
-# to_pem reads a certificate in DER or PEM and writes it back as PEM.
 to_pem() {
 	local in="$1" out="$2"
 	if openssl x509 -inform DER -in "$in" -outform PEM -out "$out" 2>/dev/null; then
@@ -65,12 +63,13 @@ to_pem() {
 	openssl x509 -inform PEM -in "$in" -outform PEM -out "$out" 2>/dev/null
 }
 
-# der_sha256 prints the lowercase hex SHA-256 over a PEM certificate's DER.
 der_sha256() {
 	openssl x509 -inform PEM -in "$1" -outform DER 2>/dev/null |
 		sha256sum | cut -d' ' -f1
 }
 
+mkdir "$WORK/certs"
+written=()
 count=0
 roots=0
 while IFS= read -r line || [ -n "$line" ]; do
@@ -89,6 +88,12 @@ while IFS= read -r line || [ -n "$line" ]; do
 	[[ "$pin" =~ ^[0-9a-f]{64}$ ]] || die "pin for $filename is not a 64-hex SHA-256"
 	[ "$filename" = "$(basename -- "$filename")" ] ||
 		die "filename must be a bare name: $filename"
+	[ "$filename" != "$MANIFEST_NAME" ] ||
+		die "filename is the manifest's own name: $line"
+	for seen in "${written[@]}"; do
+		[ "$seen" != "$filename" ] ||
+			die "filename appears on two lines: $line"
+	done
 
 	case "$class" in
 	"$CLASS_ROOT") roots=$((roots + 1)) ;;
@@ -100,7 +105,7 @@ while IFS= read -r line || [ -n "$line" ]; do
 	curl -fsSL --proto '=https' --tlsv1.2 -o "$raw" "$url" ||
 		die "failed to fetch $label from $url"
 
-	pem="$WORK/$filename"
+	pem="$WORK/certs/$filename"
 	to_pem "$raw" "$pem" || die "downloaded $label is not a certificate"
 
 	got="$(der_sha256 "$pem")"
@@ -108,21 +113,40 @@ while IFS= read -r line || [ -n "$line" ]; do
 		die "fingerprint mismatch for $label: pinned $pin, fetched $got"
 
 	echo "$pin  $filename  $class  $label" >>"$MANIFEST"
+	written+=("$filename")
 	echo "verified $class $label ($pin)"
 	count=$((count + 1))
 done <"$SOURCES"
 
 [ "$count" -gt 0 ] || die "no certificates in $SOURCES"
-# path material alone anchors nothing, and the CA refuses to start on it
+# the CA refuses to start on a bundle that pins no root
 [ "$roots" -gt 0 ] ||
 	die "no $CLASS_ROOT line in $SOURCES: a bundle of intermediates anchors no chain"
 
-# stage the whole bundle, then move every file into
-# place so a half-written bundle never reaches the CA
+# a refused line has already exited: it leaves the files in $OUTDIR alone
 install -m 0644 "$MANIFEST" "$OUTDIR/$MANIFEST_NAME"
-for pem in "$WORK"/*.pem; do
-	[ -e "$pem" ] || continue
-	install -m 0644 "$pem" "$OUTDIR/$(basename -- "$pem")"
+for filename in "${written[@]}"; do
+	install -m 0644 "$WORK/certs/$filename" "$OUTDIR/$filename"
 done
+
+# a .pem the manifest does not name, a link included,
+# makes the CA refuse the bundle; the CA skips only directories
+shopt -s nullglob dotglob
+for path in "$OUTDIR"/*; do
+	if [ -d "$path" ] && [ ! -L "$path" ]; then
+		continue
+	fi
+	name="$(basename -- "$path")"
+	case "${name,,}" in
+	*.pem) ;;
+	*) continue ;;
+	esac
+	for seen in "${written[@]}"; do
+		[ "$seen" != "$name" ] || continue 2
+	done
+	rm -f -- "$path"
+	echo "removed $name: not in the manifest"
+done
+shopt -u nullglob dotglob
 
 echo "wrote $count pinned certificate(s), $roots of them anchors, to $OUTDIR"

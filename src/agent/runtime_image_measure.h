@@ -1,15 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Kernel-anchored runtime image measurement of a live process.
- *
- * Enumerates the file-backed executable mappings of a target PID from
- * /proc/<pid>/maps (kernel-maintained, so the target cannot forge it) and,
- * for each backing object, folds the kernel-computed fs-verity digest into
- * the canonical per-process image digest defined in
+ * Kernel-anchored runtime image measurement of a live process: the
+ * file-backed executable mappings folded into the image digest of
  * include/lota_runtime_image_measure.h.
- *
- * Measurement is performed by the privileged agent, never by the measured
- * process.
  *
  * Copyright (C) 2026 Szymon Wilczek
  */
@@ -17,19 +10,41 @@
 #ifndef LOTA_AGENT_RUNTIME_IMAGE_MEASURE_H
 #define LOTA_AGENT_RUNTIME_IMAGE_MEASURE_H
 
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 
 #include "lota_runtime_image_measure.h"
 #include "lota.h"
 
-/*
- * One file-backed executable mapping selected for measurement.
- * - start/end are the mapping's virtual address range (used to build the
- * authoritative /proc/<pid>/map_files key)
- * - dev/ino identify the backing inode
- * - soname is the file basename
+/* the parser refuses a longer mapping path */
+#define LOTA_RT_MAP_PATH_MAX (LOTA_RUNTIME_IMAGE_SONAME_MAX + 64)
+
+/**
+ * enum lota_rt_object_role - What an object is to the process that mapped it.
+ * @LOTA_RT_ROLE_UNKNOWN: not opened, or no longer the mapping enumerated.
+ * @LOTA_RT_ROLE_EXECUTABLE: the process's own executable; a failure fails
+ *	the measurement.
+ * @LOTA_RT_ROLE_MAPPED_OBJECT: anything else; a failure is counted as
+ *	unmeasurable.
+ */
+enum lota_rt_object_role {
+	LOTA_RT_ROLE_UNKNOWN = 0,
+	LOTA_RT_ROLE_EXECUTABLE,
+	LOTA_RT_ROLE_MAPPED_OBJECT,
+};
+
+/**
+ * struct lota_rt_map_entry - One file-backed executable mapping.
+ * @start: start of the address range, which names it in map_files.
+ * @end: end of the address range.
+ * @dev_major: device major, as maps reports it.
+ * @dev_minor: device minor, as maps reports it.
+ * @ino: inode of the backing file.
+ * @soname: basename the image digest folds.
+ * @path: mapped path, " (deleted)" stripped.
  */
 struct lota_rt_map_entry {
 	unsigned long start;
@@ -38,186 +53,346 @@ struct lota_rt_map_entry {
 	unsigned int dev_minor;
 	unsigned long long ino;
 	char soname[LOTA_RUNTIME_IMAGE_SONAME_MAX];
+	char path[LOTA_RT_MAP_PATH_MAX];
 };
 
-/*
- * Parse one /proc/<pid>/maps line.
+/**
+ * lota_rt_parse_maps_line() - Parse one /proc/<pid>/maps line.
+ * @line: the line.
+ * @out: the mapping.
  *
- * Returns 1 and fills *out when the line is a file-backed executable
- * mapping worth measuring, 0 when the line should be skipped (non-executable,
- * anonymous, or a special region such as [vdso] / [stack]), or a negative
- * errno when the line is malformed.
+ * A path longer than @out->path holds is cut as lota_rt_path_keep_tail()
+ * cuts it.
+ *
+ * Return: 1 and @out filled for a file-backed executable mapping, 0 for a
+ * line to skip (not executable, anonymous, or a region such as [vdso]),
+ * -ENAMETOOLONG for an empty file name or one @out->soname cannot hold,
+ * -EINVAL otherwise.
  */
 int lota_rt_parse_maps_line(const char *line, struct lota_rt_map_entry *out);
 
-/*
- * Identity of an opened mapping, as stat() reports it.
- *
- * Kept apart from the numbers in /proc/<pid>/maps:
- * this one is comparable with a stat() of /proc/<pid>/exe,
- * and that one is not.
+/**
+ * struct lota_rt_open_identity - An opened mapping, as fstat() reports it.
+ * @dev: device; comparable with a stat() of /proc/<pid>/exe, unlike the
+ *	maps device.
+ * @ino: inode.
+ * @fs_magic: fstatfs() f_type of the fd, 0 if unread.
+ * @fs_magic_err: fstatfs() errno, 0 if @fs_magic was read.
+ * @size: size; with dev, ino and mtime, the digest cache key.
+ * @mtime_sec: mtime seconds.
+ * @mtime_nsec: mtime nanoseconds.
+ * @nlink: link count; 0 once nothing links it.
+ * @seals: F_GET_SEALS of the fd, negative where it has none.
  */
 struct lota_rt_open_identity {
 	dev_t dev;
 	ino_t ino;
+	unsigned long fs_magic;
+	int fs_magic_err;
+	uint64_t size;
+	int64_t mtime_sec;
+	int64_t mtime_nsec;
+	unsigned long nlink;
+	int seals;
 };
 
+/**
+ * enum lota_rt_identity_road - How an object's digest may be produced.
+ * @LOTA_RT_ROAD_NONE: no digest may be produced.
+ * @LOTA_RT_ROAD_VERITY: the kernel holds an fs-verity digest.
+ * @LOTA_RT_ROAD_CONTENT_HASH: the kernel hashes the content on demand.
+ */
+enum lota_rt_identity_road {
+	LOTA_RT_ROAD_NONE = 0,
+	LOTA_RT_ROAD_VERITY,
+	LOTA_RT_ROAD_CONTENT_HASH,
+};
+
+/**
+ * lota_rt_object_has_no_file() - Whether an object is memory with no file.
+ * @fs_magic: f_type of its filesystem.
+ * @nlink: its link count.
+ *
+ * Return: 1 for an unlinked tmpfs or hugetlbfs object, such as a memfd,
+ * 0 otherwise; an unlinked file on disk is still a file.
+ */
+int lota_rt_object_has_no_file(unsigned long fs_magic, unsigned long nlink);
+
+/**
+ * lota_rt_object_memory_flags() - LOTA_EXEC_HISTORY_* of an open object.
+ * @fs_magic: f_type of its filesystem.
+ * @nlink: its link count.
+ * @seals: its F_GET_SEALS, negative where it has none.
+ *
+ * Return: 0 off tmpfs and hugetlbfs, else LOTA_EXEC_HISTORY_MEMORY, plus
+ * LOTA_EXEC_HISTORY_WRITABLE when unlinked and not sealed against writes.
+ */
+uint32_t lota_rt_object_memory_flags(unsigned long fs_magic,
+				     unsigned long nlink, int seals);
+
+/**
+ * lota_rt_identity_road() - Which road may measure one object.
+ * @role: enum lota_rt_object_role.
+ * @verity_present: the kernel holds an fs-verity digest for it.
+ * @fs_magic: f_type of its filesystem.
+ * @write_guarded: bpf_loader_pin_mapped_object() set its @guarded.
+ *
+ * fs-verity wins whatever the role. A content hash is taken only for the
+ * executable or a write-guarded mapped object, on a filesystem in the
+ * allowlist.
+ *
+ * Return: the road, LOTA_RT_ROAD_NONE when none may.
+ */
+enum lota_rt_identity_road lota_rt_identity_road(int role, int verity_present,
+						 unsigned long fs_magic,
+						 int write_guarded);
+
+/**
+ * typedef lota_rt_content_hasher_fn - Kernel hash of the content of a mapping.
+ * @path: its map_files link.
+ * @dev: device the open must resolve to.
+ * @ino: inode the open must resolve to.
+ * @out: the digest.
+ *
+ * With none installed, only fs-verity measures.
+ *
+ * Return: 0 or a negative errno.
+ */
+typedef int (*lota_rt_content_hasher_fn)(const char *path, uint64_t dev,
+					 uint64_t ino,
+					 struct lota_verity_digest_key *out);
+
+void lota_rt_set_content_hasher(lota_rt_content_hasher_fn fn);
+
+/**
+ * typedef lota_rt_pin_object_fn - Pin the file of a mapping against writes.
+ * @path: its map_files link.
+ * @dev: device the open must resolve to.
+ * @ino: inode the open must resolve to.
+ * @pinned: set when the file is pinned.
+ *
+ * With none installed, no mapped object is content hashed.
+ *
+ * Return: 0 or a negative errno.
+ */
+typedef int (*lota_rt_pin_object_fn)(const char *path, uint64_t dev,
+				     uint64_t ino, int *pinned);
+
+/* a round's sweep unpins what the round did not reach */
+typedef void (*lota_rt_pin_round_fn)(void);
+typedef int (*lota_rt_pin_sweep_fn)(size_t *released);
+
+void lota_rt_set_pin_object(lota_rt_pin_object_fn pin,
+			    lota_rt_pin_round_fn round_begin,
+			    lota_rt_pin_sweep_fn sweep);
+
 /*
- * Does the opened mapping still describe the one that was enumerated?
+ * Bracket one measurement of the whole protected set. round_end() returns
+ * the sweep's result, 0 with *released 0 when no sweep is installed.
+ */
+void lota_rt_measure_round_begin(void);
+int lota_rt_measure_round_end(size_t *released);
+
+/**
+ * lota_rt_mapping_identity_ok() - Whether an opened mapping is the one
+ * enumerated.
+ * @enumerated: the mapping from the first maps read.
+ * @observed: the same range from the maps read after the open.
+ * @opened_ino: inode of the opened handle.
  *
- * enumerated and observed are both read from /proc/<pid>/maps -- the second
- * after the handle was opened -- so their device numbers are the same quantity
- * and can be compared.
+ * Both devices come from maps: a filesystem with a device per subvolume,
+ * such as btrfs, reports another one to stat().
  *
- * opened_ino is the inode of the handle itself, which is what ties the file
- * that will be measured to the range that was enumerated.
- *
- * A device from stat() is deliberately not one of the inputs: a filesystem
- * that reports one device per subvolume, as btrfs does, answers stat()
- * and maps differently for the same live mapping, and comparing the two refuses
- * every mapping on such a host.
- *
- * Returns 1 when the mapping is unchanged, 0 otherwise -- including for a NULL
- * argument, so the caller fails closed.
+ * Return: 1 when device and inode match, 0 otherwise or for a NULL argument.
  */
 int lota_rt_mapping_identity_ok(const struct lota_rt_map_entry *enumerated,
 				const struct lota_rt_map_entry *observed,
 				unsigned long long opened_ino);
 
-/*
- * Read the current /proc/<pid>/maps entry covering exactly [start, end).
+/**
+ * lota_rt_collect_exec_maps() - File-backed executable mappings of a process.
+ * @pid: the process.
+ * @entries: one entry per backing inode.
+ * @max: capacity of @entries.
+ * @n_out: entries filled.
+ * @past_limit: mappings that did not fit.
  *
- * Returns 1 and fills *out when the range is still a file-backed executable
- * mapping, 0 when no such range exists any more, or a negative errno.
- * *out is zeroed on anything but a hit.
- */
-int lota_rt_lookup_map_entry(pid_t pid, unsigned long start, unsigned long end,
-			     struct lota_rt_map_entry *out);
-
-/*
- * Collect the deduplicated set of file-backed executable mappings of a live
- * process (one entry per backing inode) into entries[].
+ * A mapping past @max whose inode is in @entries is skipped; the others are
+ * counted, each mapping of one inode again.
  *
- * Returns 0 and the entry count via *n_out, or a negative errno. -E2BIG is
- * returned (fail closed) if the process has more measurable objects than the
- * caller-provided capacity.
+ * Return: 0, or a negative errno with @n_out and @past_limit untouched.
  */
 int lota_rt_collect_exec_maps(pid_t pid, struct lota_rt_map_entry *entries,
-			      size_t max, size_t *n_out);
+			      size_t max, size_t *n_out, uint32_t *past_limit);
 
-/*
- * Why a runtime image measurement failed, so the caller can name the object
- * instead of printing a bare errno.
- *
- * soname is the basename of the object that stopped the measurement
- * and is empty when the measurement failed before any object was reached.
- *
- * reported_len is the digest length the kernel returned for that object:
- * zero when it carries no fs-verity digest at all, otherwise a length LOTA
- * does not take.
+/**
+ * struct lota_runtime_measure_failure - The object a measurement failed on.
+ * @soname: its basename; empty when no mapping was reached.
+ * @path: where it was mapped from.
+ * @reported_len: fs-verity digest length the kernel returned; nonzero only
+ *	for a length LOTA does not take.
+ * @role: enum lota_rt_object_role.
+ * @err: negative errno of its measurement.
+ * @road_err: why the content road refused, 0 if it was not tried.
+ * @no_file: memory with no file behind it.
+ * @past_limit: mappings past the limit, set once all were walked.
  */
 struct lota_runtime_measure_failure {
 	char soname[LOTA_RUNTIME_IMAGE_SONAME_MAX];
-	unsigned long long ino;
+	char path[LOTA_RT_MAP_PATH_MAX];
 	uint32_t reported_len;
+	int role;
 	int err;
+	int road_err;
+	int no_file;
+	uint32_t past_limit;
 };
 
-/*
- * Render a failure as one operator-readable sentence naming
- * the object and the reason, into buf.
- * Always NUL-terminates.
- * Safe with a NULL failure, which renders the errno alone.
+/* the agent ran out of something; nothing about the process walked */
+static inline int lota_rt_err_is_agent_failure(int err)
+{
+	return err == -ENOMEM || err == -EMFILE || err == -ENFILE;
+}
+
+#define LOTA_RT_REASON_MAX 512
+
+/* marks a path cut to its tail */
+#define LOTA_RT_PATH_CUT "..."
+
+/**
+ * lota_rt_path_keep_tail() - Copy a path, cut to its tail when too long.
+ * @path: NUL-terminated path, or NULL for an empty one.
+ * @out: destination.
+ * @cap: size of @out.
+ *
+ * A path that does not fit becomes LOTA_RT_PATH_CUT and its last bytes,
+ * so the file name stays. @out is empty when @cap cannot hold the mark
+ * and one byte.
+ */
+void lota_rt_path_keep_tail(const char *path, char *out, size_t cap);
+
+/**
+ * lota_rt_failure_reason() - Render a failure as one sentence.
+ * @fail: the failure, or NULL for @err alone.
+ * @err: errno of the measurement, either sign.
+ * @buf: the sentence, NUL-terminated and truncated to @buflen.
+ * @buflen: size of @buf.
+ *
+ * Mappings past the limit win over the object; -ENODATA names the cause
+ * kept in @fail.
  */
 void lota_rt_failure_reason(const struct lota_runtime_measure_failure *fail,
 			    int err, char *buf, size_t buflen);
 
-/*
- * How much of a process's mapped code the measurement could account for.
- *
- * measured counts the objects folded into the image digest;
- * unmeasurable counts those the kernel holds no fs-verity digest for.
- *
- * Distinction is the relying party's to act on: machine that cannot measure
- * distribution's libc is not a machine that hid something, and a publisher who
- * wants full coverage asks for the flag that says so.
+/**
+ * struct lota_runtime_measure_coverage - How much mapped code was measured.
+ * @measured: objects folded into the image digest.
+ * @unmeasurable: objects left out of it.
+ * @content_hashed: of @measured, those content hashed, not fs-verity.
+ * @past_limit: of @unmeasurable, those past the object limit.
  */
 struct lota_runtime_measure_coverage {
 	uint32_t measured;
 	uint32_t unmeasurable;
+	uint32_t content_hashed;
+	uint32_t past_limit;
 };
 
-/*
- * Coverage of a process's mapped code, without folding a digest.
+/**
+ * lota_runtime_coverage_pid() - Coverage of a process, without the digest.
+ * @pid: the process.
+ * @cov: the coverage.
  *
- * Same enumeration and the same per-object read as the measurement,
- * minus the hash: it answers "how much of this process could be measured"
- * for a caller that needs the answer rather than the value
- * -- the status word, which has to agree with the token the same connection
- * later fetches.
- * Returns 0 and fills cov, or a negative errno.
+ * Same roads as lota_runtime_measure_pid(), but a failing executable is only
+ * counted; when /proc/<pid>/exe does not stat, every object is a mapped one.
+ *
+ * Return: 0 and @cov filled, or a negative errno from the enumeration or an
+ * agent failure.
  */
 int lota_runtime_coverage_pid(pid_t pid,
 			      struct lota_runtime_measure_coverage *cov);
 
-/*
- * Whether a measurement round may be issued at all.
+/**
+ * lota_rt_coverage_verdict() - Whether a measurement may be issued.
+ * @cov: the coverage.
+ * @exe_measured: the process's own executable was measured.
  *
- * Full coverage is a publisher's policy question, but two properties are the host's
- * and are not negotiable: something has to have been measured, and the process's
- * own executable -- the code the title itself ships, which whoever ships it can
- * make measurable -- has to be one of the objects measured.
- *
- * Returns 0 when the digest may be issued, -ENODATA otherwise.
+ * Return: 0 when something and the executable were measured, -ENODATA
+ * otherwise, -EINVAL for a NULL @cov.
  */
 int lota_rt_coverage_verdict(const struct lota_runtime_measure_coverage *cov,
 			     int exe_measured);
 
-/*
- * Measure the kernel fs-verity digest of one enumerated mapping.
+/**
+ * lota_rt_open_mapping() - Open the file behind one enumerated mapping.
+ * @dirfd: /proc/<pid>/map_files.
+ * @entry: the mapping, opened by its range, never by its maps path.
+ * @st: fstat() of the fd.
  *
- * Opens the exact backing inode through /proc/<pid>/map_files/<range> (a
- * kernel magic symlink, so no attacker-controlled path is followed),
- * confirms it still resolves to the dev/inode recorded during enumeration,
- * and reads the kernel-computed fs-verity measurement.
- * Fails closed if the object lacks fs-verity.
- *
- * When reported_len is non-NULL it receives the digest length the kernel reported,
- * so caller can say what was wrong with a length LOTA does not take.
- *
- * Returns 0 on success, negative errno otherwise.
+ * Return: the fd, -EINVAL for a bad range, -ESTALE when the range no longer
+ * holds a regular file, or another negative errno.
  */
-int lota_rt_measure_entry_verity(pid_t pid,
-				 const struct lota_rt_map_entry *entry,
-				 struct lota_verity_digest_key *out,
-				 uint32_t *reported_len,
-				 struct lota_rt_open_identity *opened);
+int lota_rt_open_mapping(int dirfd, const struct lota_rt_map_entry *entry,
+			 struct stat *st);
 
-/*
- * Compute the kernel-anchored runtime image digest of a live process.
+/**
+ * lota_runtime_measure_pid() - Runtime image digest of a live process.
+ * @pid: the process.
+ * @out_digest: the digest.
+ * @cov: the coverage, or NULL; on failure only @cov->past_limit, once the
+ *	enumeration ran.
+ * @fail: the object that stopped the measurement, or NULL.
  *
- * Enumerates the process's file-backed executable mappings, folds the
- * kernel fs-verity digest of every object that carries one into the
- * canonical image digest, and writes the 32-byte result.
+ * Opens every mapping, ties each handle to its range with a second maps read,
+ * and folds the digest of every object measured. A mapped object that fails,
+ * and a mapping past LOTA_RUNTIME_IMAGE_MAX_MODULES, is left out and counted
+ * in @cov.
  *
- * Objects the kernel holds no digest for are counted, not guessed at:
- * they are absent from the fold and reported through cov, so partial measurement
- * can never be read as a complete one.
- *
- * Fails closed (negative errno) when lota_rt_coverage_verdict() refuses the round,
- * and on any error that is not an unmeasurable object -- mapping that cannot
- * be opened or no longer resolves to the inode enumerated is a failure,
- * not a coverage gap.
- *
- * cov and fail may be NULL.
- * When fail is non-NULL it receives the object that stopped the measurement,
- * for lota_rt_failure_reason().
- *
- * Returns 0 on success.
+ * Return: 0, -ENOENT with no mapping, -ENODATA when the executable carries no
+ * digest or lota_rt_coverage_verdict() refuses, or another negative errno:
+ * the executable's, an unopened mapping's on a refused verdict, or an agent
+ * failure.
  */
 int lota_runtime_measure_pid(pid_t pid,
 			     uint8_t out_digest[LOTA_RUNTIME_IMAGE_DIGEST_SIZE],
 			     struct lota_runtime_measure_coverage *cov,
 			     struct lota_runtime_measure_failure *fail);
+
+/**
+ * struct lota_rt_object_record - One mapping a measurement found.
+ * @entry: the mapping.
+ * @digest: its digest; len 0 when left out of the fold.
+ * @size: its size; 0 when not opened.
+ * @content_hashed: @digest is a content hash, not fs-verity.
+ * @unmapped: only in the exec history, no longer in the maps.
+ * @history_flags: LOTA_EXEC_HISTORY_*, from the walk and the exec history.
+ */
+struct lota_rt_object_record {
+	struct lota_rt_map_entry entry;
+	struct lota_verity_digest_key digest;
+	uint64_t size;
+	int content_hashed;
+	int unmapped;
+	uint32_t history_flags;
+};
+
+/**
+ * lota_runtime_measure_pid_objects() - lota_runtime_measure_pid(), plus
+ * every enumerated mapping.
+ * @pid: the process.
+ * @out_digest: the digest.
+ * @cov: the coverage, or NULL.
+ * @fail: the object that stopped the measurement, or NULL.
+ * @objs: LOTA_RUNTIME_IMAGE_MAX_MODULES records, or NULL.
+ * @n_objs: records filled, also when the measurement fails after the
+ *	enumeration; required with @objs.
+ *
+ * Return: as lota_runtime_measure_pid(); -EINVAL for a NULL @out_digest.
+ */
+int lota_runtime_measure_pid_objects(
+	pid_t pid, uint8_t out_digest[LOTA_RUNTIME_IMAGE_DIGEST_SIZE],
+	struct lota_runtime_measure_coverage *cov,
+	struct lota_runtime_measure_failure *fail,
+	struct lota_rt_object_record *objs, size_t *n_objs);
 
 #endif /* LOTA_AGENT_RUNTIME_IMAGE_MEASURE_H */

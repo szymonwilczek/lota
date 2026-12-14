@@ -24,34 +24,9 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+#include "test.h"
 #include "../include/lota_gaming.h"
 #include "../include/lota_ipc.h"
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-56s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
-
-static void SKIP(const char *msg)
-{
-	tests_passed++;
-	printf("SKIP (%s)\n", msg);
-}
 
 static char test_socket[64];
 static int mock_errno;
@@ -161,6 +136,32 @@ static void server_bad_request(int client_fd)
 		_exit(4);
 
 	usleep(50000);
+}
+
+/* the agent takes the request and answers too late */
+static void server_silent(int client_fd)
+{
+	struct lota_ipc_set_profile payload;
+	struct lota_ipc_request req;
+
+	if (read_exact(client_fd, &req, sizeof(req)) < 0)
+		_exit(2);
+	if (read_exact(client_fd, &payload, sizeof(payload)) < 0)
+		_exit(3);
+
+	usleep(600000);
+}
+
+/* the agent takes the request and hangs up unanswered */
+static void server_hang_up(int client_fd)
+{
+	struct lota_ipc_set_profile payload;
+	struct lota_ipc_request req;
+
+	if (read_exact(client_fd, &req, sizeof(req)) < 0)
+		_exit(2);
+	if (read_exact(client_fd, &payload, sizeof(payload)) < 0)
+		_exit(3);
 }
 
 /* title that names nobody must not send SET_PROFILE at all */
@@ -282,10 +283,9 @@ static void test_named_publisher_reaches_the_agent(void)
 
 		snprintf(msg, sizeof(msg),
 			 "mock agent rejected the exchange (code %d)", rc);
-		FAIL(msg);
+		FAIL("%s", msg);
 		return;
 	}
-	PASS();
 }
 
 static void test_unknown_publisher_fails_the_connection(void)
@@ -320,7 +320,6 @@ static void test_unknown_publisher_fails_the_connection(void)
 		lota_disconnect(client);
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -363,7 +362,59 @@ static void test_bad_request_is_not_an_unknown_publisher(void)
 		FAIL("a bad request was reported as something else");
 		return;
 	}
-	PASS();
+}
+
+/*
+ * A busy agent can miss the deadline on a publisher it holds;
+ * "no enrollment" would send the player after one that exists.
+ * Timeout and hang-up keep their own codes.
+ */
+static void expect_transport_failure(const char *name, scenario_fn scenario,
+				     int want, const char *wrong)
+{
+	struct lota_connect_opts opts = { .struct_size = sizeof(opts) };
+	struct lota_client *client;
+	pid_t server;
+
+	TEST(name);
+
+	server = start_mock_agent(scenario);
+	if (server < 0) {
+		if (socket_errno_is_sandbox(mock_errno)) {
+			SKIP("no unix sockets in this sandbox");
+			return;
+		}
+		FAIL("could not start the mock agent");
+		return;
+	}
+
+	opts.socket_path = test_socket;
+	opts.timeout_ms = 200;
+	opts.publisher_profile = PROFILE_HEX;
+
+	client = lota_connect_opts(&opts);
+	wait_agent(server);
+
+	if (client) {
+		FAIL("an unanswered SET_PROFILE still produced a connection");
+		lota_disconnect(client);
+		return;
+	}
+	if (lota_connect_last_error() != want) {
+		FAIL("%s", wrong);
+		return;
+	}
+}
+
+static void test_a_silent_agent_is_not_an_unknown_publisher(void)
+{
+	expect_transport_failure("an agent that does not answer is a timeout",
+				 server_silent, LOTA_ERR_TIMEOUT,
+				 "a timeout was reported as something else");
+	expect_transport_failure(
+		"an agent that hangs up is a failed connection", server_hang_up,
+		LOTA_ERR_CONNECTION_FAILED,
+		"a hang-up was reported as something else");
 }
 
 static void test_malformed_publisher_is_refused(void)
@@ -397,7 +448,6 @@ static void test_malformed_publisher_is_refused(void)
 		lota_disconnect(client);
 		return;
 	}
-	PASS();
 }
 
 static void test_no_publisher_sends_nothing(void)
@@ -436,7 +486,6 @@ static void test_no_publisher_sends_nothing(void)
 		FAIL("the agent saw a SET_PROFILE nobody asked for");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -494,7 +543,6 @@ static void test_consent_required_is_distinguishable(void)
 		FAIL("the title cannot tell consent from any other failure");
 		return;
 	}
-	PASS();
 }
 
 /* a full key-slot range reaches the title as its own code, not AGENT_ERROR */
@@ -553,7 +601,6 @@ static void test_no_key_slot_is_distinguishable(void)
 		FAIL("the title cannot tell a full handle range from a fault");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -668,7 +715,68 @@ static void test_tpm_lockout_is_distinguishable(void)
 		FAIL("the refusal does not name the lockout");
 		return;
 	}
-	PASS();
+}
+
+static void server_token_too_many(int client_fd)
+{
+	struct lota_ipc_request req;
+
+	if (read_exact(client_fd, &req, sizeof(req)) < 0)
+		_exit(2);
+	if (req.cmd != LOTA_IPC_CMD_GET_TOKEN)
+		_exit(3);
+	if (send_result(client_fd, LOTA_IPC_ERR_TOO_MANY_PROTECTED_PIDS) < 0)
+		_exit(4);
+
+	usleep(50000);
+}
+
+static void test_process_limit_is_distinguishable(void)
+{
+	struct lota_connect_opts opts = { 0 };
+	struct lota_client *client;
+	struct lota_token token;
+	pid_t server;
+	int ret;
+
+	TEST("too many protected processes says so, not \"agent error\"");
+
+	if (strcmp(lota_strerror(LOTA_ERR_TOO_MANY_PROCESSES),
+		   "Unknown error") == 0) {
+		FAIL("the code has no words of its own");
+		return;
+	}
+
+	server = start_mock_agent(server_token_too_many);
+	if (server < 0) {
+		if (socket_errno_is_sandbox(mock_errno)) {
+			SKIP("no unix sockets in this sandbox");
+			return;
+		}
+		FAIL("could not start the mock agent");
+		return;
+	}
+
+	opts.struct_size = sizeof(opts);
+	opts.socket_path = test_socket;
+	opts.timeout_ms = 2000;
+
+	client = lota_connect_opts(&opts);
+	if (!client) {
+		wait_agent(server);
+		FAIL("could not connect to the mock agent");
+		return;
+	}
+
+	memset(&token, 0, sizeof(token));
+	ret = lota_get_token(client, NULL, &token);
+	lota_disconnect(client);
+	wait_agent(server);
+
+	if (ret != LOTA_ERR_TOO_MANY_PROCESSES) {
+		FAIL("the refusal does not name the process limit");
+		return;
+	}
 }
 
 typedef void (*scenario_fn)(int client_fd);
@@ -697,7 +805,6 @@ static void test_connect_struct_size(void)
 			return;
 		}
 	}
-	PASS();
 
 	TEST("connect: undersized struct_size -> NULL");
 	{
@@ -719,7 +826,6 @@ static void test_connect_struct_size(void)
 			return;
 		}
 	}
-	PASS();
 
 	TEST("connect: struct_size from a newer caller reaches the socket");
 	{
@@ -743,7 +849,6 @@ static void test_connect_struct_size(void)
 			return;
 		}
 	}
-	PASS();
 }
 
 static void test_token_only_publisher_is_distinguishable(void)
@@ -801,7 +906,6 @@ static void test_token_only_publisher_is_distinguishable(void)
 		FAIL("a verdict was claimed for a publisher nobody reports to");
 		return;
 	}
-	PASS();
 }
 
 /* two headers state the same bits;
@@ -813,16 +917,16 @@ static void test_flag_constants_agree(void)
 	if (LOTA_FLAG_TOKEN_ONLY != LOTA_STATUS_TOKEN_ONLY ||
 	    LOTA_FLAG_ATTESTED != LOTA_STATUS_ATTESTED ||
 	    LOTA_FLAG_PROTECTED_TERMINATED !=
-		    LOTA_STATUS_PROTECTED_TERMINATED) {
+		    LOTA_STATUS_PROTECTED_TERMINATED ||
+	    LOTA_FLAG_AGENT_RESTARTED != LOTA_STATUS_AGENT_RESTARTED) {
 		FAIL("IPC and SDK status flags disagree");
 		return;
 	}
-	PASS();
 }
 
 int main(void)
 {
-	printf("=== Publisher selection tests ===\n\n");
+	test_begin("publisher profile");
 
 	snprintf(test_socket, sizeof(test_socket), "/tmp/lota-pubsel.%d.sock",
 		 getpid());
@@ -831,14 +935,15 @@ int main(void)
 	test_unknown_publisher_fails_the_connection();
 	test_malformed_publisher_is_refused();
 	test_bad_request_is_not_an_unknown_publisher();
+	test_a_silent_agent_is_not_an_unknown_publisher();
 	test_no_publisher_sends_nothing();
 	test_consent_required_is_distinguishable();
 	test_no_key_slot_is_distinguishable();
 	test_tpm_lockout_is_distinguishable();
+	test_process_limit_is_distinguishable();
 	test_connect_struct_size();
 	test_token_only_publisher_is_distinguishable();
 	test_flag_constants_agree();
 
-	printf("\n=== Results: %d/%d passed ===\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

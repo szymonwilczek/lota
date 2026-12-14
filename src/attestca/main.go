@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Szymon Wilczek
-// LOTA Attestation CA - self-hosted enrollment service
-//
-// Each LOTA adopter runs their own lota-attest-ca with their own CA
-// signing key and their own trusted TPM manufacturer roots. The service
-// proves an AIK lives in a genuine TPM through credential activation and
-// issues a short-lived AIK certificate the fleet's verifiers trust. It
-// holds no TPM and stores no per-host secrets beyond the in-flight
-// challenge.
 
+// Command lota-attest-ca enrolls AIKs: it checks the EK certificate against
+// the configured manufacturer roots, proves by credential activation that
+// the AIK is on the same TPM and issues an AIK certificate signed by the CA
+// key. Pending challenges are held in memory only.
 package main
 
 import (
@@ -30,6 +26,10 @@ import (
 	"github.com/szymonwilczek/lota/attestca/server"
 )
 
+// onDiskKeyDoc is the page, from the repository root, that the on-disk key
+// warning names: it covers the PKCS#11 token
+const onDiskKeyDoc = "Documentation/admin-guide/bringup/ca-enrollment.rst"
+
 type stringList []string
 
 func (s *stringList) String() string { return fmt.Sprint(*s) }
@@ -43,7 +43,6 @@ func main() {
 		listen       = flag.String("listen", ":8444", "TLS listen address")
 		caCertPath   = flag.String("ca-cert", "", "PEM CA certificate that signs AIK certificates")
 		caKeyPath    = flag.String("ca-key", "", "(dev-only) PEM PKCS#8 CA private key; production holds the CA key in an HSM")
-		p11Module    = flag.String("ca-key-pkcs11-module", "", "PKCS#11 module path holding the CA key (HSM/SoftHSM); requires a pkcs11-tagged build, PIN in LOTA_CA_PKCS11_PIN")
 		p11Token     = flag.String("ca-key-pkcs11-token", "", "PKCS#11 token label the CA key lives on")
 		p11Label     = flag.String("ca-key-pkcs11-label", "", "PKCS#11 CA key object label")
 		p11ID        = flag.String("ca-key-pkcs11-id", "", "PKCS#11 CA key object id (hex); alternative to -ca-key-pkcs11-label")
@@ -58,6 +57,9 @@ func main() {
 		tenantStrict = flag.Bool("tenant-manifest-strict", false, "refuse enrollment for an endorsement key absent from -tenant-manifest (the manifest doubles as an EK allowlist)")
 		enrollTokens = flag.String("enrollment-tokens", "", "token-to-tenant file ('<token_sha256> <tenant>' per line); a device presenting a listed enrollment token is assigned that tenant. Absent = every presented token is rejected.")
 		requireToken = flag.Bool("require-enrollment-token", false, "refuse any enrollment that presents no token; requires -enrollment-tokens")
+		p11Module    = flag.String("ca-key-pkcs11-module", "",
+			"PKCS#11 module path holding the CA key "+
+				"(HSM/SoftHSM); PIN in LOTA_CA_PKCS11_PIN")
 	)
 	var ekRoots stringList
 	flag.Var(&ekRoots, "ek-root", "PEM file of trusted TPM manufacturer roots (repeatable)")
@@ -122,17 +124,12 @@ func run(listen string, cfg *runConfig, log *slog.Logger) error {
 		"pseudonym-key": cfg.pseudonymKey,
 	}
 
-	// CA key comes from exactly one source:
-	// PKCS#11 token or an on-disk PEM
-	// -ca-key is required only when no token is configured
 	if cfg.pkcs11.requested() {
 		if cfg.caKeyPath != "" {
 			return fmt.Errorf("specify either -ca-key or -ca-key-pkcs11-*, not both (given: -ca-key, %s)",
 				cfg.pkcs11.flagsGiven())
 		}
 
-		// A selector names a key on a token nothing has been told to open,
-		// so it is a typo or a forgotten flag. Say which.
 		if cfg.pkcs11.module == "" {
 			return fmt.Errorf("-ca-key-pkcs11-module is required with %s",
 				cfg.pkcs11.flagsGiven())
@@ -149,7 +146,13 @@ func run(listen string, cfg *runConfig, log *slog.Logger) error {
 		return fmt.Errorf("at least one of -ek-root-bundle or -ek-root is required")
 	}
 
-	// enroll silently swaps a non-positive ceiling for its default
+	// enroll and the issuer ignore a non-positive value
+	// and keep their default
+	if cfg.aikCertTTL <= 0 {
+		return fmt.Errorf("-aik-cert-ttl must be positive (got %s); "+
+			"omit the flag for the default of %s",
+			cfg.aikCertTTL, ca.DefaultAIKCertTTL)
+	}
 	if cfg.sessionTTL <= 0 {
 		return fmt.Errorf("-session-ttl must be positive (got %s); omit the flag for the default of %s",
 			cfg.sessionTTL, enroll.DefaultSessionTTL)
@@ -164,8 +167,6 @@ func run(listen string, cfg *runConfig, log *slog.Logger) error {
 		return fmt.Errorf("read ca-cert: %w", err)
 	}
 
-	// CA signing key anchors the whole fleet's trust.
-	// Load it either from a PKCS#11 token (production) or an on-disk PEM (dev-only)
 	var (
 		caKeyPEM []byte
 		caSigner crypto.Signer
@@ -189,17 +190,12 @@ func run(listen string, cfg *runConfig, log *slog.Logger) error {
 			return fmt.Errorf("read ca-key: %w", err)
 		}
 
-		// On-disk key is a development convenience only;
-		// Production holds it in an HSM.
-		// Warn loudly so it is never mistaken for a default.
 		log.Warn("using on-disk CA signing key -- development-only fallback; "+
 			"hold the CA key in an HSM in production",
-			"flag", "-ca-key", "doc", "Documentation/operator/production-bringup/index.rst")
+			"flag", "-ca-key", "doc", onDiskKeyDoc)
 	}
 
 	var ekRootPEMs, ekIntermediatePEMs [][]byte
-	// operator-provisioned, pin-enforced bundle is the trust baseline
-	// -ek-root adds operator-supplied roots (e.g. a swtpm CA in the demo tor) on top
 	if cfg.ekRootBundle != "" {
 		bundle, err := ca.LoadEKRootBundle(cfg.ekRootBundle)
 		if err != nil {
@@ -293,10 +289,6 @@ func run(listen string, cfg *runConfig, log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// SIGHUP refreshes the manufacturer EK CRL feed in place:
-	// operator rewrites the configured file(s) atomically and signals
-	// the daemon.
-	// Failed reload keeps the previous set active.
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
@@ -321,7 +313,6 @@ func run(listen string, cfg *runConfig, log *slog.Logger) error {
 	return srv.Serve(ctx, ln)
 }
 
-// startupFields lists the running configuration, every enforced bound included.
 func startupFields(cfg *runConfig, addr string, roots, intermediates, crls int) []any {
 	return []any{
 		"address", addr,
@@ -334,8 +325,8 @@ func startupFields(cfg *runConfig, addr string, roots, intermediates, crls int) 
 	}
 }
 
-// splitPEMCerts expands a PEM bundle into one []byte per CERTIFICATE block
-// so a manufacturer root file holding several roots is fully loaded
+// splitPEMCerts returns each CERTIFICATE block of data;
+// other blocks are skipped.
 func splitPEMCerts(data []byte) [][]byte {
 	var out [][]byte
 	rest := data

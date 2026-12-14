@@ -2,18 +2,16 @@
 /*
  * LOTA Wine/Proton Hook - LD_PRELOAD Integration
  *
- * Shared library loaded via LD_PRELOAD into Wine/Proton processes
- * to transparently bridge LOTA attestation into Windows games.
+ * Preloaded into Wine/Proton processes to publish LOTA attestation
+ * to the title as files.
  *
  * Lifecycle:
- *   1. Constructor: connect to agent, write initial status/token,
- *      start background refresh thread.
- *   2. Background thread: periodically re-query agent, atomically
- *      update the status and token files.
- *   3. Destructor: stop thread, disconnect, remove files.
+ *   1. Constructor: start the refresh thread.
+ *   2. Refresh thread: connect to the agent, then rewrite the status
+ *      and token files on each agent event.
+ *   3. Destructor: stop the thread and disconnect; the files stay.
  *
- * The hook is self-contained -- the Gaming SDK is linked statically
- * into the .so!
+ * The Gaming SDK is linked statically into the .so.
  *
  * Copyright (C) 2026 Szymon Wilczek
  */
@@ -22,6 +20,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -33,6 +32,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
@@ -43,9 +45,10 @@
 #include "../../include/lota_gaming.h"
 #include "../../include/lota_ipc.h"
 #include "../../include/lota_snapshot.h"
+#include "../../include/lota_token.h"
 #include "../../include/lota_wine_hook.h"
+#include "hook_container.h"
 
-/* log levels */
 enum hook_log_level {
 	HOOK_LOG_DEBUG = 0,
 	HOOK_LOG_INFO = 1,
@@ -54,30 +57,72 @@ enum hook_log_level {
 	HOOK_LOG_SILENT = 4,
 };
 
-/* global state */
 static struct {
 	struct lota_client *client;
 	pthread_t thread;
+	int wake_fd;
 	atomic_int running;
 	atomic_int thread_started;
 	int log_level;
 	int refresh_sec;
 	char token_dir[PATH_MAX - 64]; /* leave room for filename suffix */
 	char socket_path[PATH_MAX]; /* empty -> default */
+	/* hex; empty -> unnamed */
+	char publisher[LOTA_PUBLISHER_PROFILE_LEN + 1];
 	char status_path[PATH_MAX];
 	char token_path[PATH_MAX];
 	char snapshot_path[PATH_MAX]; /* atomic snapshot file (flags + token) */
+	char evidence_path[PATH_MAX];
 	pid_t init_pid;
-	time_t init_time; /* when the loader started bringing us up */
-	int protect_delay_sec; /* wait before joining protected_pids */
-	char refused_object[256]; /* last object that would not load */
-	time_t refused_at;
 	struct lota_status last_status; /* the last one the agent gave */
 	atomic_int have_status;
+	atomic_long status_written; /* time of the last status write */
 	atomic_int offline_errno; /* the refusal already reported, negated */
+	atomic_int publisher_errno; /* the publisher refusal already reported */
+	atomic_int token_errno; /* the token refusal already reported */
+	atomic_int protect_errno; /* the registration refusal reported */
 	atomic_int self_protected;
-	atomic_int offline_published;
+	atomic_int offline_published; /* HOOK_LOST_* published, or 0 */
+	atomic_int evidence_written; /* the evidence is on disk */
 } g_hook;
+
+/* The last object that would not load. */
+struct hook_refusal {
+	pthread_mutex_t lock; /* shared by the forked children with the map */
+	char object[256];
+	time_t at;
+};
+
+static struct hook_refusal g_own_refusal;
+static struct hook_refusal *g_refusal = &g_own_refusal;
+static pthread_once_t g_own_refusal_once = PTHREAD_ONCE_INIT;
+
+static void own_refusal_init(void)
+{
+	pthread_mutex_init(&g_own_refusal.lock, NULL);
+}
+
+/*
+ * A child that died holding the lock may have left the object half
+ * written: drop it until the next refusal.
+ */
+static int hook_refusal_lock(void)
+{
+	int ret;
+
+	pthread_once(&g_own_refusal_once, own_refusal_init);
+	ret = pthread_mutex_lock(&g_refusal->lock);
+
+	if (ret == EOWNERDEAD) {
+		g_refusal->object[0] = '\0';
+		ret = pthread_mutex_consistent(&g_refusal->lock);
+	}
+	return ret;
+}
+
+/* Why the hook holds no connection: offline, or the agent said no. */
+#define HOOK_LOST_AGENT 1
+#define HOOK_LOST_PUBLISHER 2
 
 /* Guards last_status against the loader thread reading it. */
 static pthread_mutex_t g_status_lock;
@@ -104,12 +149,9 @@ static void status_lock_init(void)
 
 #ifndef LOTA_HOOK_TESTING
 /*
- * Resolve /proc/self/exe into a caller-owned buffer. Returns 0 on
- * success, -errno on failure. The buffer is left empty on failure so
- * callers can treat an empty path as "unknown" and fall back to the
- * permissive default. Gated on !LOTA_HOOK_TESTING because the
- * /proc-free unit tests drive the policy decision directly through
- * policy_should_activate() with synthetic paths.
+ * Resolve /proc/self/exe. 0 or -errno; @out is empty on failure.
+ * Gated on !LOTA_HOOK_TESTING: the unit tests call policy_should_activate()
+ * with synthetic paths.
  */
 static int read_self_exe(char *out, size_t out_sz)
 {
@@ -124,13 +166,48 @@ static int read_self_exe(char *out, size_t out_sz)
 	out[n] = '\0';
 	return 0;
 }
+
+/*
+ * Copy argv[1] from /proc/self/cmdline. Under Wine's loader it is the hosted
+ * Windows program: the preloader has dropped its own name, and the loader
+ * rewrites the line only after every preloaded constructor.
+ * 0 or -errno; @out is empty when argv[1] is absent or does not fit.
+ */
+static int read_self_program(char *out, size_t out_sz)
+{
+	char buf[PATH_MAX * 2];
+	size_t first, len;
+	ssize_t n;
+	int fd;
+
+	if (!out || out_sz < 2)
+		return -EINVAL;
+	out[0] = '\0';
+	fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n < 0)
+		return -errno;
+	buf[n] = '\0';
+
+	first = strnlen(buf, (size_t)n);
+	if (first + 1 >= (size_t)n)
+		return 0;
+	len = strnlen(buf + first + 1, (size_t)n - first - 1);
+	if (len >= out_sz)
+		return 0;
+	memcpy(out, buf + first + 1, len);
+	out[len] = '\0';
+	return 0;
+}
 #endif
 
 /*
  * Check whether path begins with any comma-separated prefix in list.
- * Empty list or empty path returns false. Each prefix is matched
- * against path verbatim; leading and trailing whitespace inside the
- * list entry is ignored.
+ * Empty list or empty path returns false. Whitespace around an entry
+ * is ignored.
  */
 static bool path_has_prefix_in(const char *path, const char *list)
 {
@@ -159,22 +236,10 @@ static bool path_has_prefix_in(const char *path, const char *list)
 }
 
 /*
- * FHS-mandated system-binary path prefixes.
- *
- * The Filesystem Hierarchy Standard fixes system binaries under
- * /usr/, /bin, /sbin, /lib, /lib64. On usrmerge distros (Fedora)
- * /bin, /sbin, /lib, /lib64 are symlinks back into /usr,
- * so /proc/self/exe always resolves to the /usr form after
- * readlink; the extra entries cover non-usrmerge layouts where the
- * legacy paths survive verbatim. The /run/host/ entries cover the
- * Steam pressure-vessel case where the container exposes the host
- * /usr tree as /run/host/usr/ so a process exec'd through that path
- * still resolves to a system binary.
- *
- * Kept as a compile-time string so the constants live next to the
- * policy that consumes them; distro-specific paths that fall
- * outside FHS are an operator concern and reach the policy through
- * LOTA_HOOK_SKIP_PATH.
+ * System binaries, skipped by default. Usrmerge distros resolve
+ * /proc/self/exe to /usr/; the other entries cover layouts without the
+ * merge. Steam's pressure-vessel container shows the host's /usr as
+ * /run/host/usr/. Paths outside the list take LOTA_HOOK_SKIP_PATH.
  */
 #define LOTA_HOOK_FHS_SYSTEM_PREFIXES                    \
 	"/usr/,/bin/,/sbin/,/lib/,/lib64/,"              \
@@ -182,25 +247,15 @@ static bool path_has_prefix_in(const char *path, const char *list)
 	"/run/host/lib/,/run/host/lib64/"
 
 /*
- * Pure policy decision: should the hook activate for the process
- * whose /proc/self/exe resolves to @exe, with @allow as the
- * positive-pin prefix list and @skip as the additional skip prefix
- * list (both comma-separated, both nullable / may be empty)?
+ * Should the hook activate for the process whose /proc/self/exe is @exe?
+ * @allow and @skip are comma-separated prefix lists, nullable.
  *
- * Decision order matches should_activate():
- *
- *   1. Empty @exe (read_self_exe failed): default to activate.
- *      This preserves the original constructor contract on systems
- *      where /proc is not mounted (build-time test, chroot smoke).
- *   2. Non-empty @allow: positive pin. Activate iff @exe starts
- *      with one of the comma-separated prefixes; otherwise skip.
- *      The default FHS list is ignored when @allow is set so a
- *      pin to /opt/games/ does not get widened by accident.
- *   3. Non-empty @skip and @exe matches: skip. Used by
- *      operators on non-FHS distros to extend the built-in list
- *      without rebuilding the hook.
- *   4. Default: skip iff @exe starts with one of
- *      LOTA_HOOK_FHS_SYSTEM_PREFIXES; otherwise activate.
+ *   1. Empty @exe (read_self_exe failed): activate.
+ *   2. Non-empty @allow: activate iff @exe starts with one of its
+ *      prefixes; the system list is ignored.
+ *   3. @exe matches @skip: skip.
+ *   4. Otherwise skip iff @exe starts with an entry of
+ *      LOTA_HOOK_FHS_SYSTEM_PREFIXES.
  */
 static bool policy_should_activate(const char *exe, const char *allow,
 				   const char *skip)
@@ -217,53 +272,138 @@ static bool policy_should_activate(const char *exe, const char *allow,
 	return !path_has_prefix_in(exe, LOTA_HOOK_FHS_SYSTEM_PREFIXES);
 }
 
+/* Wine's loader, with or without a preloader: every Wine process's exe */
+static bool exe_is_wine_loader(const char *exe)
+{
+	static const char *const names[] = { "wine", "wine64", "wine-preloader",
+					     "wine64-preloader" };
+	static const char deleted[] = " (deleted)";
+	const char *base;
+	size_t len, i;
+
+	if (!exe)
+		return false;
+	base = strrchr(exe, '/');
+	base = base ? base + 1 : exe;
+	len = strlen(base);
+	if (len > sizeof(deleted) - 1 &&
+	    strcmp(base + len - (sizeof(deleted) - 1), deleted) == 0)
+		len -= sizeof(deleted) - 1;
+
+	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+		if (strlen(names[i]) == len &&
+		    strncmp(base, names[i], len) == 0)
+			return true;
+	return false;
+}
+
+static bool win_path_sep(char c)
+{
+	return c == '/' || c == '\\';
+}
+
+/*
+ * Whether Windows path @program lies inside @dir ("steamapps/common/Title/")
+ * on any drive. @dir matches whole components only; either separator
+ * matches either and ASCII case is ignored, as on Windows.
+ */
+static bool program_in_dir(const char *program, const char *dir)
+{
+	size_t dlen, plen, i, j;
+
+	if (!program || !dir)
+		return false;
+	while (win_path_sep(*dir))
+		dir++;
+	dlen = strlen(dir);
+	while (dlen > 0 && win_path_sep(dir[dlen - 1]))
+		dlen--;
+	if (dlen == 0)
+		return false;
+
+	plen = strlen(program);
+	for (i = 0; i + dlen < plen; i++) {
+		if (i > 0 && !win_path_sep(program[i - 1]) &&
+		    program[i - 1] != ':')
+			continue;
+		for (j = 0; j < dlen; j++) {
+			char p = program[i + j], d = dir[j];
+
+			if (win_path_sep(p) && win_path_sep(d))
+				continue;
+			if (tolower((unsigned char)p) !=
+			    tolower((unsigned char)d))
+				break;
+		}
+		if (j == dlen && win_path_sep(program[i + dlen]))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * @exe as above, @program its argv[1], @title_dir the title's directory
+ * as Wine sees it (nullable / may be empty), @allow and @skip as for
+ * policy_should_activate().
+ *
+ * With a title dir, Wine's loader activates only for a program inside it:
+ * the title and the prefix's services are one pinned loader binary.
+ * Anything else is decided by its path.
+ */
+static bool policy_should_activate_process(const char *exe, const char *program,
+					   const char *title_dir,
+					   const char *allow, const char *skip)
+{
+	if (title_dir && *title_dir && exe_is_wine_loader(exe))
+		return program_in_dir(program, title_dir);
+
+	return policy_should_activate(exe, allow, skip);
+}
+
 #ifndef LOTA_HOOK_TESTING
 /*
  * Decide whether the hook should activate in the current process.
  *
- * LD_PRELOAD is inherited by every fork+exec inside the launcher
- * shell. Running the hook's agent-connect + background-thread
- * machinery in throwaway shells and POSIX utilities (basename,
- * dirname, ldconfig, sudo, ...) stalls the launcher script and
- * thrashes the per-process token sink for no value.
+ * LD_PRELOAD reaches every fork+exec inside the launcher shell,
+ * and an activated process waits for its refresh thread at exit.
+ * /proc/self/exe decides, through policy_should_activate_process().
  *
- * The hook treats /proc/self/exe as the source of truth and
- * delegates the policy decision to policy_should_activate(). Two
- * operator-visible overrides apply on top of the FHS default:
+ *   LOTA_HOOK_ACTIVATE_PATH=/opt/games,/srv/games
+ *     Activate only when the exe begins with one of these prefixes.
+ *     lota-proton-hook sets it to the title's install path and the
+ *     compatibility tools Steam names; a preset pin wins, no install
+ *     path, no pin.
  *
- *   LOTA_HOOK_ACTIVATE_PATH=~/.local/share/Steam,/opt/games
- *     If set and non-empty, the hook activates ONLY when
- *     /proc/self/exe begins with one of the comma-separated
- *     prefixes. Use this to pin attestation to a specific install
- *     tree rather than the FHS default.
+ *   LOTA_HOOK_ACTIVATE_PROGRAM=steamapps/common/Title/
+ *     Wine's loader activates only when its Windows program (argv[1])
+ *     lies in this directory, whatever the pin says.
+ *     lota-proton-hook sets it from the title's install directory.
  *
- *   LOTA_HOOK_SKIP_PATH=/extra/skip/prefix
- *     Extends the built-in system-path skip list. Useful when a
- *     distro keeps utilities outside FHS (e.g. /nix/store) without
- *     recompiling the hook.
+ *   LOTA_HOOK_SKIP_PATH=/nix/store
+ *     Adds to the built-in system-path skip list.
  *
- * Returns true when the hook should run its constructor body,
- * false when the constructor should early-return cleanly. Gated on
- * !LOTA_HOOK_TESTING because the unit tests drive
- * policy_should_activate() directly with synthetic paths and would
- * trip -Werror=unused-function otherwise.
+ * Gated on !LOTA_HOOK_TESTING: the unit tests call
+ * policy_should_activate() directly and would trip
+ * -Werror=unused-function.
  */
 static bool should_activate(void)
 {
 	char exe[PATH_MAX];
+	char program[PATH_MAX];
 
 	if (read_self_exe(exe, sizeof(exe)) != 0 || !exe[0])
 		return true;
+	if (read_self_program(program, sizeof(program)) != 0)
+		program[0] = '\0';
 
-	return policy_should_activate(exe, getenv("LOTA_HOOK_ACTIVATE_PATH"),
-				      getenv("LOTA_HOOK_SKIP_PATH"));
+	return policy_should_activate_process(
+		exe, program, getenv(LOTA_HOOK_ENV_ACTIVATE_PROGRAM),
+		getenv(LOTA_HOOK_ENV_ACTIVATE_PATH),
+		getenv(LOTA_HOOK_ENV_SKIP_PATH));
 }
 #endif
 
-/*
- * Parse log level string. Returns HOOK_LOG_WARN for NULL or
- * unrecognised values (safe default for LD_PRELOAD context).
- */
+/* HOOK_LOG_WARN for NULL or an unknown name */
 static int parse_log_level(const char *s)
 {
 	if (!s)
@@ -285,20 +425,20 @@ static int parse_log_level(const char *s)
  * Write the @n'th token-directory candidate into g_hook.token_dir.
  *
  * Candidates, in order:
- *   0. LOTA_HOOK_TOKEN_DIR        (explicit override, absent -> skipped)
- *   1. $XDG_RUNTIME_DIR/lota-hook (the player's own runtime directory)
- *   2. /tmp/lota-<uid>            (no runtime directory at all)
+ *   0. LOTA_HOOK_TOKEN_DIR        (absent or empty: skipped)
+ *   1. $XDG_RUNTIME_DIR/lota-hook
+ *   2. /tmp/lota-<uid>
  *
- * $XDG_RUNTIME_DIR/lota is deliberately not among them: the agent creates
- * that one root:lota 0750 for the container socket
- * (src/agent/steam_runtime.c::steam_runtime_ensure_socket_dir),
- * and this directory holds files the player must own and nobody else may read.
+ * Not $XDG_RUNTIME_DIR/lota: the agent creates that one root:lota 0750 for
+ * the container socket (steam_runtime_ensure_socket_dir()), and this
+ * directory holds files the player must own and nobody else may read.
  *
- * Returns 0 when a candidate was written, -ENOENT when @n names none.
+ * Return: 0 when a candidate was written, -ENOENT when @n names none.
  */
 static int token_dir_candidate(int n)
 {
 	const char *env;
+	size_t len;
 
 	switch (n) {
 	case 0:
@@ -306,6 +446,9 @@ static int token_dir_candidate(int n)
 		if (!env || !env[0])
 			return -ENOENT;
 		snprintf(g_hook.token_dir, sizeof(g_hook.token_dir), "%s", env);
+		len = strlen(g_hook.token_dir);
+		while (len > 1 && g_hook.token_dir[len - 1] == '/')
+			g_hook.token_dir[--len] = '\0';
 		return 0;
 	case 1:
 		env = getenv("XDG_RUNTIME_DIR");
@@ -324,23 +467,18 @@ static int token_dir_candidate(int n)
 }
 
 /*
- * Create and validate the token directory.
- *
- * Security requirements:
- *  - path must resolve to a real directory (no symlink traversal)
- *  - owned by current uid
- *  - mode forced to 0700 (private attestation artifacts)
+ * Create and validate the token directory: opened O_NOFOLLOW,
+ * owned by the current uid, mode forced to 0700.
  *
  * @repaired_from: receives the mode a tightened directory had, else 0.
  *
- * Returns 0 on success, negative errno on failure.
+ * Return: 0 or a negative errno.
  */
 static int ensure_token_dir(mode_t *repaired_from)
 {
 	struct stat st;
 	int dirfd;
 
-	/* try to create; EEXIST is fine */
 	if (mkdir(g_hook.token_dir, 0700) < 0 && errno != EEXIST) {
 		LOG_ERR("mkdir %s: %s", g_hook.token_dir, strerror(errno));
 		return -errno;
@@ -397,17 +535,11 @@ static int ensure_token_dir(mode_t *repaired_from)
 }
 
 /*
- * Settle on a token directory: the first candidate that can be made
- * a private directory of the player's own.
+ * Settle on a token directory: the first candidate that can be made a
+ * private directory of the player's own. Each refusal is reported and
+ * the next candidate tried.
  *
- * A candidate that cannot be used is not the end of the hook -- a player
- * whose runtime directory is unusable still gets attestation out of /tmp
- * -- so each refusal is reported and the next candidate is tried.
- * The directory that was settled on is named by the caller's own log line,
- * because a hook writing somewhere other than the documented default is
- * the first thing an integrator needs to know.
- *
- * Returns 0 with g_hook.token_dir set, or the last error when every
+ * Return: 0 with g_hook.token_dir set, or the last error when every
  * candidate was refused.
  */
 static int setup_token_dir(void)
@@ -438,12 +570,62 @@ static int setup_token_dir(void)
 	return last;
 }
 
+#ifndef LOTA_HOOK_TESTING
 /*
- * Write data to a file atomically.
- *
- * Writes to a PID-tagged temporary file, fsyncs, then renames
- * over the target path. This guarantees readers never see a
- * partially written file.
+ * Warn on stderr when the token directory is private to the container.
+ * Only inside a container: on the host a non-mount directory is normal.
+ */
+static void report_unshared_token_dir(void)
+{
+	char msg[PATH_MAX + 256];
+	bool mounted = false;
+	char line[PATH_MAX * 2];
+	bool skipping = false;
+	FILE *f;
+
+	if (!hook_in_container(getenv("container")))
+		return;
+
+	/*
+	 * Unreadable mountinfo: say nothing. An overlong line is skipped
+	 * whole, since a fragment could fake the fields.
+	 */
+	f = fopen("/proc/self/mountinfo", "re");
+	if (!f)
+		return;
+
+	while (fgets(line, sizeof(line), f)) {
+		bool complete = strchr(line, '\n') != NULL;
+
+		if (skipping) {
+			skipping = !complete;
+			continue;
+		}
+
+		if (!complete) {
+			skipping = true;
+			continue;
+		}
+
+		if (hook_dir_is_mount(line, g_hook.token_dir)) {
+			mounted = true;
+			break;
+		}
+	}
+
+	fclose(f);
+
+	if (mounted)
+		return;
+
+	hook_container_private_message(g_hook.token_dir, msg, sizeof(msg));
+	LOG_WRN("%s", msg);
+}
+#endif
+
+/*
+ * Write data to a file atomically: a temporary file beside it, fsync,
+ * rename. Readers never see a partially written file.
  */
 static int atomic_write(const char *path, const void *data, size_t len)
 {
@@ -484,22 +666,16 @@ static int atomic_write(const char *path, const void *data, size_t len)
 }
 
 /*
- * Write the text status file.
+ * Write the text status file: key=value, one per line, no quoting.
  *
- * Render the agent's last reported status into the key=value text file
- * the operator-facing consumers (verify-attested.sh, server-side
- * bridges) poll. @offline non-zero means the hook lost the agent
- * channel entirely: the LOTA_OFFLINE=1 marker lets consumers
- * distinguish "agent reachable, says not attested" (UNTRUSTED) from
- * "agent unreachable" (OFFLINE).
- *
- * Format: key=value, one per line, no quoting.
- * Parseable from C, Python, shell, and Wine-side code.
+ * @offline non-zero means the hook holds no connection to the agent.
  */
 static int write_status_payload(const struct lota_status *status, int offline)
 {
+	char object[sizeof(g_refusal->object)] = "";
 	char buf[1024];
-	int len;
+	time_t at = 0;
+	int len, ret;
 
 	len = snprintf(buf, sizeof(buf),
 		       "LOTA_ATTESTED=%d\n"
@@ -520,19 +696,27 @@ static int write_status_payload(const struct lota_status *status, int offline)
 	if (len < 0 || (size_t)len >= sizeof(buf))
 		return -ENOMEM;
 
-	if (g_hook.refused_object[0]) {
+	if (hook_refusal_lock() == 0) {
+		memcpy(object, g_refusal->object, sizeof(object));
+		at = g_refusal->at;
+		pthread_mutex_unlock(&g_refusal->lock);
+	}
+
+	if (object[0]) {
 		int add = snprintf(buf + len, sizeof(buf) - (size_t)len,
 				   "LOTA_REFUSED_OBJECT=%s\n"
 				   "LOTA_REFUSED_AT=%lu\n",
-				   g_hook.refused_object,
-				   (unsigned long)g_hook.refused_at);
+				   object, (unsigned long)at);
 
 		if (add < 0 || (size_t)(len + add) >= sizeof(buf))
 			return -ENOMEM;
 		len += add;
 	}
 
-	return atomic_write(g_hook.status_path, buf, (size_t)len);
+	ret = atomic_write(g_hook.status_path, buf, (size_t)len);
+	if (ret == 0)
+		atomic_store(&g_hook.status_written, (long)time(NULL));
+	return ret;
 }
 
 static int write_status(const struct lota_status *status)
@@ -550,61 +734,84 @@ static void hook_cache_status(const struct lota_status *status)
 	atomic_store(&g_hook.have_status, 1);
 }
 
-/* rewrite the status file from the cache; no-op before the first status */
+/*
+ * Rewrite the status file from the cache, or zeroed while no connection
+ * is held; no-op before the first status.
+ */
 static void hook_publish_state(void)
 {
-	struct lota_status status;
+	struct lota_status status = { 0 };
+	int lost = atomic_load(&g_hook.offline_published);
 	int ret;
 
-	if (!atomic_load(&g_hook.have_status))
-		return;
+	if (lost) {
+		ret = write_status_payload(&status, lost == HOOK_LOST_AGENT);
+	} else {
+		if (!atomic_load(&g_hook.have_status))
+			return;
 
-	pthread_once(&g_status_lock_once, status_lock_init);
-	pthread_mutex_lock(&g_status_lock);
-	status = g_hook.last_status;
-	pthread_mutex_unlock(&g_status_lock);
+		pthread_once(&g_status_lock_once, status_lock_init);
+		pthread_mutex_lock(&g_status_lock);
+		status = g_hook.last_status;
+		pthread_mutex_unlock(&g_status_lock);
 
-	ret = write_status(&status);
+		ret = write_status(&status);
+	}
 	if (ret < 0)
 		LOG_DBG("write_status: %s", strerror(-ret));
 }
 
 /*
- * Publish an explicit "offline" status so consumers of lota-status
- * (verify-attested.sh, server-side bridges) observe the transition to OFFLINE.
- * The token / snapshot files are also unlinked because they cannot be trusted
- * past the disconnect.
+ * Called each refresh-thread turn: a status file written refresh_sec ago
+ * or earlier is rewritten, so while the hook runs and the write succeeds
+ * LOTA_UPDATED lags by at most refresh_sec plus one turn's wait.
  */
-static void publish_offline_status(void)
+static void hook_status_heartbeat(void)
 {
-	struct lota_status offline = { 0 };
-	int ret;
+	if (time(NULL) - atomic_load(&g_hook.status_written) >=
+	    g_hook.refresh_sec)
+		hook_publish_state();
+}
 
-	ret = write_status_payload(&offline, 1);
-	if (ret < 0)
-		LOG_WRN("write_status (offline): %s", strerror(-ret));
+/* the token goes, and the evidence it is checked with goes with it */
+static void drop_token_files(void)
+{
 	unlink(g_hook.token_path);
 	unlink(g_hook.snapshot_path);
+	unlink(g_hook.evidence_path);
+	atomic_store(&g_hook.evidence_written, 0);
+}
+
+/* a zeroed status, LOTA_OFFLINE=@offline, the token files gone */
+static void publish_offline_status(int offline)
+{
+	struct lota_status zero = { 0 };
+	int ret;
+
+	ret = write_status_payload(&zero, offline);
+	if (ret < 0)
+		LOG_WRN("write_status (offline): %s", strerror(-ret));
+	drop_token_files();
 }
 
 /*
- * One OFFLINE per disconnect. Every road that loses the agent ends here
- * -- the polling refresh, a failed status query, and the reconnect the
- * event-driven thread retries every refresh_sec -- so the sink states
- * the transition once and is not rewritten while the agent stays away.
- * hook_offline_clear() re-arms it on the next connect.
+ * One write per disconnect and reason; hook_offline_clear() re-arms it on
+ * connect. @refused: the agent answered and refused the publisher.
  */
-static void hook_offline_publish(void)
+static void hook_offline_publish(bool refused)
 {
-	if (atomic_exchange(&g_hook.offline_published, 1))
+	int lost = refused ? HOOK_LOST_PUBLISHER : HOOK_LOST_AGENT;
+
+	if (atomic_exchange(&g_hook.offline_published, lost) == lost)
 		return;
-	publish_offline_status();
+	publish_offline_status(lost == HOOK_LOST_AGENT);
 }
 
 static void hook_offline_clear(void)
 {
 	atomic_store(&g_hook.offline_published, 0);
 	atomic_store(&g_hook.offline_errno, 0);
+	atomic_store(&g_hook.publisher_errno, 0);
 }
 
 #ifdef LOTA_HOOK_TESTING
@@ -616,8 +823,8 @@ static void hook_offline_clear(void)
 static int LOTA_UNUSED write_snapshot(uint32_t flags, const uint8_t *token_wire,
 				      size_t token_size)
 {
-	uint8_t buf[sizeof(struct lota_snapshot_wire_hdr) + 2048];
-	if (!token_wire || token_size == 0 || token_size > 2048)
+	uint8_t buf[LOTA_SNAPSHOT_HEADER_SIZE + LOTA_TOKEN_MAX_SIZE];
+	if (!token_wire || token_size == 0 || token_size > LOTA_TOKEN_MAX_SIZE)
 		return -EINVAL;
 
 	uint8_t *p = buf;
@@ -633,6 +840,46 @@ static int LOTA_UNUSED write_snapshot(uint32_t flags, const uint8_t *token_wire,
 			    sizeof(struct lota_snapshot_wire_hdr) + token_size);
 }
 
+/* hint for a lasting token refusal @err, or NULL */
+static const char *LOTA_UNUSED hook_token_reason(int err)
+{
+	switch (err) {
+	case LOTA_ERR_UNKNOWN_PROFILE:
+		return LOTA_HOOK_ENV_PUBLISHER
+			" names the publisher this title belongs to";
+	case LOTA_ERR_CONSENT_REQUIRED:
+		return "nobody at this machine has agreed to attest for this publisher yet";
+	case LOTA_ERR_NO_TPM:
+		return "this machine has no TPM to sign one with";
+	case LOTA_ERR_TPM_LOCKED:
+		return "the TPM is in lockout and signs nothing until it recovers";
+	case LOTA_ERR_RATE_LIMITED:
+		return "tokens are requested faster than the agent issues them"
+		       " -- for this user or this session; the next refresh"
+		       " asks again";
+	default:
+		return NULL;
+	}
+}
+
+/* warn once per reason why no token was issued; repeats stay at debug */
+static void LOTA_UNUSED hook_report_no_token(int err)
+{
+	const char *why = hook_token_reason(err);
+
+	if (atomic_exchange(&g_hook.token_errno, err) == err) {
+		LOG_DBG("the agent still issued no token: %s",
+			lota_strerror(err));
+		return;
+	}
+
+	if (why)
+		LOG_WRN("the agent issued no token: %s -- %s",
+			lota_strerror(err), why);
+	else
+		LOG_WRN("the agent issued no token: %s", lota_strerror(err));
+}
+
 static int LOTA_UNUSED fetch_token_wire(struct lota_client *client,
 					uint8_t *wire, size_t wire_sz,
 					size_t *written)
@@ -645,9 +892,15 @@ static int LOTA_UNUSED fetch_token_wire(struct lota_client *client,
 
 	ret = lota_get_token(client, NULL, &token);
 	if (ret != LOTA_OK) {
-		LOG_DBG("get_token: %s", lota_strerror(ret));
+		/* transient: no verdict until the next round */
+		if (ret == LOTA_ERR_NOT_ATTESTED)
+			LOG_DBG("get_token: %s", lota_strerror(ret));
+		else
+			hook_report_no_token(ret);
 		return ret;
 	}
+
+	atomic_store(&g_hook.token_errno, 0);
 
 	ret = lota_token_serialize(&token, wire, wire_sz, written);
 	lota_token_free(&token);
@@ -659,27 +912,40 @@ static int LOTA_UNUSED fetch_token_wire(struct lota_client *client,
 	return LOTA_OK;
 }
 
-#undef LOTA_UNUSED
+/* The quoted PCRs hold still while the agent runs: one copy serves that run. */
+static void write_boot_evidence(struct lota_client *client)
+{
+	uint8_t buf[LOTA_BOOT_EVIDENCE_MAX_SIZE];
+	size_t len = 0;
+	int ret;
+
+	if (atomic_load(&g_hook.evidence_written))
+		return;
+
+	ret = lota_get_boot_evidence(client, buf, sizeof(buf), &len);
+	if (ret != LOTA_OK) {
+		LOG_DBG("get_boot_evidence: %s", lota_strerror(ret));
+		return;
+	}
+	if (atomic_write(g_hook.evidence_path, buf, len) == 0)
+		atomic_store(&g_hook.evidence_written, 1);
+}
 
 /*
  * Fetch and write the binary token file.
  *
- * Requests a token without a client nonce (nonce = NULL).
- * The resulting token is still TPM-signed and proves attestation
- * at a point in time; it is just not bound to a specific server
- * challenge. Games requiring challenge-response freshness should
- * use the SDK directly.
+ * No client nonce: the token is TPM-signed but bound to no server
+ * challenge. A challenge needs the SDK.
  */
 static int write_token(struct lota_client *client, uint32_t flags)
 {
-	uint8_t wire[2048];
+	uint8_t wire[LOTA_TOKEN_MAX_SIZE];
 	size_t written = 0;
 	int ret;
 
 	ret = fetch_token_wire(client, wire, sizeof(wire), &written);
 	if (ret != LOTA_OK) {
-		unlink(g_hook.token_path);
-		unlink(g_hook.snapshot_path);
+		drop_token_files();
 		return ret;
 	}
 
@@ -688,13 +954,14 @@ static int write_token(struct lota_client *client, uint32_t flags)
 		return wr;
 
 	(void)write_snapshot(flags, wire, written);
+	write_boot_evidence(client);
 	return 0;
 }
 
 /*
  * Probe the sockets lota_connect() would try, in its order, since it reports
- * every failure as LOTA_ERR_CONNECTION_FAILED. Names the judged path in @path;
- * returns 0 or the negative errno it refused with.
+ * every socket failure as LOTA_ERR_CONNECTION_FAILED. Names the judged path in
+ * @path; returns 0 or the negative errno it refused with.
  */
 static int hook_probe_socket(char *path, size_t len)
 {
@@ -752,12 +1019,58 @@ static const char *hook_connect_reason(int err)
 	}
 }
 
-/* warn on the first refusal and each new reason; repeats stay at debug */
-static void hook_report_unreachable(void)
+/* hint for a publisher refusal @err, or NULL */
+static const char *hook_publisher_reason(int err)
+{
+	switch (err) {
+	case LOTA_ERR_UNKNOWN_PROFILE:
+		return "this machine holds no enrollment for that publisher";
+	case LOTA_ERR_CONSENT_REQUIRED:
+		return "nobody at this machine has agreed to attest for that publisher yet";
+	case LOTA_ERR_NO_KEY_SLOT:
+		return "the agent has no room left for another publisher's key";
+	case LOTA_ERR_INVALID_ARG:
+		return "the agent would not take that identity";
+	default:
+		return NULL;
+	}
+}
+
+/* Warn once per reason; the socket answered, so no probe */
+static void hook_report_publisher(int err)
+{
+	const char *why = hook_publisher_reason(err);
+
+	if (atomic_exchange(&g_hook.publisher_errno, err) == err) {
+		LOG_DBG("the agent still refuses publisher %s: %s",
+			g_hook.publisher, lota_strerror(err));
+		return;
+	}
+
+	if (why)
+		LOG_WRN("the agent will not attest for publisher %s: %s -- %s",
+			g_hook.publisher, lota_strerror(err), why);
+	else
+		LOG_WRN("the agent will not attest for publisher %s: %s",
+			g_hook.publisher, lota_strerror(err));
+}
+
+/*
+ * Warn on the first refusal and each new reason; repeats stay at debug.
+ * Return: true if the agent answered and refused the publisher.
+ */
+static bool hook_report_unreachable(void)
 {
 	char path[PATH_MAX];
 	const char *why;
 	int err;
+
+	/* the agent may have answered and refused the publisher */
+	err = lota_connect_last_error();
+	if (err != LOTA_OK && err != LOTA_ERR_CONNECTION_FAILED) {
+		hook_report_publisher(err);
+		return true;
+	}
 
 	err = hook_probe_socket(path, sizeof(path));
 	why = hook_connect_reason(err);
@@ -765,7 +1078,7 @@ static void hook_report_unreachable(void)
 	if (atomic_exchange(&g_hook.offline_errno, err) == err) {
 		LOG_DBG("agent still unreachable at %s: %s", path,
 			strerror(-err));
-		return;
+		return false;
 	}
 
 	if (why)
@@ -774,55 +1087,66 @@ static void hook_report_unreachable(void)
 	else
 		LOG_WRN("cannot reach the agent at %s: %s", path,
 			strerror(-err));
+	return false;
 }
+
+/* Not 64 hex chars: reported and dropped, the launch goes on unnamed */
+static void LOTA_UNUSED hook_publisher(const char *env)
+{
+	size_t len;
+	size_t i;
+
+	if (!env || !*env)
+		return;
+
+	len = strlen(env);
+	if (len != LOTA_PUBLISHER_PROFILE_LEN) {
+		LOG_WRN("%s is %zu characters, expected %d: ignoring it",
+			LOTA_HOOK_ENV_PUBLISHER, len,
+			LOTA_PUBLISHER_PROFILE_LEN);
+		return;
+	}
+
+	for (i = 0; i < len; i++) {
+		if (!isxdigit((unsigned char)env[i])) {
+			LOG_WRN("%s is not hex at character %zu: ignoring it",
+				LOTA_HOOK_ENV_PUBLISHER, i + 1);
+			return;
+		}
+	}
+
+	memcpy(g_hook.publisher, env, LOTA_PUBLISHER_PROFILE_LEN);
+}
+
+#undef LOTA_UNUSED
 
 static struct lota_client *hook_connect(void)
 {
 	struct lota_connect_opts opts;
+	struct lota_client *client;
 
 	memset(&opts, 0, sizeof(opts));
 	opts.struct_size = sizeof(opts);
 
 	if (g_hook.socket_path[0])
 		opts.socket_path = g_hook.socket_path;
+	/* unnamed: no token on a multi-enrollment host */
+	if (g_hook.publisher[0])
+		opts.publisher_profile = g_hook.publisher;
 	opts.timeout_ms = LOTA_HOOK_CONNECT_TIMEOUT_MS;
 
-	return lota_connect_opts(&opts);
+	client = lota_connect_opts(&opts);
+	if (!client)
+		return NULL;
+
+	lota_set_request_timeout(client, LOTA_HOOK_REQUEST_TIMEOUT_MS);
+
+	return client;
 }
 
 /*
- * Seconds to wait before joining the protected set. Unset or invalid is the
- * default; 0 registers on the first connect (objects carry fs-verity).
- */
-static int hook_protect_delay(const char *env)
-{
-	char *end;
-	long val;
-
-	if (!env || !*env)
-		return LOTA_HOOK_DEFAULT_PROTECT_DELAY_SEC;
-
-	errno = 0;
-	val = strtol(env, &end, 10);
-	if (errno || end == env || *end || val < 0 || val > INT_MAX)
-		return LOTA_HOOK_DEFAULT_PROTECT_DELAY_SEC;
-
-	return (int)val;
-}
-
-/* Has the loader been given its @delay_sec seconds yet? */
-static bool hook_protect_due(time_t init_time, int delay_sec, time_t now)
-{
-	if (delay_sec <= 0)
-		return true;
-
-	return now >= init_time + delay_sec;
-}
-
-/*
- * Add this process to protected_pids, which scopes every runtime gate.
- * Called after each connect, since the launch path connects before
- * refresh_once(). Once per process; the fork handler clears the latch.
+ * Add this process to protected_pids; latched once the agent takes it.
+ * Called on each refresh and each thread cycle, so a refusal is asked again.
  */
 static void hook_register_self(void)
 {
@@ -831,14 +1155,12 @@ static void hook_register_self(void)
 	if (!g_hook.client || atomic_load(&g_hook.self_protected))
 		return;
 
-	/* let the loader map its libraries first */
-	if (!hook_protect_due(g_hook.init_time, g_hook.protect_delay_sec,
-			      time(NULL)))
-		return;
-
 	ret = lota_protect_self(g_hook.client);
 	if (ret != LOTA_OK) {
-		LOG_WRN("lota_protect_self: %s", lota_strerror(ret));
+		if (atomic_exchange(&g_hook.protect_errno, ret) == ret)
+			LOG_DBG("lota_protect_self: %s", lota_strerror(ret));
+		else
+			LOG_WRN("lota_protect_self: %s", lota_strerror(ret));
 		return;
 	}
 
@@ -847,35 +1169,98 @@ static void hook_register_self(void)
 	hook_publish_state();
 }
 
-/*
- * Was a failed load the gate's refusal? Reading dlerror() would consume
- * the title's message, so judge the object: an existing readable path
- * was refused, a bare name never found is just missing.
- */
-static bool hook_refusal_is_gate(const char *path)
-{
-	if (!path || !strchr(path, '/'))
-		return false;
-
-	return access(path, R_OK) == 0;
-}
-
-/* Keep the refusal where the player's launcher already reads. */
+/* For the status file. */
 static void hook_record_refusal(const char *path)
 {
-	snprintf(g_hook.refused_object, sizeof(g_hook.refused_object), "%s",
-		 path);
-	g_hook.refused_at = time(NULL);
+	if (hook_refusal_lock() != 0)
+		return;
+	snprintf(g_refusal->object, sizeof(g_refusal->object), "%s", path);
+	g_refusal->at = time(NULL);
+	pthread_mutex_unlock(&g_refusal->lock);
+}
+
+/* so a forked child's refusal outlives the parent's next status write */
+static void hook_share_refusal(void)
+{
+	struct hook_refusal *map = mmap(NULL, sizeof(*g_refusal),
+					PROT_READ | PROT_WRITE,
+					MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	pthread_mutexattr_t attr;
+
+	if (map == MAP_FAILED)
+		return;
+	if (pthread_mutexattr_init(&attr) != 0) {
+		munmap(map, sizeof(*map));
+		return;
+	}
+	if (pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED) != 0 ||
+	    pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST) != 0 ||
+	    pthread_mutex_init(&map->lock, &attr) != 0) {
+		pthread_mutexattr_destroy(&attr);
+		munmap(map, sizeof(*map));
+		return;
+	}
+	pthread_mutexattr_destroy(&attr);
+	g_refusal = map;
+}
+
+static uint64_t hook_now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/*
+ * Ask the agent what the gate refused this process since @since_ns:
+ * the object dlopen() named or a dependency the loader pulled in.
+ * Reading dlerror() would consume the title's message.
+ * A connection of its own: the refresh thread holds the other.
+ */
+static void hook_report_refusal(uint64_t since_ns)
+{
+	char object[sizeof(g_refusal->object)];
+	struct lota_connect_opts opts;
+	struct lota_client *client;
+	uint64_t at_ns = 0;
+	int ret;
+
+	memset(&opts, 0, sizeof(opts));
+	opts.struct_size = sizeof(opts);
+	if (g_hook.socket_path[0])
+		opts.socket_path = g_hook.socket_path;
+	opts.timeout_ms = LOTA_HOOK_CONNECT_TIMEOUT_MS;
+
+	client = lota_connect_opts(&opts);
+	if (!client)
+		return;
+	lota_set_request_timeout(client, LOTA_HOOK_REQUEST_TIMEOUT_MS);
+	ret = lota_get_refusal(client, object, sizeof(object), &at_ns);
+	lota_disconnect(client);
+	if (ret != LOTA_OK || at_ns < since_ns)
+		return;
+
+	hook_record_refusal(object);
+	hook_publish_state();
+	LOG_ERR("%s did not load while this process is in LOTA's protected "
+		"set -- a protected process may map only objects the agent "
+		"allows, so cover this one with an allow_verity or trust_lib "
+		"entry in lota.conf",
+		object);
 }
 
 /*
  * Report a gate refusal on stderr and in the status file;
- * the handle and the pending dlerror() are the real dlopen()'s, untouched.
+ * the handle, the pending dlerror() and errno are the real dlopen()'s.
+ * The one symbol the hook exports.
  */
-LOTA_HOOK_EXPORT void *dlopen(const char *file, int mode)
+__attribute__((visibility("default"))) void *dlopen(const char *file, int mode)
 {
 	static void *(*real_dlopen)(const char *, int);
+	uint64_t since_ns;
 	void *handle;
+	int saved_errno;
 
 	if (!real_dlopen) {
 		real_dlopen = dlsym(RTLD_NEXT, "dlopen");
@@ -885,27 +1270,18 @@ LOTA_HOOK_EXPORT void *dlopen(const char *file, int mode)
 		}
 	}
 
+	since_ns = hook_now_ns();
 	handle = real_dlopen(file, mode);
 	if (handle || !atomic_load(&g_hook.self_protected))
 		return handle;
 
-	if (hook_refusal_is_gate(file)) {
-		hook_record_refusal(file);
-		hook_publish_state();
-		LOG_ERR("%s did not load while this process is in LOTA's protected set -- a protected process may map only objects the agent allows, so cover this one (fs-verity digest or trusted_libs) or start the title with %s longer than it takes to reach this load",
-			file, LOTA_HOOK_ENV_PROTECT_DELAY);
-	}
-
+	saved_errno = errno;
+	hook_report_refusal(since_ns);
+	errno = saved_errno;
 	return handle;
 }
 
-/*
- * Perform one refresh cycle.
- *
- * Reconnects to the agent if needed, queries status, writes files.
- * All failures are handled gracefully -- the hook never aborts
- * the host process.
- */
+/* One refresh cycle: reconnect if needed, query status, write files. */
 static void refresh_once(void)
 {
 	struct lota_status status;
@@ -914,8 +1290,7 @@ static void refresh_once(void)
 	if (!g_hook.client) {
 		g_hook.client = hook_connect();
 		if (!g_hook.client) {
-			hook_report_unreachable();
-			hook_offline_publish();
+			hook_offline_publish(hook_report_unreachable());
 			return;
 		}
 		hook_offline_clear();
@@ -925,11 +1300,19 @@ static void refresh_once(void)
 	hook_register_self();
 
 	ret = lota_get_status(g_hook.client, &status);
+
+	/* busy, not gone: keep the connection and status, ask again */
+	if (ret == LOTA_ERR_TIMEOUT) {
+		LOG_DBG("get_status: %s -> asking again in %ds",
+			lota_strerror(ret), g_hook.refresh_sec);
+		return;
+	}
+
 	if (ret != LOTA_OK) {
 		LOG_DBG("get_status: %s -> reconnecting", lota_strerror(ret));
 		lota_disconnect(g_hook.client);
 		g_hook.client = NULL;
-		hook_offline_publish();
+		hook_offline_publish(false);
 		return;
 	}
 
@@ -944,13 +1327,35 @@ static void refresh_once(void)
 		if (ret < 0 && ret != LOTA_ERR_NOT_ATTESTED)
 			LOG_DBG("write_token: %s", lota_strerror(ret));
 	} else {
-		unlink(g_hook.token_path);
-		unlink(g_hook.snapshot_path);
+		drop_token_files();
 	}
+}
+
+/* lota_poll_events() returns a count of events, or a negative refusal */
+static bool hook_poll_failed(int ret)
+{
+	return ret < 0;
 }
 
 /* load-time only; the tests drive the connect and refresh path above */
 #ifndef LOTA_HOOK_TESTING
+
+/* flags change rarely; every attestation round moves counts and validity */
+#define HOOK_EVENT_MASK (LOTA_EVENT_STATUS | LOTA_EVENT_ATTEST)
+
+/* Return: 1 if @fd is readable, 0 on timeout, -1 once woken to stop. */
+static int hook_wait(int fd, int sec)
+{
+	struct pollfd p[2] = {
+		{ .fd = g_hook.wake_fd, .events = POLLIN },
+		{ .fd = fd, .events = POLLIN },
+	};
+	int ms = sec > INT_MAX / 1000 ? INT_MAX : sec * 1000;
+
+	if (poll(p, fd >= 0 ? 2 : 1, ms) <= 0)
+		return 0;
+	return p[0].revents ? -1 : 1;
+}
 
 static void hook_status_cb(const struct lota_status *status, uint32_t events,
 			   void *user_data)
@@ -959,6 +1364,8 @@ static void hook_status_cb(const struct lota_status *status, uint32_t events,
 
 	(void)events;
 	(void)user_data;
+
+	hook_cache_status(status);
 
 	ret = write_status(status);
 	if (ret < 0)
@@ -969,16 +1376,15 @@ static void hook_status_cb(const struct lota_status *status, uint32_t events,
 		if (ret < 0 && ret != LOTA_ERR_NOT_ATTESTED)
 			LOG_DBG("write_token: %s", lota_strerror(ret));
 	} else {
-		unlink(g_hook.token_path);
-		unlink(g_hook.snapshot_path);
+		drop_token_files();
 	}
 }
 
 /*
  * Refresh thread.
- * Waits for STATUS events (lota_subscribe + lota_poll_events).
- * If the agent refuses the subscription, which it should not, logs it once
- * and polls with refresh_once() every refresh_sec so the hook keeps working.
+ * Waits for STATUS and ATTEST events (lota_subscribe + lota_poll_events).
+ * If the agent refuses the subscription, logs it and polls with
+ * refresh_once() every refresh_sec.
  */
 static void *refresh_thread_fn(void *arg)
 {
@@ -994,20 +1400,22 @@ static void *refresh_thread_fn(void *arg)
 	subscribed = false;
 
 	while (g_hook.running) {
+		hook_status_heartbeat();
 		if (!g_hook.client) {
 			g_hook.client = hook_connect();
 			if (!g_hook.client) {
-				hook_report_unreachable();
+				bool refused = hook_report_unreachable();
+
 				LOG_DBG("retrying in %ds", g_hook.refresh_sec);
-				hook_offline_publish();
-				sleep(g_hook.refresh_sec);
+				hook_offline_publish(refused);
+				hook_wait(-1, g_hook.refresh_sec);
 				continue;
 			}
 			hook_offline_clear();
 			LOG_INF("connected to agent");
 			refresh_once();
 
-			ret = lota_subscribe(g_hook.client, LOTA_EVENT_STATUS,
+			ret = lota_subscribe(g_hook.client, HOOK_EVENT_MASK,
 					     hook_status_cb, NULL);
 			subscribed = (ret == LOTA_OK);
 			if (!subscribed)
@@ -1016,13 +1424,18 @@ static void *refresh_thread_fn(void *arg)
 					lota_strerror(ret), g_hook.refresh_sec);
 		}
 
-		/* usually too early on the first cycle; no-op once latched */
+		/* retries a refused registration; no-op once latched */
 		hook_register_self();
 
 		if (subscribed) {
-			ret = lota_poll_events(g_hook.client, 5000);
+			ret = hook_wait(lota_get_fd(g_hook.client), 5);
+			if (ret > 0)
+				ret = lota_poll_events(g_hook.client, 0);
+			else
+				ret = LOTA_OK;
 		} else {
-			sleep(g_hook.refresh_sec);
+			if (hook_wait(-1, g_hook.refresh_sec) < 0)
+				continue;
 			refresh_once();
 			ret = g_hook.client ? LOTA_OK : LOTA_ERR_NOT_CONNECTED;
 		}
@@ -1036,9 +1449,10 @@ static void *refresh_thread_fn(void *arg)
 				g_hook.client = NULL;
 			}
 			subscribed = false;
+			atomic_store(&g_hook.evidence_written, 0);
 			/* avoid tight loop on persistent failure */
-			sleep(1);
-		} else if (ret != LOTA_OK && ret != LOTA_ERR_TIMEOUT) {
+			hook_wait(-1, 1);
+		} else if (hook_poll_failed(ret)) {
 			LOG_DBG("poll error: %s", lota_strerror(ret));
 		}
 	}
@@ -1053,15 +1467,11 @@ static void hook_child_after_fork(void)
 	g_hook.client = NULL;
 	g_hook.init_pid = 0;
 	/*
-	 * Forked child has a new PID, so the parent's protected_pids
-	 * registration does not cover it. Clear the latch so the next
-	 * refresh_once() in the child reconnects and re-issues
-	 * lota_protect_self() against the child PID.
+	 * The child starts no refresh thread and registers nothing: it
+	 * carries the protection the parent had at the fork, and the latch
+	 * with it. An exec the hook activates in registers it.
 	 */
-	atomic_store(&g_hook.self_protected, 0);
 
-	/* the child is bringing up its own image: give it the same wait */
-	g_hook.init_time = time(NULL);
 	hook_offline_clear();
 }
 
@@ -1069,23 +1479,18 @@ __attribute__((constructor)) static void lota_wine_hook_init(void)
 {
 	const char *env;
 
-	/* check disable flag */
 	env = getenv(LOTA_HOOK_ENV_DISABLE);
 	if (env && (strcmp(env, "1") == 0 || strcmp(env, "true") == 0))
 		return;
 
 	/*
-	 * LD_PRELOAD is inherited by every fork+exec inside the launcher
-	 * shell, including throwaway POSIX utilities. Skip those so the
-	 * hook never blocks `basename cs2.sh` or its peers on agent I/O.
-	 * Operators can override with LOTA_HOOK_ACTIVATE_COMM (positive
-	 * allowlist) or LOTA_HOOK_SKIP_COMM (extend the built-in skip
-	 * list); see should_activate() for the policy.
+	 * LD_PRELOAD reaches every utility the launcher shell runs; an
+	 * activated one waits for its refresh thread at exit.
+	 * See should_activate().
 	 */
 	if (!should_activate())
 		return;
 
-	/* parse configuration from environment */
 	g_hook.log_level = parse_log_level(getenv(LOTA_HOOK_ENV_LOG_LEVEL));
 
 	env = getenv(LOTA_HOOK_ENV_SOCKET);
@@ -1093,19 +1498,17 @@ __attribute__((constructor)) static void lota_wine_hook_init(void)
 		snprintf(g_hook.socket_path, sizeof(g_hook.socket_path), "%s",
 			 env);
 
+	hook_publisher(getenv(LOTA_HOOK_ENV_PUBLISHER));
+
 	env = getenv(LOTA_HOOK_ENV_REFRESH_SEC);
 	g_hook.refresh_sec = (env && atoi(env) > 0) ?
 				     atoi(env) :
 				     LOTA_HOOK_DEFAULT_REFRESH_SEC;
 
-	/* the registration delay counts from here */
-	g_hook.init_time = time(NULL);
-	g_hook.protect_delay_sec =
-		hook_protect_delay(getenv(LOTA_HOOK_ENV_PROTECT_DELAY));
-
-	/* settle on a token directory the player owns */
 	if (setup_token_dir() < 0)
 		return;
+
+	report_unshared_token_dir();
 
 	snprintf(g_hook.status_path, sizeof(g_hook.status_path), "%s/%s",
 		 g_hook.token_dir, LOTA_HOOK_STATUS_FILE);
@@ -1113,24 +1516,30 @@ __attribute__((constructor)) static void lota_wine_hook_init(void)
 		 g_hook.token_dir, LOTA_HOOK_TOKEN_FILE);
 	snprintf(g_hook.snapshot_path, sizeof(g_hook.snapshot_path), "%s/%s",
 		 g_hook.token_dir, LOTA_HOOK_SNAPSHOT_FILE);
+	snprintf(g_hook.evidence_path, sizeof(g_hook.evidence_path), "%s/%s",
+		 g_hook.token_dir, LOTA_HOOK_BOOT_EVIDENCE_FILE);
 
-	/* export token directory for wine-side discovery */
-	setenv(LOTA_HOOK_ENV_TOKEN_DIR, g_hook.token_dir, 0);
+	/* for the consumer's discovery */
+	setenv(LOTA_HOOK_ENV_TOKEN_DIR, g_hook.token_dir, 1);
 
-	LOG_INF("initializing (token_dir=%s, refresh=%ds, protect_delay=%ds)",
-		g_hook.token_dir, g_hook.refresh_sec, g_hook.protect_delay_sec);
+	LOG_INF("initializing (token_dir=%s, refresh=%ds)", g_hook.token_dir,
+		g_hook.refresh_sec);
 
 	g_hook.init_pid = getpid();
+	hook_share_refusal();
 	pthread_atfork(NULL, NULL, hook_child_after_fork);
 
 	/*
-	 * Connect + first refresh are deferred to the background thread.
-	 * The constructor must return immediately so the host process
-	 * (game binary or its launcher shell) does not block on agent
-	 * I/O. The thread's first loop iteration drives hook_connect()
-	 * and refresh_once() and retries every refresh_sec seconds while
-	 * the agent is unreachable.
+	 * Connect + first refresh are deferred to the refresh thread, which
+	 * retries every refresh_sec while the agent is unreachable.
+	 * The constructor does no agent I/O.
 	 */
+	g_hook.wake_fd = eventfd(0, EFD_CLOEXEC);
+	if (g_hook.wake_fd < 0) {
+		LOG_ERR("eventfd: %s", strerror(errno));
+		return;
+	}
+
 	g_hook.running = 1;
 	if (pthread_create(&g_hook.thread, NULL, refresh_thread_fn, NULL) !=
 	    0) {
@@ -1156,6 +1565,7 @@ __attribute__((destructor)) static void lota_wine_hook_fini(void)
 	g_hook.running = 0;
 
 	if (g_hook.thread_started) {
+		eventfd_write(g_hook.wake_fd, 1);
 		pthread_join(g_hook.thread, NULL);
 		g_hook.thread_started = 0;
 	}
@@ -1166,45 +1576,14 @@ __attribute__((destructor)) static void lota_wine_hook_fini(void)
 	}
 
 	/*
-	 * Do NOT unlink the status / token / snapshot files here. The
-	 * Steam launch chain inherits LD_PRELOAD into every fork+exec;
-	 * each one runs its own constructor and destructor, all sharing
-	 * the same $XDG_RUNTIME_DIR/lota-hook/ token sink. A helper that
-	 * exits before the game binary would otherwise unlink the
-	 * artefacts the still-running cs2 hook just wrote, leaving the
-	 * consumer (verify-attested.sh, server-side bridge) with a
-	 * vanished token while the game is still attested.
-	 *
-	 * The OFFLINE contract is owned by publish_offline_status() in
-	 * refresh_once(): when the agent becomes unreachable the hook
-	 * actively rewrites lota-status with LOTA_ATTESTED=0 and
-	 * unlinks the token / snapshot files. Stale artefacts from a
-	 * prior session are overwritten by the next refresh_once() on
-	 * the next launch.
+	 * The status, token and snapshot files stay: the launch chain's
+	 * activated processes share this directory, and a helper exiting
+	 * before the title would remove what the title's hook wrote.
+	 * Losing the agent rewrites the status and removes the token files:
+	 * hook_offline_publish().
 	 */
 
 	LOG_INF("hook detached");
 }
 
 #endif /* !LOTA_HOOK_TESTING */
-
-/* exported query functions */
-
-LOTA_HOOK_EXPORT int lota_hook_active(void)
-{
-	return g_hook.thread_started && g_hook.running;
-}
-
-LOTA_HOOK_EXPORT const char *lota_hook_status_path(void)
-{
-	if (!g_hook.status_path[0])
-		return NULL;
-	return g_hook.status_path;
-}
-
-LOTA_HOOK_EXPORT const char *lota_hook_token_path(void)
-{
-	if (!g_hook.token_path[0])
-		return NULL;
-	return g_hook.token_path;
-}

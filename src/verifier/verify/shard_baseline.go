@@ -2,17 +2,9 @@
 // Copyright (C) 2026 Szymon Wilczek
 // LOTA Verifier - Sharded baseline store
 //
-// ShardedBaselineStore partitions per-client baseline state across N independent
-// baseline stores, routing every single-client operation to the shard that owns
-// the client (by a stable hash of the client ID) and fanning out the fleet-wide
-// reads (client listing, statistics, the LFA review queue).
-// It reproduces the full BaselineStorer capability set -- including the atomic
-// attestation transaction, boot-PCR pinning, tenant stamping and self-service re-anchor
-// -- so sharded deployment loses no verifier feature.
-//
-// Client's baseline always lives on exactly one shard, so the atomic read-modify-write
-// guarantees of the underlying store are preserved unchanged:
-// sharding never splits one client's decision across databases.
+// A client-scoped call goes to the one shard that owns the client, so its
+// transaction stays inside one database. Client listing, statistics and the
+// LFA review queue fan out to every shard.
 
 package verify
 
@@ -22,11 +14,7 @@ import (
 	"github.com/szymonwilczek/lota/verifier/types"
 )
 
-// baselineShard is the full capability set shardable baseline store must provide.
-// Production Postgres baseline store satisfies it; requiring it at construction
-// means every optional interface the verifier probes
-// (atomic attestation, boot PCRs, tenant, re-anchor)
-// can be routed to the owning shard, so no feature silently degrades under sharding.
+// baselineShard is every capability a baseline shard must have.
 type baselineShard interface {
 	BaselineStorer
 	BootBaselineStorer
@@ -36,22 +24,25 @@ type baselineShard interface {
 	TenantStorer
 	ReanchorStorer
 	AgentHashRepinStorer
+	PCR14RepinStorer
+	BootEntryRepinStorer
 	KernelHashRecorder
+	MachineKeysRecorder
+	ForcedReanchorStorer
 }
 
-// ShardedBaselineStore routes per-client baseline operations across set of baseline shards.
+// ShardedBaselineStore partitions baseline state across shards.
 type ShardedBaselineStore struct {
 	shards []baselineShard
 }
 
-// compile-time proof the sharded store keeps the whole capability set,
-// so verifier's interface probes succeed exactly as on single store.
-var _ baselineShard = (*ShardedBaselineStore)(nil)
+var (
+	_ baselineShard = (*BaselineStore)(nil)
+	_ baselineShard = (*ShardedBaselineStore)(nil)
+)
 
-// NewShardedBaselineStore partitions baseline state across shards.
-// Every shard must provide the full baseline capability set;
-// it panics otherwise, because shard missing capability would silently disable
-// that feature for the clients it owns.
+// NewShardedBaselineStore returns a store over shards.
+// It panics on an empty set or a shard that is not a baselineShard.
 func NewShardedBaselineStore(shards []BaselineStorer) *ShardedBaselineStore {
 	if len(shards) == 0 {
 		panic("verify: ShardedBaselineStore requires at least one shard")
@@ -76,7 +67,8 @@ func (s *ShardedBaselineStore) CheckAndUpdate(clientID string, pcr14 [types.Hash
 	return s.shardFor(clientID).CheckAndUpdate(clientID, pcr14)
 }
 
-func (s *ShardedBaselineStore) GetBaseline(clientID string) *ClientBaseline {
+func (s *ShardedBaselineStore) GetBaseline(clientID string,
+) (*ClientBaseline, error) {
 	return s.shardFor(clientID).GetBaseline(clientID)
 }
 
@@ -90,6 +82,50 @@ func (s *ShardedBaselineStore) ListClients() []string {
 		all = append(all, sh.ListClients()...)
 	}
 	return all
+}
+
+// ListClientsAfter asks every shard for a page and merges them; a client
+// lives on one shard, so the merge has no duplicates.
+func (s *ShardedBaselineStore) ListClientsAfter(tenants []string,
+	after string, limit int,
+) ([]string, error) {
+	pages := make([][]string, len(s.shards))
+	for i, sh := range s.shards {
+		page, err := sh.ListClientsAfter(tenants, after, limit)
+		if err != nil {
+			return nil, err
+		}
+		pages[i] = page
+	}
+
+	merged := []string{}
+	for len(merged) < limit {
+		best := -1
+		for i, p := range pages {
+			if len(p) > 0 && (best < 0 || p[0] < pages[best][0]) {
+				best = i
+			}
+		}
+		if best < 0 {
+			break
+		}
+		merged = append(merged, pages[best][0])
+		pages[best] = pages[best][1:]
+	}
+	return merged, nil
+}
+
+// CountClients sums the shards; a client lives on one shard.
+func (s *ShardedBaselineStore) CountClients(tenants []string) (int, error) {
+	total := 0
+	for _, sh := range s.shards {
+		n, err := sh.CountClients(tenants)
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	return total, nil
 }
 
 func (s *ShardedBaselineStore) Stats() BaselineStats {
@@ -112,14 +148,17 @@ func (s *ShardedBaselineStore) CheckAndUpdateBootPCRs(clientID string, boot Boot
 	return s.shardFor(clientID).CheckAndUpdateBootPCRs(clientID, boot)
 }
 
-func (s *ShardedBaselineStore) GetBootBaseline(clientID string) *BootBaseline {
+func (s *ShardedBaselineStore) GetBootBaseline(clientID string,
+) (*BootBaseline, error) {
 	return s.shardFor(clientID).GetBootBaseline(clientID)
 }
 
-func (s *ShardedBaselineStore) CheckAndUpdateAttestation(clientID string,
-	pcr14, agentHash [types.HashSize]byte, boot *BootBaseline,
+func (s *ShardedBaselineStore) CheckAndUpdateAttestation(
+	clientID, tenant string,
+	pcr14, agentHash [types.HashSize]byte, boot *BootBaseline, consent bool,
 ) AttestationOutcome {
-	return s.shardFor(clientID).CheckAndUpdateAttestation(clientID, pcr14, agentHash, boot)
+	return s.shardFor(clientID).CheckAndUpdateAttestation(clientID, tenant,
+		pcr14, agentHash, boot, consent)
 }
 
 func (s *ShardedBaselineStore) CheckAndUpdateAgentHash(clientID string,
@@ -151,10 +190,32 @@ func (s *ShardedBaselineStore) GetAgentHashRepinState(clientID string) AgentHash
 	return s.shardFor(clientID).GetAgentHashRepinState(clientID)
 }
 
+func (s *ShardedBaselineStore) RepinPCR14(clientID string,
+	from, to [types.HashSize]byte, eventLog []byte, now time.Time,
+) error {
+	return s.shardFor(clientID).RepinPCR14(clientID, from, to, eventLog, now)
+}
+
+func (s *ShardedBaselineStore) RepinBootEntries(clientID string,
+	from BootBaseline, pcr1 [types.HashSize]byte, eventLog []byte,
+	now time.Time,
+) error {
+	return s.shardFor(clientID).RepinBootEntries(clientID, from, pcr1,
+		eventLog, now)
+}
+
 func (s *ShardedBaselineStore) ArchiveAndRepinAgentHash(clientID string,
 	agentHash, pcr14 [types.HashSize]byte, now time.Time,
 ) error {
 	return s.shardFor(clientID).ArchiveAndRepinAgentHash(clientID, agentHash, pcr14, now)
+}
+
+func (s *ShardedBaselineStore) RecordMachineKeys(clientID string, keys []byte) ([]byte, error) {
+	return s.shardFor(clientID).RecordMachineKeys(clientID, keys)
+}
+
+func (s *ShardedBaselineStore) GetMachineKeys(clientID string) []byte {
+	return s.shardFor(clientID).GetMachineKeys(clientID)
 }
 
 func (s *ShardedBaselineStore) RecordKernelHash(clientID string,
@@ -169,14 +230,32 @@ func (s *ShardedBaselineStore) RecordBootEvidence(clientID string, eventLog []by
 	return s.shardFor(clientID).RecordBootEvidence(clientID, eventLog, esrtVersion, esrtPresent)
 }
 
-func (s *ShardedBaselineStore) ListLFAReviewPending() []string {
+func (s *ShardedBaselineStore) ListLFAReviewPending() ([]string, error) {
 	var all []string
 	for _, sh := range s.shards {
-		all = append(all, sh.ListLFAReviewPending()...)
+		ids, err := sh.ListLFAReviewPending()
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, ids...)
 	}
-	return all
+	return all, nil
 }
 
 func (s *ShardedBaselineStore) AcknowledgeLFAReview(clientID string) error {
 	return s.shardFor(clientID).AcknowledgeLFAReview(clientID)
+}
+
+func (s *ShardedBaselineStore) MarkForcedReanchor(clientID string) error {
+	return s.shardFor(clientID).MarkForcedReanchor(clientID)
+}
+
+func (s *ShardedBaselineStore) HasForcedReanchor(clientID string,
+) (bool, error) {
+	return s.shardFor(clientID).HasForcedReanchor(clientID)
+}
+
+func (s *ShardedBaselineStore) TakeForcedReanchor(clientID string,
+) (bool, error) {
+	return s.shardFor(clientID).TakeForcedReanchor(clientID)
 }

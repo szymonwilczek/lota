@@ -4,45 +4,18 @@
 #
 # lota-dev-bringup.sh
 #
-# Walk an operator's host through the full production bring-up
-# contract LOTA's agent expects at startup:
+# Prepare a developer host for the agent: an Ed25519 key at
+# /etc/lota/policy.key, a signature on the BPF object and policy_pubkey in
+# /etc/lota/lota.conf. Not meant for hardened production hosts.
 #
-#   1. Operator Ed25519 signing key at /etc/lota/policy.key + .pub.
-#   2. Signed BPF object at /usr/lib/lota/lota_lsm.bpf.o.sig.
-#   3. policy_pubkey reference in /etc/lota/lota.conf so the agent
-#      consults the right public key when verifying the .sig.
-#   4. fs-verity enabled on /usr/bin/lota-agent so the agent's
-#      anti-tamper self-check passes.
-#   5. IMA appraisal in an enforcing mode (ima_appraise=enforce|fix
-#      on the kernel cmdline) so the kernel-floor gate passes.
-#   6. With --reset only: persistent state under /var/lib/lota wiped
-#      and the persistent AIK handle evicted from the TPM, so PCR14
-#      starts from a known baseline after the next cold reboot.
-#   7. Final instruction to cold-reboot before starting the daemon
-#      via systemd, because PCR14 (and the TPM clock resetCount /
-#      restartCount the agent binds against) can only advance on
-#      hardware reset.
-#
-# Each step skips an artefact that already exists, so a re-run is a no-op
-# on a gated host. There is no rollback: a failed run keeps its partial
-# work and the next run continues from it.
-#
-# --reset destroys the host's attestation identity (the agent provisions
-# a new AIK on next start), so it is opt-in and refused while the agent
-# runs.
-#
-# Production deployments run the same chain with operator policy
-# tooling (cosign-signed RPM / signed BPF object shipped by
-# packaging, IMA policy provisioned at boot via the distro's
-# integrity profile, /etc/lota/lota.conf managed by Ansible or
-# similar). This script is the developer-host equivalent and is
-# explicitly NOT meant for hardened production hosts.
+# Each step skips what is already in place. There is no rollback: a failed run
+# keeps its partial work.
 #
 # Environment:
 #   LOTA_BRINGUP_ROOT
-#     Prefix every path with this directory instead of /, for tests;
-#     root is then not required. TPM access is not redirected:
-#     tpm2_evictcontrol from PATH still runs.
+#     Prefix the /etc, /usr, /var, /run, /proc and /sys paths with this
+#     directory, for tests; root is then not required. systemd and the TPM are
+#     not redirected.
 
 set -euo pipefail
 
@@ -62,16 +35,16 @@ EOF
 do_reset=false
 for arg in "$@"; do
     case "$arg" in
-    --reset) do_reset=true ;;
-    -h | --help)
-        usage
-        exit 0
-        ;;
-    *)
-        echo "lota-dev-bringup: unknown option: $arg" >&2
-        usage >&2
-        exit 2
-        ;;
+        --reset) do_reset=true ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "lota-dev-bringup: unknown option: $arg" >&2
+            usage >&2
+            exit 2
+            ;;
     esac
 done
 
@@ -80,7 +53,7 @@ redirected=false
 [[ -n "$BRINGUP_ROOT" ]] && redirected=true
 
 if ! $redirected && [[ $EUID -ne 0 ]]; then
-    echo "lota-dev-bringup: must run as root (TPM + fs-verity + IMA)" >&2
+    echo "lota-dev-bringup: must run as root (TPM + IMA)" >&2
     exit 2
 fi
 
@@ -96,6 +69,12 @@ PID_FILE="$BRINGUP_ROOT/run/lota/lota-agent.pid"
 AGENT_HELD_BY=""
 IMA_POLICY_SRC="$(dirname "$0")/../configs/ima/lota-ima-policy"
 IMA_POLICY_RUNTIME="$BRINGUP_ROOT/sys/kernel/security/ima/policy"
+VMLINUX_BTF="$BRINGUP_ROOT/sys/kernel/btf/vmlinux"
+CMDLINE="$BRINGUP_ROOT/proc/cmdline"
+EFIVARS="$BRINGUP_ROOT/sys/firmware/efi/efivars"
+SB_VAR="SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+SETUP_VAR="SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+MOK_VAR="MokSBStateRT-605dab50-e046-4300-abb6-3dd810dd8b23"
 
 info() { printf '[lota-dev-bringup] %s\n' "$*"; }
 warn() { printf '[lota-dev-bringup] WARN: %s\n' "$*" >&2; }
@@ -108,7 +87,6 @@ ensure_artifact() {
     [[ -e "$1" ]] || fail "missing artifact: $1 (run 'sudo make install' first)"
 }
 
-# LOTA's persistent handles, from the agent's headers
 TPM_HEADER="$(dirname "$0")/../src/agent/tpm.h"
 PROFILE_HEADER="$(dirname "$0")/../src/agent/profile.h"
 
@@ -117,21 +95,17 @@ read_define() {
         "$1" 2>/dev/null | head -1
 }
 
-AIK_HANDLE=$(read_define "$TPM_HEADER" TPM_AIK_HANDLE)
-SEAL_HANDLE=$(read_define "$TPM_HEADER" TPM_SEAL_PRIMARY_HANDLE)
 PROFILE_BASE=$(read_define "$TPM_HEADER" TPM_AIK_PROFILE_HANDLE_BASE)
 PROFILE_COUNT=$(read_define "$PROFILE_HEADER" LOTA_PROFILE_MAX_AIK_HANDLES)
 PROFILE_RANGE=""
 if [[ -n "$PROFILE_BASE" && -n "$PROFILE_COUNT" ]]; then
     PROFILE_RANGE=$(printf '%s-0x%08x' "$PROFILE_BASE" \
-        $((PROFILE_BASE + PROFILE_COUNT - 1)))
+                           $((PROFILE_BASE + PROFILE_COUNT - 1)))
 fi
 
-# 1. Verify the agent + BPF object are installed before doing anything else.
 ensure_artifact "$AGENT_BIN"
 ensure_artifact "$BPF_OBJ"
 
-# 2. Sign-key + pubkey
 if [[ ! -f "$POLICY_KEY" || ! -f "$POLICY_PUB" ]]; then
     info "generating Ed25519 keypair at $POLICY_DIR/policy.{key,pub}"
     install -d -m 0700 "$POLICY_DIR"
@@ -142,11 +116,9 @@ else
     info "operator keypair already present, skipping --gen-signing-key"
 fi
 
-# 3. Sign the in-tree BPF object so bpf_loader_verify_bpf_object_signature passes.
-#    Skip when the signature on disk already verifies against the pubkey.
 if [[ -f "$BPF_SIG" ]] && [[ -f "$POLICY_PUB" ]] &&
-    "$AGENT_BIN" --verify-policy "$BPF_OBJ" \
-        --policy-pubkey "$POLICY_PUB" >/dev/null 2>&1; then
+       "$AGENT_BIN" --verify-policy "$BPF_OBJ" \
+                    --policy-pubkey "$POLICY_PUB" >/dev/null 2>&1; then
     info "BPF object signature already valid, skipping --sign-policy"
 else
     info "signing $BPF_OBJ"
@@ -154,13 +126,11 @@ else
     ensure_artifact "$BPF_SIG"
 fi
 
-# 4. /etc/lota/lota.conf must reference the pubkey so the daemon path knows
-#    where to read it. Append once; do not duplicate the line on re-run.
 if [[ ! -f "$LOTA_CONF" ]]; then
     info "seeding $LOTA_CONF from configs/lota.conf.example"
     src="$(dirname "$0")/../configs/lota.conf.example"
     [[ -f "$src" ]] || fail "configs/lota.conf.example not found relative to $0"
-    # the agent refuses a config not owned by root; redirected runs are not root
+    # a root agent refuses a config not owned by root
     if $redirected; then
         install -m 0644 "$src" "$LOTA_CONF"
     else
@@ -169,82 +139,145 @@ if [[ ! -f "$LOTA_CONF" ]]; then
 fi
 if ! grep -Eq "^[[:space:]]*policy_pubkey[[:space:]]*=" "$LOTA_CONF"; then
     info "wiring policy_pubkey = $POLICY_PUB into $LOTA_CONF"
-    printf '\n# Added by lota-dev-bringup\npolicy_pubkey = %s\n' \
-        "$POLICY_PUB" >>"$LOTA_CONF"
+    # every key after a [profile] header belongs to that profile
+    # the agent refuses a group- or world-writable config
+    rm -f "$LOTA_CONF.new"
+    (umask 077 && awk -v key="policy_pubkey = $POLICY_PUB" \
+                      -v note="# Added by lota-dev-bringup" '
+        !done && /^[[:space:]]*\[/ { print note; print key; print ""; done = 1 }
+        { print }
+        END { if (!done) { print ""; print note; print key } }
+    ' "$LOTA_CONF" >"$LOTA_CONF.new")
+    "$AGENT_BIN" --config "$LOTA_CONF.new" --dump-config >/dev/null || {
+        rm -f "$LOTA_CONF.new"
+        fail "the agent refuses $LOTA_CONF once edited; left unchanged"
+    }
+    cat "$LOTA_CONF.new" >"$LOTA_CONF"
+    rm -f "$LOTA_CONF.new"
 else
     info "policy_pubkey already configured, leaving $LOTA_CONF alone"
 fi
 
-# 5. fs-verity on the agent binary. Filesystem must already have the verity
-#    feature enabled (`tune2fs -O verity /dev/sdX` on ext4, mkfs-time for
-#    btrfs/f2fs). The fsverity tool reports a friendly error if not.
-if command -v fsverity >/dev/null 2>&1; then
-    if fsverity measure "$AGENT_BIN" >/dev/null 2>&1; then
-        info "fs-verity already enabled on $AGENT_BIN"
+# an efivar as decimal bytes: 4 attribute bytes, then the value
+efivar_bytes() {
+    od -An -tu1 -v "$EFIVARS/$1" 2>/dev/null | tr -s ' \n' ' '
+}
+
+# lota_secure_boot_judge(): SecureBoot=1, not in setup mode, shim validating
+secure_boot_on() {
+    local -a sb setup mok
+    read -ra sb <<<"$(efivar_bytes "$SB_VAR")"
+    [[ ${#sb[@]} -ge 5 && ${sb[4]} -eq 1 ]] || return 1
+    read -ra setup <<<"$(efivar_bytes "$SETUP_VAR")"
+    [[ ${#setup[@]} -ge 5 && ${setup[4]} -eq 1 ]] && return 1
+    read -ra mok <<<"$(efivar_bytes "$MOK_VAR")"
+    ! [[ ${#mok[@]} -ge 5 && $((mok[0] & 1)) -eq 0 && ${mok[4]} -eq 1 ]]
+}
+
+# the value lota_ima_cmdline_enforce() reads: the last ima_appraise= before --
+ima_cmdline_value() {
+    awk '{
+        s = $0; n = length(s); i = 1
+        while (i <= n) {
+            while (i <= n && substr(s, i, 1) ~ /[ \t\n]/) i++
+            if (i > n) break
+            lead = substr(s, i, 1) == "\""; q = lead; i += lead; start = i
+            while (i <= n) {
+                c = substr(s, i, 1)
+                if (!q && c ~ /[ \t\n]/) break
+                if (c == "\"") q = !q
+                i++
+            }
+            tok = substr(s, start, i - start)
+            if (lead && substr(tok, length(tok)) == "\"")
+                tok = substr(tok, 1, length(tok) - 1)
+            eq = index(tok, "=")
+            if (!eq && tok == "--") break
+            if (!eq) continue
+            name = substr(tok, 1, eq - 1); gsub(/-/, "_", name)
+            if (name != "ima_appraise") continue
+            val = substr(tok, eq + 1); sub(/^"/, "", val); set = 1
+        }
+    } END { if (set) print val }' "$CMDLINE" 2>/dev/null || true
+}
+
+# as lota_ima_appraise_built(): without CONFIG_IMA_APPRAISE,
+# ima_appraise_measurement() has no BTF entry and no appraise rule refuses
+if ! grep -qa ima_appraise_measurement "$VMLINUX_BTF" 2>/dev/null; then
+    ima_mode=none
+    warn "kernel does not appraise files (no ima_appraise_measurement in"
+    warn "$VMLINUX_BTF); tokens will say KERNEL_APPRAISAL is clear, and"
+    warn "the IMA policy is not loaded"
+elif secure_boot_on; then
+    ima_mode=enforce
+    info "IMA appraisal in enforce: Secure Boot makes the kernel ignore"
+    info "ima_appraise="
+else
+    ima_value=$(ima_cmdline_value)
+    case "$ima_value" in
+        off* | log* | fix*) ima_mode=${ima_value:0:3} ;;
+        *) ima_mode=enforce ;;
+    esac
+    if [[ "$ima_mode" == enforce ]]; then
+        info "IMA appraisal in enforce"
     else
-        info "enabling fs-verity on $AGENT_BIN"
-        if ! fsverity enable "$AGENT_BIN"; then
-            warn "fsverity enable failed; filesystem may lack the verity feature"
-            warn "agent will refuse to start without --insecure-allow-mutable-rootfs"
+        warn "kernel cmdline sets ima_appraise=$ima_value; tokens will say"
+        warn "KERNEL_APPRAISAL is clear. $ima_mode does not block on"
+        warn "integrity failures"
+    fi
+fi
+
+# the agent's test: an appraise rule whose first func= is BPRM_CHECK, or none
+appraises_exec() {
+    awk '$1 == "appraise" {
+        f = ""
+        for (i = 2; i <= NF; i++)
+            if ($i ~ /^func=/) { f = substr($i, 6); break }
+        if (f == "" || f == "BPRM_CHECK") found = 1
+    } END { exit !found }'
+}
+
+if [[ "$ima_mode" != none && -f "$IMA_POLICY_SRC" ]]; then
+    if ! ima_rules=$(cat "$IMA_POLICY_RUNTIME" 2>/dev/null); then
+        warn "$IMA_POLICY_RUNTIME cannot be read; not loading"
+        warn "$IMA_POLICY_SRC over rules that may already be there"
+    elif appraises_exec <<<"$ima_rules"; then
+        info "IMA policy already appraises exec"
+    elif [[ "$ima_mode" == enforce ]]; then
+        warn "not loading $IMA_POLICY_SRC: in enforce its rules refuse, until"
+        warn "reboot, every exec and executable mmap of a file without an IMA"
+        warn "signature outside the pseudo filesystems and tmpfs it exempts"
+    else
+        info "loading IMA appraisal policy from $IMA_POLICY_SRC"
+        if ! cat "$IMA_POLICY_SRC" >"$IMA_POLICY_RUNTIME" 2>/dev/null; then
+            warn "writing to $IMA_POLICY_RUNTIME failed; kernel may need"
+            warn "ima_policy=appraise_tcb on cmdline or a custom policy"
         fi
     fi
-else
-    warn "fsverity utility not installed; install fsverity-utils and re-run"
 fi
 
-# 6. IMA appraisal mode. The kernel-floor check inside the agent parses
-#    /proc/cmdline and requires ima_appraise=enforce|fix; log and the
-#    default off do not block on integrity failures. The cmdline only
-#    sets the appraisal mode -- a loaded policy with appraise rules is
-#    still required for anything to actually be checked.
-#    Suggest fix, not enforce, on a dev host:
-#    developer baseline policy loaded below appraises every exec, and
-#    under enforce a rootfs without IMA signatures blocks every execution.
-#    fix satisfies the agent's kernel floor and writes the missing xattrs
-#    as files are matched; production routes to enforce are the operator's
-#    call (see Documentation/operator/production-bringup/index.rst, "IMA appraisal policy")
-if grep -qE 'ima_appraise=(enforce|fix)' /proc/cmdline 2>/dev/null; then
-    info "IMA appraisal already in an enforcing mode"
-else
-    warn "kernel cmdline lacks ima_appraise=enforce|fix; the agent will"
-    warn "refuse to start. For a dev host run:"
-    warn "  sudo grubby --update-kernel=ALL --args='ima_appraise=fix'"
-    warn "  sudo reboot"
-    warn "(enforce on a rootfs without IMA signatures blocks every exec;"
-    warn "see Documentation/operator/production-bringup/index.rst before using it)"
-fi
-
-if [[ -f "$IMA_POLICY_SRC" ]] &&
-    ! grep -q "appraise" "$IMA_POLICY_RUNTIME" 2>/dev/null; then
-    info "loading IMA appraisal policy from $IMA_POLICY_SRC"
-    if ! cat "$IMA_POLICY_SRC" >"$IMA_POLICY_RUNTIME" 2>/dev/null; then
-        warn "writing to $IMA_POLICY_RUNTIME failed; kernel may need"
-        warn "ima_policy=appraise_tcb on cmdline or a custom policy"
-    fi
-fi
-
-# 7. Wipe stale agent state, on request. The clock-state snapshot under
-#    $STATE_DIR is the agent's witness for PCR14 history; mismatched
-#    snapshots after a partial install force tpm_extend_boot_commitment
-#    to refuse with EBADMSG, and clearing them plus the persistent AIK
-#    is how a host gets back to a known baseline. It is also how a host
-#    loses the identity it attests with, so the caller asks for it.
 state_files() {
     [[ -d "$STATE_DIR" ]] || return 0
     find "$STATE_DIR" -mindepth 1 -maxdepth 1 \
-        \( -name 'aik*' -o -name 'clock*' -o -name 'boot_commit*' \
-        -o -name 'snapshot*' \) 2>/dev/null || true
+         \( -name 'aik*' -o -name 'clock*' -o -name 'boot_commit*' \
+         -o -name 'snapshot*' \) 2>/dev/null || true
 }
 
-# Active unit, or a live pid in the daemon's pid file:
-# a refused stop leaves the unit inactive with the daemon still running.
+# Active unit, or a live pid in the daemon's pid file: after a refused
+# stop the unit is not active and the daemon still runs.
+# lota-attest.service runs an agent of its own on the same AIK and writes
+# no pid file.
 agent_is_running() {
     local pid=""
+    local unit
 
-    if command -v systemctl >/dev/null 2>&1 &&
-        systemctl is-active --quiet lota-agent.service; then
-        AGENT_HELD_BY="lota-agent.service is active"
-        return 0
+    if command -v systemctl >/dev/null 2>&1; then
+        for unit in lota-agent.service lota-attest.service; do
+            if systemctl is-active --quiet "$unit"; then
+                AGENT_HELD_BY="$unit is active"
+                return 0
+            fi
+        done
     fi
     if [[ -r "$PID_FILE" ]]; then
         read -r pid <"$PID_FILE" || true
@@ -270,7 +303,8 @@ else
         warn "$AGENT_HELD_BY."
         warn "--reset destroys the attestation key it is using."
         warn "Stop it first:"
-        warn "  systemctl stop lota-agent.service lota-agent.socket"
+        warn "  systemctl stop lota-agent.service lota-agent.socket \\"
+        warn "      lota-attest.service"
         fail "refusing to reset the state of a running agent"
     fi
     info "clearing agent state under $STATE_DIR"
@@ -278,29 +312,34 @@ else
         rm -f "$stale_file"
     done
 
-    if [[ -z "$AIK_HANDLE" || -z "$SEAL_HANDLE" ]]; then
-        fail "could not read the persistent handles from $TPM_HEADER"
-    fi
+    dump=$("$AGENT_BIN" --config "$LOTA_CONF" --dump-config) ||
+        fail "the agent cannot read $LOTA_CONF"
+    AIK_HANDLE=$(sed -n 's/^aik_handle = \(0x[0-9A-Fa-f]\+\)$/\1/p' \
+        <<<"$dump")
+    [[ -n "$AIK_HANDLE" ]] ||
+        fail "no aik_handle in the agent's view of $LOTA_CONF"
 
     if command -v tpm2_evictcontrol >/dev/null 2>&1; then
-        for handle in "$AIK_HANDLE" "$SEAL_HANDLE"; do
-            if tpm2_evictcontrol -C o -c "$handle" 2>/dev/null; then
-                info "evicted persistent object at $handle"
-            fi
-        done
+        if tpm2_evictcontrol -C o -c "$AIK_HANDLE" 2>/dev/null; then
+            info "evicted the AIK at $AIK_HANDLE"
+        fi
         if [[ -n "$PROFILE_RANGE" ]]; then
             info "leaving the per-profile AIKs at $PROFILE_RANGE in"
             info "  place; a publisher's key goes when its profile does"
         fi
     else
-        warn "tpm2-tools not installed; persistent handles cannot be evicted"
+        warn "tpm2-tools not installed; the AIK cannot be evicted"
         warn "install tpm2-tools and re-run if PCR14 errors persist"
+    fi
+
+    if seal_out=$("$AGENT_BIN" --config "$LOTA_CONF" \
+        --seal-evict-primary 2>&1); then
+        info "evicted the seal primary"
+    else
+        info "seal primary not evicted: $seal_out"
     fi
 fi
 
-# 8. Cold reboot. PCR14 resetCount only advances on hardware reset, so the
-#    agent's first run after this script must follow a reboot for the
-#    boot-commitment baseline to bind to the freshly-signed binary.
 info ""
 info "Bring-up complete. Next steps:"
 info "  1. Reboot the host (cold boot if possible) so PCR14 resetCount"
@@ -309,9 +348,9 @@ info "  2. After reboot:"
 info "       sudo systemctl daemon-reload"
 info "       sudo systemctl start lota-agent.socket lota-agent.service"
 info "       sudo systemctl status lota-agent.service"
-info "  3. Confirm 'Active: active (running)' and 'BPF programs attached: 11'"
-info "     in 'journalctl -u lota-agent --no-pager | tail -20'."
+info "  3. Confirm 'Active: active (running)'; the agent reports ready only"
+info "     with its BPF programs attached."
 info ""
 info "If systemctl start still fails after reboot, inspect the journal for"
 info "the first ERR-level line; the bring-up gates report which check is"
-info "still unsatisfied. Documentation/operator/production-bringup/index.rst has the full reference."
+info "still unsatisfied. Documentation/admin-guide/bringup/index.rst has the full reference."

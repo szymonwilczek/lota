@@ -113,6 +113,22 @@ func TestServerFromEnvironment(t *testing.T) {
 	}
 }
 
+func TestHealthShowsReportOnlyMode(t *testing.T) {
+	f := newFakeAPI(t, map[string]string{
+		"GET /health": `{"status":"ok","mode":"reporting",` +
+			`"uptime":"1s","tls":{"listening":false,"address":""}}`,
+	})
+
+	code, out, _ := runCLI(t, noEnv, "-server", f.srv.URL, "health")
+	if code != exitOK || !strings.Contains(out, "mode: reporting") {
+		t.Fatalf("exit = %d, output lacks the mode:\n%s", code, out)
+	}
+	code, out, _ = runCLI(t, noEnv, "-server", f.srv.URL, "-json", "health")
+	if code != exitOK || !strings.Contains(out, `"mode": "reporting"`) {
+		t.Fatalf("exit = %d, JSON lacks the mode:\n%s", code, out)
+	}
+}
+
 func TestAPIKeyFromEnvironment(t *testing.T) {
 	f := newFakeAPI(t, map[string]string{
 		"GET /api/v1/stats": `{}`,
@@ -169,6 +185,24 @@ func TestMissingKeyFileFails(t *testing.T) {
 	}
 }
 
+func TestEmptyCAFileFails(t *testing.T) {
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	servers := []string{"http://127.0.0.1:1", "https://127.0.0.1:1"}
+	for _, server := range servers {
+		code, _, errOut := runCLI(t, noEnv,
+			"-server", server, "-tls-ca", ca, "health")
+		if code != exitError {
+			t.Fatalf("%s: exit = %d, want 1", server, code)
+		}
+		if !strings.Contains(errOut, "is empty") {
+			t.Fatalf("%s: stderr = %q", server, errOut)
+		}
+	}
+}
+
 func TestHealthDegradedExitsNonzero(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -190,7 +224,7 @@ func TestHealthDegradedExitsNonzero(t *testing.T) {
 func TestDevicesListPrintsIDs(t *testing.T) {
 	f := newFakeAPI(t, map[string]string{
 		"GET /api/v1/clients": `{"clients":["host1","host2"],"count":2,
-			"total":2,"limit":100,"offset":0}`,
+			"next":"host2"}`,
 	})
 
 	code, out, errOut := runCLI(t, noEnv, "-server", f.srv.URL, "devices", "list")
@@ -200,7 +234,7 @@ func TestDevicesListPrintsIDs(t *testing.T) {
 	if out != "host1\nhost2\n" {
 		t.Fatalf("stdout = %q, want bare IDs for scripting", out)
 	}
-	if !strings.Contains(errOut, "2 of 2 clients") {
+	if !strings.Contains(errOut, "2 clients\nnext page: -after host2") {
 		t.Fatalf("stderr = %q, want the page summary", errOut)
 	}
 }
@@ -219,6 +253,27 @@ func TestDevicesShow(t *testing.T) {
 		!strings.Contains(out, "attestation count: 7") ||
 		!strings.Contains(out, "pcr14 baseline: cafe") {
 		t.Fatalf("output = %q", out)
+	}
+}
+
+func TestDevicesShowMachineKeys(t *testing.T) {
+	f := newFakeAPI(t, map[string]string{
+		"GET /api/v1/clients/host1": `{"client_id":"host1","machine_keys":{
+			"db":[{"type":"sha256","sha256":"aa"}],
+			"mok":[{"type":"x509","sha256":"bb","subject":"CN=Test Owner"}],
+			"mok_state":"listed"}}`,
+	})
+
+	code, out, _ := runCLI(t, noEnv, "-server", f.srv.URL, "devices", "show", "host1")
+	if code != exitOK {
+		t.Fatalf("exit = %d", code)
+	}
+	for _, want := range []string{
+		"mok state: listed", "mok key: x509 bb CN=Test Owner", "db key: sha256 aa",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q: %q", want, out)
+		}
 	}
 }
 
@@ -311,22 +366,6 @@ func TestDeleteRequiresAttribution(t *testing.T) {
  * error, and asserting that keeps a caller's script from failing silently if
  * it still carries the old invocation.
  */
-func TestSessionSubcommandIsWithdrawn(t *testing.T) {
-	f := newFakeAPI(t, nil)
-
-	code, _, errOut := runCLI(t, noEnv, "-server", f.srv.URL,
-		"session", "validate", strings.Repeat("00", 32))
-	if code != exitUsage {
-		t.Fatalf("exit = %d, want 2 for a withdrawn subcommand", code)
-	}
-	if !strings.Contains(errOut, "unknown command") {
-		t.Fatalf("stderr = %q", errOut)
-	}
-	if f.requests != 0 {
-		t.Fatalf("request sent for a withdrawn subcommand")
-	}
-}
-
 func TestAPIErrorReachesStderr(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)

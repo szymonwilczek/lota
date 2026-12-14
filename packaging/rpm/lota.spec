@@ -11,10 +11,16 @@
 # Version and the newest %changelog entry are filled in by `make srpm` from the
 # top-level VERSION file (0.9.0-rc1 -> 0.9.0~rc1), so a version bump touches
 # VERSION alone; build through `make srpm`, not rpmbuild on this file.
+#
+# lota_signed_object is 1 when `make srpm` was given the signed enforcement
+# object of a release (SIGNED_OBJECT_DIR); the build then ships it in place
+# of signing its own. COPR has no key to sign with.
+@SIGNED_OBJECT@
 
-# Ship the built files byte for byte: the agent binary's fs-verity hash is
-# pinned and the BPF object is signed. Debuginfo extraction and the three strip
-# BRPs each rewrite ELF files, so all four are off; %check verifies both.
+# Ship the built files byte for byte: the agent folds the SHA-256 of its
+# binary into PCR 14 and the verifier pins it, and the BPF object is signed.
+# Debuginfo extraction and the three strip BRPs each rewrite ELF files,
+# so all four are off; %check verifies both.
 %global debug_package %{nil}
 %global __brp_strip %{nil}
 %global __brp_strip_comment_note %{nil}
@@ -30,6 +36,11 @@ Summary:        Measured-boot TPM attestation with BPF LSM runtime integrity
 License:        MIT AND GPL-2.0-only
 URL:            https://github.com/szymonwilczek/lota
 Source0:        %{name}-%{version}.tar.gz
+%if %{lota_signed_object}
+Source1:        lota_lsm.bpf.o
+Source2:        lota_lsm.bpf.o.sig
+Source3:        enforcement.pub
+%endif
 
 BuildRequires:  gcc
 BuildRequires:  clang
@@ -45,11 +56,13 @@ BuildRequires:  libseccomp-devel
 BuildRequires:  systemd-devel
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  dbus-devel
-BuildRequires:  SDL2-devel
-BuildRequires:  libcurl-devel
 BuildRequires:  elfutils-libelf-devel
-BuildRequires:  zlib-devel
 BuildRequires:  selinux-policy-devel
+BuildRequires:  libatomic
+%ifarch x86_64
+BuildRequires:  glibc-devel(x86-32)
+BuildRequires:  libatomic(x86-32)
+%endif
 
 %description
 LOTA is a measured-boot remote-attestation framework with a BPF LSM
@@ -60,13 +73,16 @@ verifier and attestation CA services and the integrator SDK.
 Summary:        LOTA host attestation agent
 License:        MIT AND GPL-2.0-only
 Requires:       dracut
+# Steam helpers load liblota_wine_hook.so from -sdk
+Requires:       %{name}-sdk%{?_isa} = %{version}-%{release}
 %{?systemd_requires}
 
 %description agent
 Measured-boot TPM attestation client with a BPF LSM runtime-integrity
-enforcer. Fails closed until host bring-up (lota-install) signs the BPF
-object, installs the 90lota initramfs module and arms the PCR14 commitment.
-The BPF object ships unsigned: each adopter signs it with their own key.
+enforcer. The post-install hook runs the host-local half of bring-up; the
+90lota initramfs module and the kernel integrity floor wait for
+`lota-install`, since they change how the machine boots. Fails closed until
+both halves are done.
 
 %package verifier
 Summary:        LOTA remote attestation verifier
@@ -95,15 +111,15 @@ Versioned shared libraries for the gaming, anti-cheat and server SDKs and the
 Proton/Steam hook. Install lota-sdk-devel to build against them.
 
 %package sdk-devel
-Summary:        LOTA SDK headers and shared libraries
+Summary:        LOTA SDK development files
 License:        MIT
 Requires:       %{name}-sdk%{?_isa} = %{version}-%{release}
 Requires:       pkgconfig(libcrypto)
 
 %description sdk-devel
-Headers and shared libraries for the gaming, anti-cheat and server SDKs,
-with the Proton/Steam integration helpers. MIT, so a studio or vendor can
-build a proprietary product on top.
+Headers, the .so linker aliases and the pkg-config files for building
+against the gaming, anti-cheat and server SDKs and the Wine hook.
+Requires lota-sdk.
 
 %prep
 %autosetup -n %{name}-%{version}
@@ -111,6 +127,7 @@ build a proprietary product on top.
 %build
 # Whoever builds the package signs the enforcement object; the agent will not
 # load it unsigned. Refuse before compiling, as `make packages` does.
+%if ! %{lota_signed_object}
 if [ -z "%{?lota_signing_key}" ]; then
 	cat >&2 <<'LOTA_EOF'
 The enforcement object must be signed by whoever builds this package.
@@ -124,6 +141,7 @@ The public half is read from the same path with a .pub suffix, which is where
 LOTA_EOF
 	exit 1
 fi
+%endif
 
 # go.work puts the build in workspace mode, where modules resolve read-only
 # from the proxy; COPR project must have external network enabled.
@@ -133,7 +151,13 @@ fi
 # so the agent RPM ships it.
 %make_build selinux-pp
 # the .sig and enforcement.pub %files claims
+%if %{lota_signed_object}
+cp %{SOURCE1} build/lota_lsm.bpf.o
+cp %{SOURCE2} build/lota_lsm.bpf.o.sig
+cp %{SOURCE3} build/lota-enforcement.pub
+%else
 %make_build sign-bpf SIGNING_KEY=%{lota_signing_key} %{?lota_signing_pubkey:SIGNING_PUBKEY=%{lota_signing_pubkey}}
+%endif
 
 %install
 # also installs lota.pp and lota.if under %{_datadir}/lota/selinux
@@ -141,7 +165,7 @@ fi
 
 %check
 # rpm's strip BRPs rewrite ELF files after %install. The packaged object must
-# still match its signature and the agent binary its pinned fs-verity hash.
+# still match its signature and the agent binary its pinned SHA-256.
 build/lota-agent --verify-policy \
 	%{buildroot}%{_prefix}/lib/lota/lota_lsm.bpf.o \
 	--policy-pubkey %{buildroot}%{_prefix}/lib/lota/enforcement.pub
@@ -162,6 +186,14 @@ fi
 systemd-sysusers %{_sysusersdir}/lota-agent.conf >/dev/null 2>&1 || :
 systemctl daemon-reload >/dev/null 2>&1 || :
 
+# A loaded module is the store's copy: replacing the file does not touch it,
+# and the new agent would run under the old policy.
+if command -v semodule >/dev/null 2>&1 &&
+	semodule -l 2>/dev/null | grep -qx lota; then
+	semodule -i %{_datadir}/lota/selinux/lota.pp ||
+		echo "lota-agent: could not reload the SELinux module; run: semodule -i %{_datadir}/lota/selinux/lota.pp"
+fi
+
 # Relabel on every transaction, not only the first: restorecon is a no-op
 # until lota-install loads the module, and new files inherit the directory's
 # type.
@@ -170,9 +202,35 @@ if [ -d %{_sysconfdir}/lota ]; then
 fi
 cat <<'EOF'
 lota-agent installed. The agent fails closed until host bring-up completes.
-Run `lota-install` to sign the BPF object, install the 90lota initramfs
-module and arm the PCR14 boot commitment. The agent is not started here.
+
+The BPF enforcement object ships signed, next to its signature and the public
+key it verifies against (/usr/lib/lota/enforcement.pub). All three are
+replaced together by an upgrade, so enforcement still arms after one.
+
+A fleet that signs enforcement with its own key re-signs the object and puts
+its key at /etc/lota/policy.pub, which no package owns and no upgrade
+touches; the agent prefers it whenever it is there. lota-install verifies the
+signature and never signs on this host.
 EOF
+
+# The stage engine decides what a package may do; the boot path waits for
+# a person. The package is installed either way.
+if [ -x %{_bindir}/lota-install ]; then
+	echo
+	%{_bindir}/lota-install --unattended || :
+fi
+
+if [ "$1" -gt 1 ]; then
+	cat <<'EOF'
+
+This was an upgrade. PCR 14 commits to the agent binary that booted, and it
+cannot be re-extended without a hardware reset, so the new build takes effect
+on the next cold boot. Until then the running agent keeps attesting as the
+build that is still loaded. Add the new hash to the verifier's agent_hashes
+before the fleet reboots; a verifier that lists it re-pins each device on its
+own.
+EOF
+fi
 
 %preun agent
 %systemd_preun lota-agent.service lota-agent.socket lota-attest.service
@@ -184,6 +242,9 @@ EOF
 %license LICENSE LICENSE.GPL-2.0-only
 %{_bindir}/lota-agent
 %{_bindir}/lota-install
+%{_bindir}/lota-protect
+%{_bindir}/lota-proton-hook
+%{_bindir}/lota-steam-setup
 %dir %{_prefix}/lib/lota
 %{_prefix}/lib/lota/lota-pcr14-lock
 %{_prefix}/lib/lota/lota_lsm.bpf.o
@@ -198,6 +259,8 @@ EOF
 %{_unitdir}/lota-attest.service
 %{_prefix}/lib/udev/rules.d/99-lota-tpm.rules
 %config(noreplace) %{_sysconfdir}/dbus-1/system.d/org.lota.Agent1.conf
+# every lota.conf writer expects it; lota.conf itself is the host's, unowned
+%dir %{_sysconfdir}/lota
 %dir %{_datadir}/lota
 %{_datadir}/lota/VERSION
 %dir %{_datadir}/lota/ima
@@ -207,7 +270,7 @@ EOF
 %{_datadir}/lota/selinux/lota.if
 %dir %{_datadir}/lota/systemd
 %{_datadir}/lota/systemd/10-xdg-runtime.conf.example
-# agent state; the files inside are machine identity, unowned, kept on removal
+# agent state; the files inside are unowned, kept on removal
 %dir %attr(0700,root,root) %{_sharedstatedir}/lota
 %dir %attr(0700,root,root) %{_sharedstatedir}/lota/profiles
 
@@ -215,7 +278,6 @@ EOF
 %license LICENSE
 %{_bindir}/lota-verifier
 %dir %attr(0700,root,root) %{_sharedstatedir}/lota
-%dir %attr(0700,root,root) %{_sharedstatedir}/lota/aiks
 
 %files attest-ca
 %license LICENSE
@@ -227,11 +289,13 @@ EOF
 %{_libdir}/liblotaserver.so.*
 %{_libdir}/liblota_wine_hook.so.*
 %{_libdir}/liblota_anticheat.so.*
+# the hook's 32-bit half
+%ifarch x86_64
+/usr/lib/liblota_wine_hook.so.*
+%endif
 
 %files sdk-devel
 %license LICENSE
-%{_bindir}/lota-proton-hook
-%{_bindir}/lota-steam-setup
 %dir %{_includedir}/lota
 %{_includedir}/lota/lota_gaming.h
 %{_includedir}/lota/lota_wine_hook.h
@@ -241,7 +305,6 @@ EOF
 %{_includedir}/lota/lota_snapshot.h
 %{_libdir}/liblotagaming.so
 %{_libdir}/liblotaserver.so
-%{_libdir}/liblota_wine_hook.so
 %{_libdir}/liblota_anticheat.so
 %{_libdir}/pkgconfig/lota-gaming.pc
 %{_libdir}/pkgconfig/lota-server.pc

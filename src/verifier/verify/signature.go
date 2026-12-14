@@ -1,71 +1,27 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Szymon Wilczek
 // LOTA Verifier - Signature verification module
-//
-// The signature verifier validates the TPM quote (TPMS_ATTEST +
-// signature) against an AIK public key. It is intentionally
-// decoupled from the AIK trust model so the same verifier handles
-// every supported source for the public key:
-//   - Certificate-backed AIK chain via CertificateStore.
-//     Production deployments take this path unconditionally
-//     (VerifyReport requires the AIK certificate in every report):
-//     the AIK and EK certificates have already been chain-verified
-//     against the configured trust roots and the hardware ID has been
-//     bound to the EK modulus before the signature is checked.
-//   - Key pinned in MemoryStore / FileStore, which carry no trust anchors.
-//     Those stores serve tests and out-of-band provisioning;
-//     they are not a way to attest without a certificate, because VerifyReport
-//     rejects report that carries none.
-//   - Optional future Privacy CA / DAA flow. The interface stays
-//     intentionally minimal so a new strategy can be plugged in
-//     without touching the quote-verification fast path.
 
 package verify
 
 import (
 	"crypto"
 	"crypto/rsa"
-	"crypto/sha256"
 	"crypto/x509"
-	"encoding/hex"
 	"errors"
 	"fmt"
 
 	"github.com/szymonwilczek/lota/verifier/types"
 )
 
-// handles TPM quote signature verification
-// interface allows swapping verification strategies
-type SignatureVerifier interface {
-	// verifies the TPM quote signature
-	// attestData: raw TPMS_ATTEST from TPM
-	// signature: signature over attestData
-	// aikPubKey: AIK public key; provided by the caller after it
-	//   has been resolved through the active trust model:
-	//   the AIK certificate chain, or key pinned in one of
-	//   the anchorless stores used by tests and provisioning.
-	VerifyQuoteSignature(attestData, signature []byte, aikPubKey *rsa.PublicKey) error
-
-	// returns verifier name for logging
-	Name() string
-}
-
-// implements RSASSA-PKCS1-v1_5 verification
+// RSASSAVerifier verifies RSASSA-PKCS1-v1_5 quote signatures.
 type RSASSAVerifier struct{}
 
 func NewRSASSAVerifier() *RSASSAVerifier {
 	return &RSASSAVerifier{}
 }
 
-func (v *RSASSAVerifier) Name() string {
-	return "RSASSA-PKCS1-v1_5"
-}
-
-func (v *RSASSAVerifier) VerifyQuoteSignature(attestData, signature []byte, aikPubKey *rsa.PublicKey) error {
-	return v.VerifyQuoteSignatureWithHash(attestData, signature, aikPubKey, crypto.SHA256)
-}
-
-func (v *RSASSAVerifier) VerifyQuoteSignatureWithHash(attestData, signature []byte, aikPubKey *rsa.PublicKey, hashAlg crypto.Hash) error {
+func (v *RSASSAVerifier) VerifyQuoteSignature(attestData, signature []byte, aikPubKey *rsa.PublicKey, hashAlg crypto.Hash) error {
 	if aikPubKey == nil {
 		return errors.New("AIK public key is nil")
 	}
@@ -87,22 +43,15 @@ func (v *RSASSAVerifier) VerifyQuoteSignatureWithHash(attestData, signature []by
 	return nil
 }
 
-// implements RSASSA-PSS verification
+// RSAPSSVerifier verifies RSASSA-PSS quote signatures whose salt is as long
+// as the hash.
 type RSAPSSVerifier struct{}
 
 func NewRSAPSSVerifier() *RSAPSSVerifier {
 	return &RSAPSSVerifier{}
 }
 
-func (v *RSAPSSVerifier) Name() string {
-	return "RSASSA-PSS"
-}
-
-func (v *RSAPSSVerifier) VerifyQuoteSignature(attestData, signature []byte, aikPubKey *rsa.PublicKey) error {
-	return v.VerifyQuoteSignatureWithHash(attestData, signature, aikPubKey, crypto.SHA256)
-}
-
-func (v *RSAPSSVerifier) VerifyQuoteSignatureWithHash(attestData, signature []byte, aikPubKey *rsa.PublicKey, hashAlg crypto.Hash) error {
+func (v *RSAPSSVerifier) VerifyQuoteSignature(attestData, signature []byte, aikPubKey *rsa.PublicKey, hashAlg crypto.Hash) error {
 	if aikPubKey == nil {
 		return errors.New("AIK public key is nil")
 	}
@@ -129,12 +78,9 @@ func (v *RSAPSSVerifier) VerifyQuoteSignatureWithHash(attestData, signature []by
 	return nil
 }
 
-// verifies the TPM quote signature in the report
-//
-// Verification flow:
-// - Extract signature and attest_data from report
-// - Hash attest_data with SHA-256
-// - Verify signature over hash using AIK public key
+// VerifyReportSignature verifies the quote signature over the report's
+// TPMS_ATTEST with aikPubKey, an RSA key of at least 2048 bits, by the
+// report's scheme (RSASSA or RSA-PSS) and hash (SHA-256, SHA-384 or SHA-512).
 func VerifyReportSignature(report *types.AttestationReport, aikPubKey *rsa.PublicKey) error {
 	if report.TPM.QuoteSigSize == 0 {
 		return errors.New("no signature in report")
@@ -160,10 +106,9 @@ func VerifyReportSignature(report *types.AttestationReport, aikPubKey *rsa.Publi
 		return fmt.Errorf("RSA key too small: %d bits, minimum 2048", aikPubKey.N.BitLen())
 	}
 
-	// extract actual data
 	attestData := report.TPM.AttestData[:report.TPM.AttestSize]
 	signature := report.TPM.QuoteSignature[:report.TPM.QuoteSigSize]
-	hashAlg, hashSource, err := selectQuoteHashAlgorithm(report)
+	hashAlg, err := selectQuoteHashAlgorithm(report)
 	if err != nil {
 		return err
 	}
@@ -173,14 +118,14 @@ func VerifyReportSignature(report *types.AttestationReport, aikPubKey *rsa.Publi
 		return errors.New("TPM quote signature scheme missing (quote_sig_alg=0)")
 
 	case types.TPMAlgRSASSA:
-		if verr := NewRSASSAVerifier().VerifyQuoteSignatureWithHash(attestData, signature, aikPubKey, hashAlg); verr != nil {
-			return fmt.Errorf("TPM quote signature invalid (sig_alg=RSASSA hash=%s source=%s): %v", hashName(hashAlg), hashSource, verr)
+		if verr := NewRSASSAVerifier().VerifyQuoteSignature(attestData, signature, aikPubKey, hashAlg); verr != nil {
+			return fmt.Errorf("TPM quote signature invalid (sig_alg=RSASSA hash=%s): %v", hashName(hashAlg), verr)
 		}
 		return nil
 
 	case types.TPMAlgRSAPSS:
-		if verr := NewRSAPSSVerifier().VerifyQuoteSignatureWithHash(attestData, signature, aikPubKey, hashAlg); verr != nil {
-			return fmt.Errorf("TPM quote signature invalid (sig_alg=RSAPSS hash=%s source=%s): %v", hashName(hashAlg), hashSource, verr)
+		if verr := NewRSAPSSVerifier().VerifyQuoteSignature(attestData, signature, aikPubKey, hashAlg); verr != nil {
+			return fmt.Errorf("TPM quote signature invalid (sig_alg=RSAPSS hash=%s): %v", hashName(hashAlg), verr)
 		}
 		return nil
 	}
@@ -202,22 +147,22 @@ func tpmAlgToCryptoHash(tpmAlg uint16) (crypto.Hash, error) {
 	}
 }
 
-func selectQuoteHashAlgorithm(report *types.AttestationReport) (crypto.Hash, string, error) {
+func selectQuoteHashAlgorithm(report *types.AttestationReport) (crypto.Hash, error) {
 	if report == nil {
-		return 0, "report.tpm.quote_sig_hash_alg", errors.New("report is nil")
+		return 0, errors.New("report is nil")
 	}
 	if report.TPM.QuoteSigHashAlg == 0 {
-		return 0, "report.tpm.quote_sig_hash_alg", errors.New("TPM quote signature hash algorithm missing")
+		return 0, errors.New("TPM quote signature hash algorithm missing")
 	}
 
 	h, mapErr := tpmAlgToCryptoHash(report.TPM.QuoteSigHashAlg)
 	if mapErr != nil {
-		return 0, "report.tpm.quote_sig_hash_alg", mapErr
+		return 0, mapErr
 	}
 	if !h.Available() {
-		return 0, "report.tpm.quote_sig_hash_alg", fmt.Errorf("hash algorithm unavailable: %s", hashName(h))
+		return 0, fmt.Errorf("hash algorithm unavailable: %s", hashName(h))
 	}
-	return h, "report.tpm.quote_sig_hash_alg", nil
+	return h, nil
 }
 
 func hashName(h crypto.Hash) string {
@@ -233,7 +178,7 @@ func hashName(h crypto.Hash) string {
 	}
 }
 
-// parses RSA public key from DER-encoded PKIX/SPKI format
+// ParseRSAPublicKey parses a DER PKIX RSA key of at least 2048 bits.
 func ParseRSAPublicKey(keyData []byte) (*rsa.PublicKey, error) {
 	pub, err := x509.ParsePKIXPublicKey(keyData)
 	if err != nil {
@@ -250,15 +195,4 @@ func ParseRSAPublicKey(keyData []byte) (*rsa.PublicKey, error) {
 	}
 
 	return rsaPub, nil
-}
-
-// returns SHA-256 fingerprint of AIK public key (PKIX/SPKI encoding)
-// used for tofu identification
-func AIKFingerprint(aikPubKey *rsa.PublicKey) string {
-	keyBytes, err := x509.MarshalPKIXPublicKey(aikPubKey)
-	if err != nil {
-		return ""
-	}
-	h := sha256.Sum256(keyBytes)
-	return hex.EncodeToString(h[:])
 }

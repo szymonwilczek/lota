@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -51,7 +52,7 @@ func TestSQLiteBaseline_FirstUse(t *testing.T) {
 		t.Errorf("AttestCount: got %d, want 1", baseline.AttestCount)
 	}
 
-	t.Log("✓ First use establishes baseline")
+	t.Log("First use establishes baseline")
 }
 
 func TestSQLiteBaseline_MatchingPCR(t *testing.T) {
@@ -78,7 +79,7 @@ func TestSQLiteBaseline_MatchingPCR(t *testing.T) {
 		t.Errorf("AttestCount: got %d, want 2", baseline.AttestCount)
 	}
 
-	t.Log("✓ Matching PCR14 is accepted and count incremented")
+	t.Log("Matching PCR14 is accepted and count incremented")
 }
 
 func TestSQLiteBaseline_Mismatch(t *testing.T) {
@@ -102,7 +103,7 @@ func TestSQLiteBaseline_Mismatch(t *testing.T) {
 		t.Fatalf("SECURITY FAILURE: PCR14 tampering not detected (got %d)", result)
 	}
 
-	t.Log("✓ PCR14 mismatch correctly detected")
+	t.Log("PCR14 mismatch correctly detected")
 }
 
 func TestSQLiteBaseline_GetBaseline(t *testing.T) {
@@ -117,14 +118,14 @@ func TestSQLiteBaseline_GetBaseline(t *testing.T) {
 	bs := NewSQLiteBaselineStore(db)
 
 	// non-existent
-	if bs.GetBaseline("nobody") != nil {
+	if baselineOf(t, bs, "nobody") != nil {
 		t.Error("Expected nil for non-existent client")
 	}
 
 	pcr14 := [types.HashSize]byte{0xDE, 0xAD}
 	bs.CheckAndUpdate("get-client", pcr14)
 
-	baseline := bs.GetBaseline("get-client")
+	baseline := baselineOf(t, bs, "get-client")
 	if baseline == nil {
 		t.Fatal("Expected non-nil baseline")
 	}
@@ -132,7 +133,43 @@ func TestSQLiteBaseline_GetBaseline(t *testing.T) {
 		t.Error("PCR14 mismatch")
 	}
 
-	t.Log("✓ Baseline retrieval works")
+	t.Log("Baseline retrieval works")
+}
+
+// A store that cannot answer is not a store without the client.
+func TestSQLiteBaseline_ClosedDBIsAnError(t *testing.T) {
+	db, err := store.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	bs := NewSQLiteBaselineStore(db)
+	bs.CheckAndUpdate("c", [types.HashSize]byte{0x11})
+
+	cfg := DefaultConfig()
+	cfg.BaselineStore = bs
+	v := NewVerifier(cfg, newCertVerifier(t))
+	db.Close()
+
+	if b, err := bs.GetBaseline("c"); err == nil {
+		t.Errorf("GetBaseline on a closed db: %+v, no error", b)
+	}
+	if b, err := bs.GetBootBaseline("c"); err == nil {
+		t.Errorf("GetBootBaseline on a closed db: %+v, no error", b)
+	}
+	if _, _, err := v.ClientInfo("c"); err == nil {
+		t.Error("ClientInfo on a closed db returned no error")
+	}
+	for name, op := range map[string]func(string) error{
+		"ForceReanchor":             v.ForceReanchor,
+		"DeleteClient":              v.DeleteClient,
+		"AcknowledgeReanchorReview": v.AcknowledgeReanchorReview,
+	} {
+		err := op("c")
+		if err == nil || errors.Is(err, ErrUnknownClient) {
+			t.Errorf("%s on a closed db: %v, want the store error",
+				name, err)
+		}
+	}
 }
 
 func TestSQLiteBaseline_ClearBaseline(t *testing.T) {
@@ -151,7 +188,7 @@ func TestSQLiteBaseline_ClearBaseline(t *testing.T) {
 
 	bs.ClearBaseline("clear-client")
 
-	if bs.GetBaseline("clear-client") != nil {
+	if baselineOf(t, bs, "clear-client") != nil {
 		t.Error("Baseline should be nil after clear")
 	}
 
@@ -161,7 +198,7 @@ func TestSQLiteBaseline_ClearBaseline(t *testing.T) {
 		t.Errorf("Expected TOFUFirstUse after clear, got %d", result)
 	}
 
-	t.Log("✓ Clear allows baseline re-establishment")
+	t.Log("Clear allows baseline re-establishment")
 }
 
 func TestSQLiteBaseline_ListClients(t *testing.T) {
@@ -185,7 +222,32 @@ func TestSQLiteBaseline_ListClients(t *testing.T) {
 		t.Errorf("Expected 3 clients, got %d", len(clients))
 	}
 
-	t.Log("✓ ListClients returns all baseline clients")
+	t.Log("ListClients returns all baseline clients")
+}
+
+func TestSQLiteBaseline_CursorPaging(t *testing.T) {
+	open := func() *SQLiteBaselineStore {
+		db, err := store.OpenDB(":memory:")
+		if err != nil {
+			t.Fatalf("OpenDB failed: %v", err)
+		}
+		t.Cleanup(func() { db.Close() })
+		return NewSQLiteBaselineStore(db)
+	}
+
+	checkCursorPaging(t, open(), 50)
+
+	shards := []BaselineStorer{open(), open(), open()}
+	checkCursorPaging(t, NewShardedBaselineStore(shards), 120)
+}
+
+func TestSQLiteAtomicAttestation_FirstUseKeepsTenant(t *testing.T) {
+	db, err := store.OpenDB(":memory:")
+	if err != nil {
+		t.Fatalf("OpenDB failed: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	checkRefusedFirstUseKeepsTenant(t, NewSQLiteBaselineStore(db))
 }
 
 func TestSQLiteBaseline_Stats(t *testing.T) {
@@ -213,7 +275,7 @@ func TestSQLiteBaseline_Stats(t *testing.T) {
 		t.Errorf("TotalClients: got %d, want 2", stats.TotalClients)
 	}
 
-	t.Log("✓ Baseline stats report correct counts")
+	t.Log("Baseline stats report correct counts")
 }
 
 func TestSQLiteBaseline_Persistence(t *testing.T) {
@@ -235,7 +297,7 @@ func TestSQLiteBaseline_Persistence(t *testing.T) {
 	// second instance (simulates restart)
 	bs2 := NewSQLiteBaselineStore(db)
 
-	baseline := bs2.GetBaseline("persist-client")
+	baseline := baselineOf(t, bs2, "persist-client")
 	if baseline == nil {
 		t.Fatal("Baseline lost after 'restart'!")
 	}
@@ -255,7 +317,7 @@ func TestSQLiteBaseline_Persistence(t *testing.T) {
 		t.Errorf("AttestCount: got %d, want 3", bl.AttestCount)
 	}
 
-	t.Log("✓ Baseline and counters persist across instances")
+	t.Log("Baseline and counters persist across instances")
 }
 
 // TestSQLiteBaseline_RefusesUnpinnedRow mirrors the in-memory case on the SQL store:
@@ -341,11 +403,13 @@ func TestSQLiteAtomicAttestation_ConcurrentSeed(t *testing.T) {
 	start := make(chan struct{})
 	go func() {
 		<-start
-		resCh <- result{out: bs.CheckAndUpdateAttestation(clientID, pcr14, agentHash, bootA)}
+		resCh <- result{out: bs.CheckAndUpdateAttestation(clientID,
+			DefaultTenant, pcr14, agentHash, bootA, false)}
 	}()
 	go func() {
 		<-start
-		resCh <- result{out: bs.CheckAndUpdateAttestation(clientID, pcr14, agentHash, bootB)}
+		resCh <- result{out: bs.CheckAndUpdateAttestation(clientID,
+			DefaultTenant, pcr14, agentHash, bootB, false)}
 	}()
 	close(start)
 
@@ -405,7 +469,8 @@ func TestSQLiteAtomicAttestation_RecoversFromBootMismatch(t *testing.T) {
 		rogue.PCR0[i] = 0xEE
 	}
 
-	first := bs.CheckAndUpdateAttestation(clientID, pcr14, agentHash, good)
+	first := bs.CheckAndUpdateAttestation(clientID, DefaultTenant, pcr14,
+		agentHash, good, false)
 	if first.AgentHashResult != TOFUFirstUse || first.BootResult != TOFUFirstUse {
 		t.Fatalf("seed: %+v", first)
 	}
@@ -413,12 +478,14 @@ func TestSQLiteAtomicAttestation_RecoversFromBootMismatch(t *testing.T) {
 		t.Fatalf("seed attest_count: got %d want 1", first.AgentHashBaseline.AttestCount)
 	}
 
-	bad := bs.CheckAndUpdateAttestation(clientID, pcr14, agentHash, rogue)
+	bad := bs.CheckAndUpdateAttestation(clientID, DefaultTenant, pcr14,
+		agentHash, rogue, false)
 	if bad.BootResult != TOFUMismatch {
 		t.Fatalf("rogue boot must mismatch: %+v", bad)
 	}
 
-	recovered := bs.CheckAndUpdateAttestation(clientID, pcr14, agentHash, good)
+	recovered := bs.CheckAndUpdateAttestation(clientID, DefaultTenant,
+		pcr14, agentHash, good, false)
 	if recovered.AgentHashResult != TOFUMatch || recovered.BootResult != TOFUMatch {
 		t.Fatalf("recovery: %+v", recovered)
 	}
@@ -453,7 +520,7 @@ func TestSQLiteNonce_RecordAndContains(t *testing.T) {
 		t.Error("Should contain recorded nonce")
 	}
 
-	t.Log("✓ Record and Contains work correctly")
+	t.Log("Record and Contains work correctly")
 }
 
 func TestSQLiteNonce_Count(t *testing.T) {
@@ -479,7 +546,7 @@ func TestSQLiteNonce_Count(t *testing.T) {
 		t.Errorf("Count: got %d, want 10", backend.Count())
 	}
 
-	t.Log("✓ Count tracks number of used nonces")
+	t.Log("Count tracks number of used nonces")
 }
 
 func TestSQLiteNonce_Cleanup(t *testing.T) {
@@ -524,7 +591,7 @@ func TestSQLiteNonce_Cleanup(t *testing.T) {
 		t.Error("Old nonce should be cleaned up")
 	}
 
-	t.Log("✓ Time-based cleanup works correctly")
+	t.Log("Time-based cleanup works correctly")
 }
 
 func TestSQLiteNonce_DuplicateRecord(t *testing.T) {
@@ -548,7 +615,7 @@ func TestSQLiteNonce_DuplicateRecord(t *testing.T) {
 		t.Errorf("Count should be 1 after duplicate: got %d", backend.Count())
 	}
 
-	t.Log("✓ Duplicate recording is idempotent")
+	t.Log("Duplicate recording is idempotent")
 }
 
 func TestSQLiteNonce_Persistence(t *testing.T) {
@@ -569,10 +636,10 @@ func TestSQLiteNonce_Persistence(t *testing.T) {
 	backend2 := NewSQLiteUsedNonceBackend(db)
 
 	if !usedNonce(t, backend2, "replay-attempt-nonce") {
-		t.Fatal("SECURITY FAILURE: Used nonce lost after restart — replay attack possible!")
+		t.Fatal("SECURITY FAILURE: Used nonce lost after restart - replay attack possible!")
 	}
 
-	t.Log("✓ SECURITY: Used nonces persist across instances (anti-replay)")
+	t.Log("SECURITY: Used nonces persist across instances (anti-replay)")
 }
 
 func TestSQLiteIntegration_FullFlow(t *testing.T) {
@@ -584,18 +651,15 @@ func TestSQLiteIntegration_FullFlow(t *testing.T) {
 	}
 	defer db.Close()
 
-	aikStore := newCertStore(t)
+	aikVerifier := newCertVerifier(t)
 	cfg := DefaultConfig()
 	cfg.RequireBootEnrollment = false
 	cfg.BaselineStore = NewSQLiteBaselineStore(db)
 	cfg.UsedNonceBackend = NewSQLiteUsedNonceBackend(db)
 
-	verifier := NewVerifier(cfg, aikStore)
+	verifier := NewVerifier(cfg, aikVerifier)
 	if err := verifier.AddPolicy(DefaultPolicy()); err != nil {
 		t.Fatalf("AddPolicy(DefaultPolicy): %v", err)
-	}
-	if err := verifier.SetActivePolicy("default"); err != nil {
-		t.Fatalf("SetActivePolicy(default): %v", err)
 	}
 
 	clientID := "sqlite-client"
@@ -608,7 +672,7 @@ func TestSQLiteIntegration_FullFlow(t *testing.T) {
 	}
 
 	reportData := createSQLiteTestReport(t, clientID, challenge.Nonce, pcr14)
-	result, err := verifier.VerifyReport(clientID, reportData)
+	result, err := verifier.VerifyReportFrom(clientID, "", reportData)
 	if err != nil {
 		t.Fatalf("VerifyReport failed: %v", err)
 	}
@@ -619,18 +683,21 @@ func TestSQLiteIntegration_FullFlow(t *testing.T) {
 	// second attestation (should match baseline)
 	challenge2, _ := verifier.GenerateChallenge(clientID)
 	report2 := createSQLiteTestReport(t, clientID, challenge2.Nonce, pcr14)
-	result2, err := verifier.VerifyReport(clientID, report2)
+	result2, err := verifier.VerifyReportFrom(clientID, "", report2)
 	if err != nil || result2.Result != types.VerifyOK {
 		t.Fatalf("Second attestation failed: %v (result=%d)", err, result2.Result)
 	}
 
 	// verify stats
-	stats := verifier.Stats()
+	stats, err := verifier.Stats(nil)
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
 	if stats.TotalAttestations != 2 {
 		t.Errorf("TotalAttestations: got %d, want 2", stats.TotalAttestations)
 	}
 
-	t.Log("✓ Full SQLite-backed attestation flow works")
+	t.Log("Full SQLite-backed attestation flow works")
 }
 
 func TestSQLiteIntegration_ReplayAfterRestart(t *testing.T) {
@@ -646,7 +713,7 @@ func TestSQLiteIntegration_ReplayAfterRestart(t *testing.T) {
 	pcr14 := sqliteFixturePCR14()
 
 	// first verifier instance
-	aikStore1 := newCertStore(t)
+	aikStore1 := newCertVerifier(t)
 	cfg1 := DefaultConfig()
 	cfg1.RequireBootEnrollment = false
 	cfg1.BaselineStore = NewSQLiteBaselineStore(db)
@@ -656,21 +723,18 @@ func TestSQLiteIntegration_ReplayAfterRestart(t *testing.T) {
 	if err := v1.AddPolicy(DefaultPolicy()); err != nil {
 		t.Fatalf("AddPolicy(DefaultPolicy): %v", err)
 	}
-	if err := v1.SetActivePolicy("default"); err != nil {
-		t.Fatalf("SetActivePolicy(default): %v", err)
-	}
 
 	// successful attestation
 	challenge, _ := v1.GenerateChallenge("restart-client")
 	report := createSQLiteTestReport(t, "restart-client", challenge.Nonce, pcr14)
-	result1, err := v1.VerifyReport("restart-client", report)
+	result1, err := v1.VerifyReportFrom("restart-client", "", report)
 	if err != nil || result1.Result != types.VerifyOK {
 		t.Fatalf("First attestation failed: %v", err)
 	}
-	t.Log("✓ First attestation succeeded")
+	t.Log("First attestation succeeded")
 
 	// new verifier with same DB
-	aikStore2 := newCertStore(t)
+	aikStore2 := newCertVerifier(t)
 	cfg2 := DefaultConfig()
 
 	cfg2.RequireBootEnrollment = false
@@ -681,12 +745,9 @@ func TestSQLiteIntegration_ReplayAfterRestart(t *testing.T) {
 	if err := v2.AddPolicy(DefaultPolicy()); err != nil {
 		t.Fatalf("AddPolicy(DefaultPolicy): %v", err)
 	}
-	if err := v2.SetActivePolicy("default"); err != nil {
-		t.Fatalf("SetActivePolicy(default): %v", err)
-	}
 
 	// same report - MUST fail
-	result2, err := v2.VerifyReport("restart-client", report)
+	result2, err := v2.VerifyReportFrom("restart-client", "", report)
 	if result2.Result != types.VerifyNonceFail {
 		t.Fatalf("SECURITY FAILURE: Replay attack succeeded after restart!\n"+
 			"  Expected: FAIL_NONCE (%d)\n"+
@@ -694,7 +755,7 @@ func TestSQLiteIntegration_ReplayAfterRestart(t *testing.T) {
 			types.VerifyNonceFail, result2.Result)
 	}
 
-	t.Logf("✓ SECURITY: Replay correctly blocked after restart: %v", err)
+	t.Logf("SECURITY: Replay correctly blocked after restart: %v", err)
 }
 
 func TestSQLiteIntegration_BaselineSurvivesRestart(t *testing.T) {
@@ -710,7 +771,7 @@ func TestSQLiteIntegration_BaselineSurvivesRestart(t *testing.T) {
 	tamperedPCR14 := [32]byte{0xFF, 0xFF}
 
 	// establish baseline
-	aikStore1 := newCertStore(t)
+	aikStore1 := newCertVerifier(t)
 	cfg1 := DefaultConfig()
 	cfg1.RequireBootEnrollment = false
 	cfg1.BaselineStore = NewSQLiteBaselineStore(db)
@@ -720,20 +781,17 @@ func TestSQLiteIntegration_BaselineSurvivesRestart(t *testing.T) {
 	if err := v1.AddPolicy(DefaultPolicy()); err != nil {
 		t.Fatalf("AddPolicy(DefaultPolicy): %v", err)
 	}
-	if err := v1.SetActivePolicy("default"); err != nil {
-		t.Fatalf("SetActivePolicy(default): %v", err)
-	}
 
 	ch1, _ := v1.GenerateChallenge("baseline-client")
 	rep1 := createSQLiteTestReport(t, "baseline-client", ch1.Nonce, originalPCR14)
-	r1, err := v1.VerifyReport("baseline-client", rep1)
+	r1, err := v1.VerifyReportFrom("baseline-client", "", rep1)
 	if err != nil || r1.Result != types.VerifyOK {
 		t.Fatalf("Baseline attestation failed: %v", err)
 	}
-	t.Log("✓ Baseline established")
+	t.Log("Baseline established")
 
 	// new verifier with same DB
-	aikStore2 := newCertStore(t)
+	aikStore2 := newCertVerifier(t)
 	cfg2 := DefaultConfig()
 
 	cfg2.RequireBootEnrollment = false
@@ -744,14 +802,11 @@ func TestSQLiteIntegration_BaselineSurvivesRestart(t *testing.T) {
 	if err := v2.AddPolicy(DefaultPolicy()); err != nil {
 		t.Fatalf("AddPolicy(DefaultPolicy): %v", err)
 	}
-	if err := v2.SetActivePolicy("default"); err != nil {
-		t.Fatalf("SetActivePolicy(default): %v", err)
-	}
 
 	// tampered PCR14 should be detected even after restart
 	ch2, _ := v2.GenerateChallenge("baseline-client")
 	rep2 := createSQLiteTestReport(t, "baseline-client", ch2.Nonce, tamperedPCR14)
-	r2, err := v2.VerifyReport("baseline-client", rep2)
+	r2, err := v2.VerifyReportFrom("baseline-client", "", rep2)
 
 	if r2.Result != types.VerifyIntegrityMismatch {
 		t.Fatalf("SECURITY FAILURE: PCR14 tampering not detected after restart!\n"+
@@ -760,7 +815,7 @@ func TestSQLiteIntegration_BaselineSurvivesRestart(t *testing.T) {
 			types.VerifyIntegrityMismatch, r2.Result)
 	}
 
-	t.Logf("✓ SECURITY: Baseline persists across restart, tampering detected: %v", err)
+	t.Logf("SECURITY: Baseline persists across restart, tampering detected: %v", err)
 }
 
 func TestSQLiteIntegration_ConcurrentAttestations(t *testing.T) {
@@ -778,18 +833,15 @@ func TestSQLiteIntegration_ConcurrentAttestations(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	aikStore := newCertStore(t)
+	aikVerifier := newCertVerifier(t)
 	cfg := DefaultConfig()
 	cfg.RequireBootEnrollment = false
 	cfg.BaselineStore = NewSQLiteBaselineStore(db)
 	cfg.UsedNonceBackend = NewSQLiteUsedNonceBackend(db)
 
-	verifier := NewVerifier(cfg, aikStore)
+	verifier := NewVerifier(cfg, aikVerifier)
 	if err := verifier.AddPolicy(DefaultPolicy()); err != nil {
 		t.Fatalf("AddPolicy(DefaultPolicy): %v", err)
-	}
-	if err := verifier.SetActivePolicy("default"); err != nil {
-		t.Fatalf("SetActivePolicy(default): %v", err)
 	}
 
 	numClients := 10
@@ -817,7 +869,7 @@ func TestSQLiteIntegration_ConcurrentAttestations(t *testing.T) {
 				}
 
 				rep := createSQLiteTestReportWithKey(nil, clientID, ch.Nonce, pcr14, clientKey)
-				result, err := verifier.VerifyReport(clientID, rep)
+				result, err := verifier.VerifyReportFrom(clientID, "", rep)
 				if err != nil || result.Result != types.VerifyOK {
 					errCh <- fmt.Errorf("client %d iter %d: verify: %v (result=%d)", n, j, err, result.Result)
 					return
@@ -833,13 +885,16 @@ func TestSQLiteIntegration_ConcurrentAttestations(t *testing.T) {
 		t.Errorf("Concurrent error: %v", err)
 	}
 
-	stats := verifier.Stats()
+	stats, err := verifier.Stats(nil)
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
 	expected := int64(numClients * 2)
 	if stats.TotalAttestations != expected {
 		t.Errorf("TotalAttestations: got %d, want %d", stats.TotalAttestations, expected)
 	}
 
-	t.Logf("✓ %d concurrent SQLite-backed attestations completed", expected)
+	t.Logf("%d concurrent SQLite-backed attestations completed", expected)
 }
 
 // shared key for SQLite integration tests
@@ -869,11 +924,10 @@ func createSQLiteTestReportWithKey(t testing.TB, clientID string, nonce [32]byte
 	if t != nil {
 		t.Helper()
 	}
-	hwID := sha256.Sum256([]byte(clientID))
 
-	// fixed struct plus the two variable-section length prefixes;
+	// fixed struct plus the event log length prefix;
 	// mandatory ESRT section is appended at the end
-	buf := make([]byte, types.FixedReportSize+8)
+	buf := make([]byte, types.FixedReportSize+4)
 	offset := 0
 
 	// Header
@@ -913,13 +967,13 @@ func createSQLiteTestReportWithKey(t testing.TB, clientID string, nonce [32]byte
 	// TPMS_ATTEST with binding nonce including security-relevant report fields
 	bindingReport := &types.AttestationReport{}
 	bindingReport.Header.Flags = productionFlags
-	copy(bindingReport.TPM.HardwareID[:], hwID[:])
 	bindingReport.System.IOMMU.Vendor = 0x8086
 	bindingReport.System.IOMMU.Flags = 0x07
 	bindingReport.System.IOMMU.UnitCount = 2
 	copy(bindingReport.System.IOMMU.CmdlineParam[:], []byte("intel_iommu=on"))
 	bindingNonce := ComputeAttestationBindingNonce(nonce, bindingReport)
-	attestData := createTPMSAttestWithNonce(bindingNonce[:], pcrDigest)
+	attestData := createTPMSAttestWithNonce(bindingNonce[:],
+		pcrDigest, productionPCRMask)
 	hash := sha256.Sum256(attestData)
 	signature, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, hash[:])
 	if err != nil {
@@ -956,18 +1010,6 @@ func createSQLiteTestReportWithKey(t testing.TB, clientID string, nonce [32]byte
 	copy(buf[offset:], nonce[:])
 	offset += types.NonceSize
 
-	// hardware_id (stable per-client identity)
-	copy(buf[offset:offset+types.HardwareIDSize], hwID[:])
-	offset += types.HardwareIDSize
-
-	// aik_generation
-	binary.LittleEndian.PutUint64(buf[offset:], 1)
-	offset += 8
-	// prev_aik_public (empty)
-	offset += types.MaxAIKPubSize
-	binary.LittleEndian.PutUint16(buf[offset:], 0)
-	offset += 2
-
 	// quote_sig_alg (was reserved)
 	binary.LittleEndian.PutUint16(buf[offset:], types.TPMAlgRSASSA)
 	offset += 2
@@ -988,20 +1030,6 @@ func createSQLiteTestReportWithKey(t testing.TB, clientID string, nonce [32]byte
 	copy(buf[offset:], "intel_iommu=on")
 	offset += types.CmdlineParamMax
 
-	// BPF summary
-	binary.LittleEndian.PutUint32(buf[offset:], 1)
-	offset += 4
-	binary.LittleEndian.PutUint32(buf[offset:], 1)
-	offset += 4
-	binary.LittleEndian.PutUint64(buf[offset:], uint64(time.Now().Unix()))
-	offset += 8
-	binary.LittleEndian.PutUint64(buf[offset:], uint64(time.Now().Unix()))
-	offset += 8
-
-	// bpf event_count = 0
-	binary.LittleEndian.PutUint32(buf[offset:], 0)
-	offset += 4
-
 	eventLog := uefiEventLog()
 	binary.LittleEndian.PutUint32(buf[offset:], uint32(len(eventLog)))
 	buf = append(buf, eventLog...)
@@ -1009,7 +1037,7 @@ func createSQLiteTestReportWithKey(t testing.TB, clientID string, nonce [32]byte
 	// mandatory trailing ESRT section
 	// all-zero means present == false,
 	// which is what a platform with no ESRT System Firmware entry reports
-	buf = append(buf, make([]byte, types.ESRTWireSize)...)
+	buf = append(buf, make([]byte, types.ESRTWireSize+types.MokListSizeLen)...)
 	binary.LittleEndian.PutUint32(buf[8:12], uint32(len(buf)))
 
 	return buf

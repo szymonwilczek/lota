@@ -22,27 +22,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "test.h"
 #include "../src/agent/steam_runtime.h"
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                        \
-	do {                                              \
-		tests_run++;                              \
-		printf("  [%d] %-55s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
 
 /* temp directory for test artifacts */
 static char tmpdir[64];
@@ -51,7 +32,7 @@ static void setup_tmpdir(void)
 {
 	snprintf(tmpdir, sizeof(tmpdir), "/tmp/lota_test_srt_XXXXXX");
 	if (!mkdtemp(tmpdir)) {
-		fprintf(stderr, "mkdtemp failed: %s\n", strerror(errno));
+		FAIL("mkdtemp failed: %s", strerror(errno));
 		exit(1);
 	}
 }
@@ -157,7 +138,6 @@ static void test_detect_clean_host(void)
 		FAIL("steam flag set");
 		return;
 	}
-	PASS();
 }
 
 static void test_detect_soldier_container(void)
@@ -195,7 +175,6 @@ static void test_detect_soldier_container(void)
 		FAIL("wrong app_id");
 		return;
 	}
-	PASS();
 }
 
 static void test_detect_sniper_via_base(void)
@@ -222,7 +201,6 @@ static void test_detect_sniper_via_base(void)
 		FAIL("no pv flag");
 		return;
 	}
-	PASS();
 }
 
 static void test_detect_medic_container(void)
@@ -245,7 +223,6 @@ static void test_detect_medic_container(void)
 		FAIL("wrong type");
 		return;
 	}
-	PASS();
 }
 
 static void test_detect_heavy_container(void)
@@ -268,7 +245,6 @@ static void test_detect_heavy_container(void)
 		FAIL("wrong type");
 		return;
 	}
-	PASS();
 }
 
 static void test_detect_unknown_container(void)
@@ -295,7 +271,6 @@ static void test_detect_unknown_container(void)
 		FAIL("no pv flag");
 		return;
 	}
-	PASS();
 }
 
 static void test_detect_xdg_runtime_dir(void)
@@ -326,7 +301,6 @@ static void test_detect_xdg_runtime_dir(void)
 		FAIL("no socket path");
 		return;
 	}
-	PASS();
 }
 
 static void test_detect_proton(void)
@@ -349,7 +323,6 @@ static void test_detect_proton(void)
 		FAIL("no proton flag");
 		return;
 	}
-	PASS();
 }
 
 static void test_detect_null_arg(void)
@@ -361,7 +334,6 @@ static void test_detect_null_arg(void)
 		FAIL("wrong return");
 		return;
 	}
-	PASS();
 }
 
 static void test_detect_instance_id(void)
@@ -386,7 +358,6 @@ static void test_detect_instance_id(void)
 		FAIL("wrong id");
 		return;
 	}
-	PASS();
 }
 
 static void test_detect_compat_data_path(void)
@@ -414,7 +385,6 @@ static void test_detect_compat_data_path(void)
 		FAIL("wrong compat path");
 		return;
 	}
-	PASS();
 }
 
 static void test_type_str_all(void)
@@ -452,7 +422,6 @@ static void test_type_str_all(void)
 		FAIL("unknown");
 		return;
 	}
-	PASS();
 }
 
 static void test_socket_dir_with_xdg(void)
@@ -477,7 +446,6 @@ static void test_socket_dir_with_xdg(void)
 		FAIL("wrong path");
 		return;
 	}
-	PASS();
 }
 
 static void test_socket_dir_no_xdg(void)
@@ -491,7 +459,6 @@ static void test_socket_dir_no_xdg(void)
 		FAIL("expected -ENOENT");
 		return;
 	}
-	PASS();
 }
 
 static void test_socket_dir_null_buf(void)
@@ -503,7 +470,6 @@ static void test_socket_dir_null_buf(void)
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 }
 
 static void test_socket_dir_tiny_buf(void)
@@ -522,7 +488,6 @@ static void test_socket_dir_tiny_buf(void)
 		FAIL("expected -ENAMETOOLONG");
 		return;
 	}
-	PASS();
 }
 
 static void test_socket_path_with_xdg(void)
@@ -545,7 +510,6 @@ static void test_socket_path_with_xdg(void)
 		FAIL("wrong path");
 		return;
 	}
-	PASS();
 }
 
 static void test_socket_path_no_xdg(void)
@@ -559,7 +523,6 @@ static void test_socket_path_no_xdg(void)
 		FAIL("expected -ENOENT");
 		return;
 	}
-	PASS();
 }
 
 static void test_ensure_dir_creates(void)
@@ -571,7 +534,7 @@ static void test_ensure_dir_creates(void)
 
 	snprintf(dir, sizeof(dir), "%s/lota_test_dir", tmpdir);
 
-	int ret = steam_runtime_ensure_socket_dir(dir);
+	int ret = steam_runtime_ensure_socket_dir(dir, (gid_t)-1);
 	if (ret != 0) {
 		FAIL("returned error");
 		return;
@@ -588,7 +551,6 @@ static void test_ensure_dir_creates(void)
 		FAIL("wrong mode");
 		return;
 	}
-	PASS();
 }
 
 /*
@@ -607,7 +569,7 @@ static void test_ensure_dir_mode_under_restrictive_umask(void)
 	snprintf(dir, sizeof(dir), "%s/lota_test_umask_dir", tmpdir);
 
 	old_umask = umask(0077);
-	ret = steam_runtime_ensure_socket_dir(dir);
+	ret = steam_runtime_ensure_socket_dir(dir, (gid_t)-1);
 	umask(old_umask);
 
 	if (ret != 0) {
@@ -622,19 +584,17 @@ static void test_ensure_dir_mode_under_restrictive_umask(void)
 		FAIL("umask decided the mode, so the group is locked out");
 		return;
 	}
-	PASS();
 }
 
 static void test_ensure_dir_exists(void)
 {
 	TEST("ensure_socket_dir: succeeds if directory already exists");
 
-	int ret = steam_runtime_ensure_socket_dir(tmpdir);
+	int ret = steam_runtime_ensure_socket_dir(tmpdir, (gid_t)-1);
 	if (ret != 0) {
 		FAIL("returned error");
 		return;
 	}
-	PASS();
 }
 
 static void test_ensure_dir_not_a_dir(void)
@@ -649,80 +609,188 @@ static void test_ensure_dir_not_a_dir(void)
 	if (fd >= 0)
 		close(fd);
 
-	int ret = steam_runtime_ensure_socket_dir(path);
+	int ret = steam_runtime_ensure_socket_dir(path, (gid_t)-1);
 	if (ret != -ENOTDIR) {
 		FAIL("expected -ENOTDIR");
 		return;
 	}
-	PASS();
+}
+
+static void test_ensure_dir_symlink_leaves_target(void)
+{
+	char target[PATH_MAX];
+	char link[PATH_MAX];
+	struct stat st;
+	int ret;
+
+	TEST("ensure_socket_dir: symlink -> -ENOTDIR, target mode kept");
+
+	snprintf(target, sizeof(target), "%s/symlink_target", tmpdir);
+	snprintf(link, sizeof(link), "%s/symlink_dir", tmpdir);
+	if (mkdir(target, 0700) < 0 || chmod(target, 0700) < 0 ||
+	    symlink(target, link) < 0) {
+		FAIL("cannot set up the symlink");
+		return;
+	}
+
+	ret = steam_runtime_ensure_socket_dir(link, (gid_t)-1);
+	if (ret != -ENOTDIR) {
+		FAIL("expected -ENOTDIR");
+		return;
+	}
+	if (stat(target, &st) != 0 || (st.st_mode & 0777) != 0700) {
+		FAIL("the symlink target changed mode");
+		return;
+	}
 }
 
 static void test_ensure_dir_null(void)
 {
 	TEST("ensure_socket_dir: NULL -> -EINVAL");
 
-	int ret = steam_runtime_ensure_socket_dir(NULL);
+	int ret = steam_runtime_ensure_socket_dir(NULL, (gid_t)-1);
 	if (ret != -EINVAL) {
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 }
 
 static void test_ensure_dir_empty(void)
 {
 	TEST("ensure_socket_dir: empty string -> -EINVAL");
 
-	int ret = steam_runtime_ensure_socket_dir("");
+	int ret = steam_runtime_ensure_socket_dir("", (gid_t)-1);
 	if (ret != -EINVAL) {
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
 }
 
-static void test_log_info_null(void)
+/*
+ * The caller knows whether a failure is a login logind is still
+ * mounting, so the function itself says nothing.
+ * Runs @dir through ensure_socket_dir with stderr captured;
+ * *said is how many bytes it wrote there.
+ */
+static int ensure_dir_quietly(const char *dir, gid_t gid, long *said)
 {
-	TEST("log_info: NULL pointer does not crash");
+	FILE *cap = tmpfile();
+	int saved_fd;
+	int ret;
 
-	steam_runtime_log_info(NULL);
-	PASS();
+	*said = -1;
+	if (!cap)
+		return -errno;
+
+	fflush(stderr);
+	saved_fd = dup(STDERR_FILENO);
+	if (saved_fd < 0) {
+		fclose(cap);
+		return -errno;
+	}
+	dup2(fileno(cap), STDERR_FILENO);
+
+	ret = steam_runtime_ensure_socket_dir(dir, gid);
+
+	fflush(stderr);
+	dup2(saved_fd, STDERR_FILENO);
+	close(saved_fd);
+
+	*said = lseek(fileno(cap), 0, SEEK_END);
+	fclose(cap);
+	return ret;
 }
 
-static void test_log_info_prints(void)
+/* a group the caller is not in, which only root could hand anything to */
+static int foreign_gid(gid_t *out)
 {
-	struct steam_runtime_info info;
+	gid_t groups[NGROUPS_MAX];
+	int n = getgroups(NGROUPS_MAX, groups);
+	gid_t candidate = 0;
 
-	TEST("log_info: prints without error for populated info");
+	if (n < 0 || geteuid() == 0 || getgid() == candidate)
+		return -1;
+	for (int i = 0; i < n; i++)
+		if (groups[i] == candidate)
+			return -1;
+	*out = candidate;
+	return 0;
+}
 
-	memset(&info, 0, sizeof(info));
-	info.type = STEAM_RT_SOLDIER;
-	info.env_flags = STEAM_ENV_PRESSURE_VESSEL | STEAM_ENV_STEAM_ACTIVE;
-	info.app_id = 570;
-	snprintf(info.container_id, sizeof(info.container_id), "pv-test");
-	snprintf(info.container_socket_path, sizeof(info.container_socket_path),
-		 "/run/user/1000/lota/lota.sock");
+static void test_ensure_dir_own_gid(void)
+{
+	char dir[PATH_MAX];
+	struct stat st;
+	long said;
+	int ret;
 
-	int saved_fd = dup(STDERR_FILENO);
-	int devnull = open("/dev/null", O_WRONLY);
-	if (devnull >= 0) {
-		dup2(devnull, STDERR_FILENO);
-		close(devnull);
+	TEST("ensure_socket_dir: own group -> handed over, nothing said");
+
+	snprintf(dir, sizeof(dir), "%s/lota_test_own_gid", tmpdir);
+	ret = ensure_dir_quietly(dir, getgid(), &said);
+	if (ret != 0) {
+		FAIL("returned error");
+		return;
+	}
+	if (stat(dir, &st) != 0 || st.st_gid != getgid()) {
+		FAIL("directory not in the group");
+		return;
+	}
+	if (said != 0) {
+		FAIL("wrote to stderr");
+		return;
+	}
+}
+
+static void test_ensure_dir_foreign_gid_quiet(void)
+{
+	char dir[PATH_MAX];
+	gid_t gid;
+	long said;
+	int ret;
+
+	TEST("ensure_socket_dir: foreign group -> -EPERM, nothing said");
+
+	if (foreign_gid(&gid) < 0) {
+		SKIP("running as root or in group 0");
+		return;
 	}
 
-	steam_runtime_log_info(&info);
-
-	if (saved_fd >= 0) {
-		dup2(saved_fd, STDERR_FILENO);
-		close(saved_fd);
+	snprintf(dir, sizeof(dir), "%s/lota_test_foreign_gid", tmpdir);
+	ret = ensure_dir_quietly(dir, gid, &said);
+	if (ret != -EPERM) {
+		FAIL("expected -EPERM");
+		return;
 	}
+	if (said != 0) {
+		FAIL("wrote to stderr, so the caller cannot keep a pending login quiet");
+		return;
+	}
+}
 
-	PASS();
+static void test_ensure_dir_missing_parent_quiet(void)
+{
+	char dir[PATH_MAX];
+	long said;
+	int ret;
+
+	TEST("ensure_socket_dir: no runtime dir yet -> -ENOENT, nothing said");
+
+	snprintf(dir, sizeof(dir), "%s/no_login/lota", tmpdir);
+	ret = ensure_dir_quietly(dir, getgid(), &said);
+	if (ret != -ENOENT) {
+		FAIL("expected -ENOENT");
+		return;
+	}
+	if (said != 0) {
+		FAIL("wrote to stderr");
+		return;
+	}
 }
 
 int main(void)
 {
-	printf("=== LOTA Steam Runtime Unit Tests ===\n\n");
+	test_begin("steam runtime");
 
 	setup_tmpdir();
 	clear_steam_env();
@@ -758,16 +826,17 @@ int main(void)
 	test_ensure_dir_mode_under_restrictive_umask();
 	test_ensure_dir_exists();
 	test_ensure_dir_not_a_dir();
+	test_ensure_dir_symlink_leaves_target();
 	test_ensure_dir_null();
 	test_ensure_dir_empty();
+	test_ensure_dir_own_gid();
+	test_ensure_dir_foreign_gid_quiet();
+	test_ensure_dir_missing_parent_quiet();
 
 	/* log_info */
-	test_log_info_null();
-	test_log_info_prints();
 
 	restore_steam_env();
 	cleanup_tmpdir();
 
-	printf("\n=== Results: %d/%d passed ===\n", tests_passed, tests_run);
-	return (tests_passed == tests_run) ? 0 : 1;
+	return test_end();
 }

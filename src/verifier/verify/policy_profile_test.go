@@ -18,14 +18,11 @@ func profileVerifier(t *testing.T, profile string, override *bool) *Verifier {
 	cfg := DefaultConfig()
 	cfg.EnableSelfServiceReanchor = override
 
-	v := NewVerifier(cfg, newCertStore(t))
+	v := NewVerifier(cfg, newCertVerifier(t))
 	policy := DefaultPolicy()
 	policy.Profile = profile
 	if err := v.AddPolicy(policy); err != nil {
 		t.Fatalf("AddPolicy(profile=%q): %v", profile, err)
-	}
-	if err := v.SetActivePolicy("default"); err != nil {
-		t.Fatalf("SetActivePolicy: %v", err)
 	}
 	return v
 }
@@ -80,7 +77,7 @@ func TestSelfServiceReanchor_TenantWithoutPolicyFollowsTheActiveOne(t *testing.T
 
 // With no policy at all there is nothing to consent on the fleet's behalf.
 func TestSelfServiceReanchor_NoPolicyMeansOff(t *testing.T) {
-	v := NewVerifier(DefaultConfig(), newCertStore(t))
+	v := NewVerifier(DefaultConfig(), newCertVerifier(t))
 	if v.selfServiceReanchorForTenant("") {
 		t.Fatal("a verifier with no policy must not re-anchor")
 	}
@@ -90,7 +87,7 @@ func TestSelfServiceReanchor_NoPolicyMeansOff(t *testing.T) {
 // the enterprise handling: the operator would find out from players whose games
 // stopped after a BIOS update.
 func TestAddPolicy_RejectsUnknownProfile(t *testing.T) {
-	v := NewVerifier(DefaultConfig(), newCertStore(t))
+	v := NewVerifier(DefaultConfig(), newCertVerifier(t))
 	policy := DefaultPolicy()
 	policy.Profile = "consumr"
 
@@ -101,7 +98,7 @@ func TestAddPolicy_RejectsUnknownProfile(t *testing.T) {
 
 func TestAddPolicy_AcceptsKnownProfiles(t *testing.T) {
 	for _, profile := range []string{"", ProfileEnterprise, ProfileConsumer} {
-		v := NewVerifier(DefaultConfig(), newCertStore(t))
+		v := NewVerifier(DefaultConfig(), newCertVerifier(t))
 		policy := DefaultPolicy()
 		policy.Profile = profile
 		if err := v.AddPolicy(policy); err != nil {
@@ -162,14 +159,5 @@ func TestBothPolicyRoadsShareOneValidationSet(t *testing.T) {
 	badPCR := &PCRPolicy{Name: "bad-index", PCRs: map[int]string{99: strings.Repeat("bb", 32)}}
 	if err := NewPCRVerifier().AddPolicy(badPCR); err == nil {
 		t.Fatal("AddPolicy must refuse an out-of-range PCR index")
-	}
-
-	zeroKernel := &PCRPolicy{
-		Name:         "zero-kernel",
-		PCRs:         map[int]string{7: strings.Repeat("cc", 32)},
-		KernelHashes: []string{strings.Repeat("00", 32)},
-	}
-	if err := NewPCRVerifier().AddPolicy(zeroKernel); err == nil {
-		t.Fatal("AddPolicy must refuse an all-zero kernel pin")
 	}
 }

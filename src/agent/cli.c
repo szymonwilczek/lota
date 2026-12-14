@@ -19,6 +19,7 @@
 #include "agent.h"
 #include "attest.h"
 #include "config.h"
+#include "journal.h"
 #include "main_utils.h"
 #include "parse_utils.h"
 #include "path_validate.h"
@@ -26,7 +27,6 @@
 #include "policy_pubkey.h"
 #include "tpm.h"
 
-/* Runtime config populated by --protect-pid / --trust-lib / --allow-verity. */
 static uint32_t *g_protect_pids = NULL;
 static int g_protect_pid_count = 0;
 static char g_trust_libs[LOTA_CONFIG_MAX_LIBS][PATH_MAX];
@@ -90,8 +90,10 @@ static int validate_path_arg(const char *key, const char *p)
 {
 	if (!key || !p)
 		return -EINVAL;
-	if (p[0] == '\0')
+	if (p[0] == '\0') {
+		fprintf(stderr, "Invalid %s: empty path\n", key);
 		return -EINVAL;
+	}
 	if (lota_str_has_control(p)) {
 		fprintf(stderr, "Invalid %s: contains control characters\n",
 			key);
@@ -143,11 +145,7 @@ static int load_config_into_options(struct cli_options *opts,
 			opts->config_path);
 		return 1;
 	} else if (cfg_ret == -EACCES && !opts->config_path) {
-		/*
-		 * Default config is root-only, so unprivileged callers cannot
-		 * read it. Treat it as absent and warn. A file named with
-		 * --config still fails below
-		 */
+		/* a file named with --config fails below */
 		fprintf(stderr,
 			"Cannot read %s: %s. Continuing with defaults; pass "
 			"--config to name a file this user can read.\n",
@@ -159,6 +157,8 @@ static int load_config_into_options(struct cli_options *opts,
 			strerror(-cfg_ret));
 		return 1;
 	}
+
+	journal_set_level(config_log_priority(cfg->log_level));
 
 	opts->server_addr = cfg->server;
 	opts->server_port = cfg->port;
@@ -179,8 +179,8 @@ static int load_config_into_options(struct cli_options *opts,
 	opts->block_ptrace = cfg->block_ptrace;
 	opts->strict_modules = cfg->strict_modules;
 	opts->block_anon_exec = cfg->block_anon_exec;
+	opts->bench = cfg->bench;
 	opts->attest_interval = cfg->attest_interval;
-	opts->aik_ttl = cfg->aik_ttl;
 
 	agent_globals_lock(&g_agent);
 	g_agent.tpm_ctx.aik_handle = cfg->aik_handle;
@@ -200,7 +200,6 @@ static int load_config_into_options(struct cli_options *opts,
 
 	opts->daemon_flag = cfg->daemon ? 1 : 0;
 	opts->pid_file_path = cfg->pid_file;
-	opts->signing_key_path = cfg->signing_key[0] ? cfg->signing_key : NULL;
 	opts->policy_pubkey_path = policy_pubkey_resolve(
 		cfg->policy_pubkey[0] ? cfg->policy_pubkey : NULL,
 		LOTA_POLICY_PUBKEY_OVERRIDE, LOTA_ENFORCEMENT_PUBKEY_PATH);
@@ -243,11 +242,74 @@ static int load_config_into_options(struct cli_options *opts,
 	return 0;
 }
 
-/*
- * Parse --attest-interval value
- * 0 disables the loop, a nonzero value below the minimum is raised to it,
- * one above the maximum is refused.
- */
+static int add_protect_pid(const char *arg)
+{
+	uint32_t *new_pids;
+	uint32_t *cli_pids;
+	uint32_t v;
+
+	if (safe_parse_u32_dec(arg, &v) < 0 || v == 0) {
+		fprintf(stderr, "Invalid PID: %s\n", arg);
+		return -EINVAL;
+	}
+	if (g_protect_pid_count >= LOTA_MAX_PROTECTED_PIDS) {
+		fprintf(stderr, "Too many --protect-pid entries (max %d)\n",
+			LOTA_MAX_PROTECTED_PIDS);
+		return -EINVAL;
+	}
+	new_pids = realloc(g_protect_pids,
+			   (g_protect_pid_count + 1) * sizeof(uint32_t));
+	if (!new_pids) {
+		fprintf(stderr, "Memory allocation failed for protected PID\n");
+		return -ENOMEM;
+	}
+	g_protect_pids = new_pids;
+	g_protect_pids[g_protect_pid_count++] = v;
+
+	cli_pids = realloc(g_cli_protect_pids,
+			   (g_cli_protect_pid_count + 1) * sizeof(uint32_t));
+	if (!cli_pids) {
+		fprintf(stderr, "Memory allocation failed for protected PID\n");
+		return -ENOMEM;
+	}
+	g_cli_protect_pids = cli_pids;
+	g_cli_protect_pids[g_cli_protect_pid_count++] = v;
+	return 0;
+}
+
+static int add_trust_lib(const char *arg)
+{
+	char (*cli_libs)[PATH_MAX];
+
+	if (validate_path_arg("trust-lib", arg) < 0)
+		return -EINVAL;
+	if (g_trust_lib_count >= LOTA_CONFIG_MAX_LIBS) {
+		fprintf(stderr, "Too many --trust-lib entries (max %d)\n",
+			LOTA_CONFIG_MAX_LIBS);
+		return -EINVAL;
+	}
+	if (copy_string_checked("trust-lib", g_trust_libs[g_trust_lib_count],
+				sizeof(g_trust_libs[g_trust_lib_count]),
+				arg) < 0)
+		return -EINVAL;
+	g_trust_lib_count++;
+
+	cli_libs = realloc(g_cli_trust_libs,
+			   (size_t)(g_cli_trust_lib_count + 1) * PATH_MAX);
+	if (!cli_libs) {
+		fprintf(stderr,
+			"Memory allocation failed for trusted library\n");
+		return -ENOMEM;
+	}
+	g_cli_trust_libs = cli_libs;
+	if (copy_string_checked("trust-lib",
+				g_cli_trust_libs[g_cli_trust_lib_count],
+				PATH_MAX, arg) < 0)
+		return -EINVAL;
+	g_cli_trust_lib_count++;
+	return 0;
+}
+
 static int parse_attest_interval(const char *arg, int *interval)
 {
 	long v;
@@ -256,21 +318,13 @@ static int parse_attest_interval(const char *arg, int *interval)
 		fprintf(stderr, "Invalid interval: %s\n", arg);
 		return -EINVAL;
 	}
-	if (v != 0 && v < MIN_ATTEST_INTERVAL) {
+	if (v != 0 && (v < MIN_ATTEST_INTERVAL || v > MAX_ATTEST_INTERVAL)) {
 		fprintf(stderr,
-			"Warning: interval %ld too low, using "
-			"minimum %d seconds\n",
-			v, MIN_ATTEST_INTERVAL);
-		v = MIN_ATTEST_INTERVAL;
-	}
-	if (v > MAX_ATTEST_INTERVAL) {
-		fprintf(stderr,
-			"Invalid interval: %ld exceeds the "
-			"maximum of %d seconds; beyond it "
-			"every minted token outlives the "
-			"freshness window a relying party "
-			"accepts\n",
-			v, MAX_ATTEST_INTERVAL);
+			"--attest-interval %ld out of range (0 or %d-%d; above "
+			"%d a minted token outlives the token age the SDK "
+			"verifiers accept and spends their clock skew)\n",
+			v, MIN_ATTEST_INTERVAL, MAX_ATTEST_INTERVAL,
+			MAX_ATTEST_INTERVAL);
 		return -EINVAL;
 	}
 
@@ -281,6 +335,12 @@ static int parse_attest_interval(const char *arg, int *interval)
 int cli_parse(int argc, char **argv, struct cli_options *opts,
 	      struct lota_config *cfg)
 {
+	static const char optstring[] =
+		"f:ZticSEaI:s:p:C:KF:b:m:MPJYXR:L:A:dD:G:g:V:k:Q:h";
+	bool pubkey_flag = false;
+	bool offline = false;
+	bool dump = false;
+	bool help = false;
 	int opt;
 
 	static struct option long_options[] = {
@@ -291,6 +351,7 @@ int cli_parse(int argc, char **argv, struct cli_options *opts,
 		{ "test-ipc", no_argument, NULL, 'c' },
 		{ "test-signed", no_argument, NULL, 'S' },
 		{ "shutdown", no_argument, NULL, 1001 },
+		{ "status", no_argument, NULL, 1046 },
 		{ "terminate-protected", required_argument, NULL, 1042 },
 		{ "force", no_argument, NULL, 1043 },
 		{ "export-policy", no_argument, NULL, 'E' },
@@ -298,10 +359,12 @@ int cli_parse(int argc, char **argv, struct cli_options *opts,
 		{ "attest-interval", required_argument, NULL, 'I' },
 		{ "enroll", no_argument, NULL, 1004 },
 		{ "reenroll", no_argument, NULL, 1014 },
+		{ "publisher", required_argument, NULL, 1047 },
 		{ "enroll-token-file", required_argument, NULL, 1015 },
 		{ "allow-publisher", required_argument, NULL, 1016 },
 		{ "add-publisher", required_argument, NULL, 1040 },
 		{ "publisher-name", required_argument, NULL, 1041 },
+		{ "reporting", required_argument, NULL, 1044 },
 		{ "list-publishers", no_argument, NULL, 1017 },
 		{ "forget-publisher", required_argument, NULL, 1018 },
 		{ "seal", no_argument, NULL, 1007 },
@@ -328,12 +391,12 @@ int cli_parse(int argc, char **argv, struct cli_options *opts,
 		{ "block-ptrace", no_argument, NULL, 'P' },
 		{ "strict-modules", no_argument, NULL, 'J' },
 		{ "block-anon-exec", no_argument, NULL, 'X' },
+		{ "bench", no_argument, NULL, 1045 },
 		{ "protect-pid", required_argument, NULL, 'R' },
 		{ "trust-lib", required_argument, NULL, 'L' },
 		{ "allow-verity", required_argument, NULL, 'A' },
 		{ "daemon", no_argument, NULL, 'd' },
 		{ "pid-file", required_argument, NULL, 'D' },
-		{ "aik-ttl", required_argument, NULL, 'T' },
 		{ "gen-signing-key", required_argument, NULL, 'G' },
 		{ "sign-policy", required_argument, NULL, 'g' },
 		{ "verify-policy", required_argument, NULL, 'V' },
@@ -345,30 +408,47 @@ int cli_parse(int argc, char **argv, struct cli_options *opts,
 
 	memset(opts, 0, sizeof(*opts));
 	opts->bpf_path = LOTA_CLI_DEFAULT_BPF_PATH;
-	opts->server_addr = "localhost";
+	opts->server_addr = "";
 	opts->server_port = LOTA_DEFAULT_VERIFIER_PORT;
-	opts->aik_ttl = LOTA_CLI_DEFAULT_AIK_TTL;
 	opts->ca_port = LOTA_DEFAULT_CA_PORT;
 	opts->config_file_mode = -1;
 
-	/* Pre-scan for --config so config_load() runs before option defaults.
+	/*
+	 * The file loads first: the flags below overwrite its values and add to
+	 * its lists. --help skips it, and so do --gen-signing-key,
+	 * --sign-policy and --verify-policy unless --dump-config asks for the
+	 * file, so the host's configuration does not change their result.
 	 */
-	for (int i = 1; i < argc; i++) {
-		if ((strcmp(argv[i], "--config") == 0 ||
-		     strcmp(argv[i], "-f") == 0) &&
-		    i + 1 < argc) {
-			opts->config_path = argv[++i];
-		}
+	opterr = 0;
+	optind = 0;
+	while ((opt = getopt_long(argc, argv, optstring, long_options, NULL)) !=
+	       -1) {
+		if (opt == 'f')
+			opts->config_path = optarg;
+		else if (opt == 'G' || opt == 'g' || opt == 'V')
+			offline = true;
+		else if (opt == 'Z')
+			dump = true;
+		else if (opt == 'h')
+			help = true;
+	}
+	offline = help || (offline && !dump);
+	opterr = 1;
+	optind = 0;
+
+	if (offline) {
+		opts->policy_pubkey_path =
+			policy_pubkey_resolve(NULL, LOTA_POLICY_PUBKEY_OVERRIDE,
+					      LOTA_ENFORCEMENT_PUBKEY_PATH);
+	} else {
+		int rc = load_config_into_options(opts, cfg);
+
+		if (rc != 0)
+			return rc;
 	}
 
-	int rc = load_config_into_options(opts, cfg);
-	if (rc != 0)
-		return rc;
-
-	while ((opt = getopt_long(
-			argc, argv,
-			"f:ZticSEaI:s:p:C:KF:b:m:MPJYXR:L:A:dD:T:G:g:V:k:Q:h",
-			long_options, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, optstring, long_options, NULL)) !=
+	       -1) {
 		switch (opt) {
 		case 't':
 			opts->test_tpm_flag = 1;
@@ -384,6 +464,9 @@ int cli_parse(int argc, char **argv, struct cli_options *opts,
 			break;
 		case 1001:
 			opts->shutdown_flag = 1;
+			break;
+		case 1046:
+			opts->status_flag = 1;
 			break;
 		case 'E':
 			opts->export_policy_flag = 1;
@@ -412,12 +495,16 @@ int cli_parse(int argc, char **argv, struct cli_options *opts,
 		} break;
 		case 'C':
 			opts->ca_cert_path = optarg;
+			opts->ca_cert_given = true;
 			break;
 		case 1004:
 			opts->enroll_flag = 1;
 			break;
 		case 1014:
 			opts->reenroll_flag = 1;
+			break;
+		case 1047:
+			opts->reenroll_publisher = optarg;
 			break;
 		case 1015:
 			opts->enroll_token_file = optarg;
@@ -443,6 +530,22 @@ int cli_parse(int argc, char **argv, struct cli_options *opts,
 			break;
 		case 1041:
 			opts->publisher_name = optarg;
+			break;
+		case 1045:
+			opts->bench = true;
+			break;
+		case 1044:
+			if (strcmp(optarg, "session") == 0) {
+				opts->reporting_continuous = false;
+			} else if (strcmp(optarg, "continuous") == 0) {
+				opts->reporting_continuous = true;
+			} else {
+				fprintf(stderr,
+					"Invalid --reporting '%s' (expected "
+					"session or continuous)\n",
+					optarg);
+				return 1;
+			}
 			break;
 		case 1017:
 			opts->list_publishers_flag = 1;
@@ -483,6 +586,7 @@ int cli_parse(int argc, char **argv, struct cli_options *opts,
 				return 1;
 			}
 			opts->ca_port = (int)v;
+			opts->ca_port_given = true;
 		} break;
 		case 'K':
 			opts->no_verify_tls = 1;
@@ -506,8 +610,8 @@ int cli_parse(int argc, char **argv, struct cli_options *opts,
 			int opt_mode = parse_mode(optarg);
 			if (opt_mode < 0) {
 				fprintf(stderr, "Invalid mode: %s\n", optarg);
-				fprintf(stderr, "Valid modes: monitor, "
-						"enforce, maintenance\n");
+				fprintf(stderr,
+					"Valid modes: monitor, enforce\n");
 				return 1;
 			}
 			agent_globals_lock(&g_agent);
@@ -536,77 +640,13 @@ int cli_parse(int argc, char **argv, struct cli_options *opts,
 			opts->block_anon_exec = true;
 			g_cli_switch_mask |= LOTA_CLI_SWITCH_BLOCK_ANON_EXEC;
 			break;
-		case 'R': {
-			uint32_t v;
-			if (safe_parse_u32_dec(optarg, &v) < 0 || v == 0) {
-				fprintf(stderr, "Invalid PID: %s\n", optarg);
+		case 'R':
+			if (add_protect_pid(optarg) < 0)
 				return 1;
-			}
-			if (g_protect_pid_count >= LOTA_MAX_PROTECTED_PIDS) {
-				fprintf(stderr,
-					"Too many --protect-pid entries (max %d)\n",
-					LOTA_MAX_PROTECTED_PIDS);
-				return 1;
-			}
-			uint32_t *new_pids = realloc(g_protect_pids,
-						     (g_protect_pid_count + 1) *
-							     sizeof(uint32_t));
-			if (!new_pids) {
-				fprintf(stderr, "Memory allocation failed for "
-						"protected PID\n");
-				return 1;
-			}
-			g_protect_pids = new_pids;
-			g_protect_pids[g_protect_pid_count++] = v;
-
-			uint32_t *cli_pids = realloc(g_cli_protect_pids,
-						     (g_cli_protect_pid_count +
-						      1) * sizeof(uint32_t));
-			if (!cli_pids) {
-				fprintf(stderr, "Memory allocation failed for "
-						"protected PID\n");
-				return 1;
-			}
-			g_cli_protect_pids = cli_pids;
-			g_cli_protect_pids[g_cli_protect_pid_count++] = v;
-		} break;
+			break;
 		case 'L':
-			if (g_trust_lib_count < LOTA_CONFIG_MAX_LIBS) {
-				if (copy_string_checked(
-					    "trust-lib",
-					    g_trust_libs[g_trust_lib_count],
-					    sizeof(g_trust_libs
-							   [g_trust_lib_count]),
-					    optarg) < 0) {
-					return 1;
-				}
-				g_trust_lib_count++;
-
-				char (*cli_libs)[PATH_MAX] = realloc(
-					g_cli_trust_libs,
-					(size_t)(g_cli_trust_lib_count + 1) *
-						PATH_MAX);
-				if (!cli_libs) {
-					fprintf(stderr,
-						"Memory allocation failed for "
-						"trusted library\n");
-					return 1;
-				}
-				g_cli_trust_libs = cli_libs;
-				if (copy_string_checked(
-					    "trust-lib",
-					    g_cli_trust_libs
-						    [g_cli_trust_lib_count],
-					    PATH_MAX, optarg) < 0) {
-					return 1;
-				}
-				g_cli_trust_lib_count++;
-			} else {
-				fprintf(stderr,
-					"Too many --trust-lib entries (max %d)\n",
-					LOTA_CONFIG_MAX_LIBS);
+			if (add_trust_lib(optarg) < 0)
 				return 1;
-			}
 			break;
 		case 'A':
 			if (g_allow_verity_count >= LOTA_CONFIG_MAX_VERITY) {
@@ -633,15 +673,6 @@ int cli_parse(int argc, char **argv, struct cli_options *opts,
 		case 'D':
 			opts->pid_file_path = optarg;
 			break;
-		case 'T': {
-			uint32_t v;
-			if (safe_parse_u32_dec(optarg, &v) < 0) {
-				fprintf(stderr, "Invalid AIK TTL: %s\n",
-					optarg);
-				return 1;
-			}
-			opts->aik_ttl = v;
-		} break;
 		case 'G':
 			opts->gen_signing_key_prefix = optarg;
 			break;
@@ -656,9 +687,9 @@ int cli_parse(int argc, char **argv, struct cli_options *opts,
 			break;
 		case 'Q':
 			opts->policy_pubkey_path = optarg;
+			pubkey_flag = true;
 			break;
 		case 'f':
-			/* --config: handled in pre-scan above */
 			break;
 		case 'Z':
 			opts->dump_config_flag = 1;
@@ -671,13 +702,20 @@ int cli_parse(int argc, char **argv, struct cli_options *opts,
 		}
 	}
 
-	/*
-	 * The flag has overwritten the file by now, so this is where the TTL
-	 * is settled and the only place the floor covers both roads.
-	 * The parser has already lifted a value that came from the file,
-	 * naming it, so a file-only TTL reaches this clamped and passes through.
-	 */
-	opts->aik_ttl = config_clamp_aik_ttl(opts->aik_ttl, NULL, 0);
+	if (!pubkey_flag && cfg->policy_pubkey[0] &&
+	    opts->policy_pubkey_path != cfg->policy_pubkey &&
+	    access(cfg->policy_pubkey, R_OK) != 0)
+		fprintf(stderr,
+			"Warning: policy_pubkey %s is not readable: %s\n",
+			cfg->policy_pubkey, strerror(errno));
+
+	if (!opts->policy_pubkey_path)
+		cfg->policy_pubkey[0] = '\0';
+	else if (opts->policy_pubkey_path != cfg->policy_pubkey &&
+		 copy_string_checked("policy_pubkey", cfg->policy_pubkey,
+				     sizeof(cfg->policy_pubkey),
+				     opts->policy_pubkey_path) < 0)
+		return 1;
 
 	return 0;
 }
@@ -749,8 +787,6 @@ int cli_dump_config(struct cli_options *opts, struct lota_config *cfg)
 	}
 	if (g_agent.mode == LOTA_MODE_ENFORCE)
 		snprintf(cfg->mode, sizeof(cfg->mode), "enforce");
-	else if (g_agent.mode == LOTA_MODE_MAINTENANCE)
-		snprintf(cfg->mode, sizeof(cfg->mode), "maintenance");
 	else
 		snprintf(cfg->mode, sizeof(cfg->mode), "monitor");
 
@@ -759,8 +795,8 @@ int cli_dump_config(struct cli_options *opts, struct lota_config *cfg)
 	cfg->block_ptrace = opts->block_ptrace;
 	cfg->strict_modules = opts->strict_modules;
 	cfg->block_anon_exec = opts->block_anon_exec;
+	cfg->bench = opts->bench;
 	cfg->attest_interval = opts->attest_interval;
-	cfg->aik_ttl = opts->aik_ttl;
 	cfg->aik_handle = g_agent.tpm_ctx.aik_handle;
 	cfg->daemon = opts->daemon_flag ? true : false;
 	if (opts->pid_file_path != cfg->pid_file) {
@@ -769,31 +805,6 @@ int cli_dump_config(struct cli_options *opts, struct lota_config *cfg)
 					opts->pid_file_path) < 0) {
 			return 1;
 		}
-	}
-
-	if (opts->signing_key_path) {
-		if (opts->signing_key_path != cfg->signing_key) {
-			if (copy_string_checked("signing_key", cfg->signing_key,
-						sizeof(cfg->signing_key),
-						opts->signing_key_path) < 0) {
-				return 1;
-			}
-		}
-	} else {
-		cfg->signing_key[0] = '\0';
-	}
-
-	if (opts->policy_pubkey_path) {
-		if (opts->policy_pubkey_path != cfg->policy_pubkey) {
-			if (copy_string_checked("policy_pubkey",
-						cfg->policy_pubkey,
-						sizeof(cfg->policy_pubkey),
-						opts->policy_pubkey_path) < 0) {
-				return 1;
-			}
-		}
-	} else {
-		cfg->policy_pubkey[0] = '\0';
 	}
 
 	cfg->trust_lib_count = g_trust_lib_count;

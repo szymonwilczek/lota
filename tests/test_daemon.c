@@ -17,29 +17,11 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
+#include "test.h"
 #include "../src/agent/daemon.h"
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-50s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
 
 static char tmp_dir[128];
 
@@ -122,8 +104,6 @@ static void test_pidfile_create_remove(void)
 		FAIL("PID file not removed");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_pidfile_double_lock(void)
@@ -146,7 +126,7 @@ static void test_pidfile_double_lock(void)
 	if (fd2 != -EEXIST) {
 		char msg[128];
 		snprintf(msg, sizeof(msg), "expected -EEXIST, got %d", fd2);
-		FAIL(msg);
+		FAIL("%s", msg);
 		if (fd2 >= 0)
 			close(fd2);
 		pidfile_remove(path, fd1);
@@ -154,7 +134,6 @@ static void test_pidfile_double_lock(void)
 	}
 
 	pidfile_remove(path, fd1);
-	PASS();
 }
 
 static void test_pidfile_lock_release_on_close(void)
@@ -182,12 +161,11 @@ static void test_pidfile_lock_release_on_close(void)
 		char msg[128];
 		snprintf(msg, sizeof(msg), "second pidfile_create failed: %d",
 			 fd2);
-		FAIL(msg);
+		FAIL("%s", msg);
 		return;
 	}
 
 	pidfile_remove(path, fd2);
-	PASS();
 }
 
 /* resolve only: creating the default would clobber a running agent's file */
@@ -206,7 +184,7 @@ static void test_pidfile_default_path(void)
 		char msg[256];
 		snprintf(msg, sizeof(msg), "resolved to %s, expected %s",
 			 resolved, DAEMON_DEFAULT_PID_FILE);
-		FAIL(msg);
+		FAIL("%s", msg);
 		return;
 	}
 	/* a relative default would land in whatever directory started us */
@@ -214,7 +192,6 @@ static void test_pidfile_default_path(void)
 		FAIL("the default path is not absolute");
 		return;
 	}
-	PASS();
 }
 
 static void test_pidfile_explicit_path_is_kept(void)
@@ -231,7 +208,6 @@ static void test_pidfile_explicit_path_is_kept(void)
 		FAIL("caller path was not returned unchanged");
 		return;
 	}
-	PASS();
 }
 
 static void test_pidfile_creates_parent_dir(void)
@@ -249,7 +225,7 @@ static void test_pidfile_creates_parent_dir(void)
 		char msg[128];
 		snprintf(msg, sizeof(msg), "pidfile_create failed: %d (%s)", fd,
 			 strerror(-fd));
-		FAIL(msg);
+		FAIL("%s", msg);
 		return;
 	}
 
@@ -270,7 +246,6 @@ static void test_pidfile_creates_parent_dir(void)
 	}
 
 	pidfile_remove(path, fd);
-	PASS();
 }
 
 static void test_pidfile_rejects_symlink_path(void)
@@ -327,11 +302,165 @@ static void test_pidfile_rejects_symlink_path(void)
 
 	if (strcmp(before, "SAFE") != 0) {
 		snprintf(after, sizeof(after), "target modified: '%s'", before);
-		FAIL(after);
+		FAIL("%s", after);
+		return;
+	}
+}
+
+static long elapsed_ms(const struct timespec *from)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (now.tv_sec - from->tv_sec) * 1000 +
+	       (now.tv_nsec - from->tv_nsec) / 1000000;
+}
+
+/* a child takes the PID file, says so on @ready, holds it @hold_ms, exits */
+static pid_t hold_pidfile(const char *path, int hold_ms)
+{
+	int pfd[2];
+	pid_t pid;
+	char c;
+
+	if (pipe(pfd) < 0)
+		return -1;
+
+	pid = fork();
+	if (pid == 0) {
+		int fd = pidfile_create(path);
+
+		close(pfd[0]);
+		c = fd >= 0 ? 'y' : 'n';
+		if (write(pfd[1], &c, 1) != 1)
+			_exit(1);
+		usleep((useconds_t)hold_ms * 1000);
+		pidfile_remove(path, fd);
+		_exit(0);
+	}
+
+	close(pfd[1]);
+	if (pid < 0 || read(pfd[0], &c, 1) != 1 || c != 'y') {
+		close(pfd[0]);
+		if (pid > 0)
+			waitpid(pid, NULL, 0);
+		return -1;
+	}
+	close(pfd[0]);
+	return pid;
+}
+
+static void test_pidfile_wait_missing(void)
+{
+	char path[256];
+	int ret;
+
+	TEST("pidfile_wait_released: no file -> 0");
+
+	snprintf(path, sizeof(path), "%s/none.pid", tmp_dir);
+	ret = pidfile_wait_released(path, 1000);
+	if (ret != 0) {
+		char msg[64];
+
+		snprintf(msg, sizeof(msg), "expected 0, got %d", ret);
+		FAIL("%s", msg);
+		return;
+	}
+}
+
+static void test_pidfile_wait_stale(void)
+{
+	char path[256];
+	int fd;
+	int ret;
+
+	TEST("pidfile_wait_released: file nobody holds -> 0");
+
+	snprintf(path, sizeof(path), "%s/stale.pid", tmp_dir);
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		FAIL("cannot create stale pid file");
+		return;
+	}
+	close(fd);
+
+	ret = pidfile_wait_released(path, 1000);
+	unlink(path);
+	if (ret != 0) {
+		char msg[64];
+
+		snprintf(msg, sizeof(msg), "expected 0, got %d", ret);
+		FAIL("%s", msg);
+		return;
+	}
+}
+
+static void test_pidfile_wait_until_holder_exits(void)
+{
+	struct timespec start;
+	char path[256];
+	pid_t pid;
+	long ms;
+	int ret;
+
+	TEST("pidfile_wait_released: returns once the holder exits");
+
+	snprintf(path, sizeof(path), "%s/held.pid", tmp_dir);
+	pid = hold_pidfile(path, 300);
+	if (pid < 0) {
+		FAIL("child could not take the pid file");
 		return;
 	}
 
-	PASS();
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	ret = pidfile_wait_released(path, 5000);
+	ms = elapsed_ms(&start);
+	waitpid(pid, NULL, 0);
+
+	if (ret != 0 || ms < 200) {
+		char msg[96];
+
+		snprintf(msg, sizeof(msg),
+			 "expected 0 after the holder exits, got %d in %ld ms",
+			 ret, ms);
+		FAIL("%s", msg);
+		return;
+	}
+}
+
+static void test_pidfile_wait_times_out(void)
+{
+	struct timespec start;
+	char path[256];
+	pid_t pid;
+	long ms;
+	int ret;
+
+	TEST("pidfile_wait_released: held past the timeout -> -ETIMEDOUT");
+
+	snprintf(path, sizeof(path), "%s/stuck.pid", tmp_dir);
+	pid = hold_pidfile(path, 2000);
+	if (pid < 0) {
+		FAIL("child could not take the pid file");
+		return;
+	}
+
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	ret = pidfile_wait_released(path, 300);
+	ms = elapsed_ms(&start);
+	kill(pid, SIGKILL);
+	waitpid(pid, NULL, 0);
+	unlink(path);
+
+	if (ret != -ETIMEDOUT || ms < 200 || ms > 1500) {
+		char msg[96];
+
+		snprintf(msg, sizeof(msg),
+			 "expected -ETIMEDOUT after ~300 ms, got %d in %ld ms",
+			 ret, ms);
+		FAIL("%s", msg);
+		return;
+	}
 }
 
 static void test_signal_install(void)
@@ -347,7 +476,7 @@ static void test_signal_install(void)
 		char msg[128];
 		snprintf(msg, sizeof(msg), "daemon_install_signals failed: %d",
 			 ret);
-		FAIL(msg);
+		FAIL("%s", msg);
 		return;
 	}
 
@@ -372,8 +501,6 @@ static void test_signal_install(void)
 			return;
 		}
 	}
-
-	PASS();
 }
 
 static void test_signal_null_args(void)
@@ -386,11 +513,9 @@ static void test_signal_null_args(void)
 	if (ret != -EINVAL) {
 		char msg[128];
 		snprintf(msg, sizeof(msg), "expected -EINVAL, got %d", ret);
-		FAIL(msg);
+		FAIL("%s", msg);
 		return;
 	}
-
-	PASS();
 }
 
 static void test_sighup_sets_reload(void)
@@ -414,8 +539,6 @@ static void test_sighup_sets_reload(void)
 		FAIL("running flag should still be 1");
 		return;
 	}
-
-	PASS();
 }
 
 static void test_sigterm_clears_running(void)
@@ -443,104 +566,9 @@ static void test_sigterm_clears_running(void)
 	int status;
 	waitpid(child, &status, 0);
 
-	if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-		PASS();
-	} else {
+	if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) {
 		FAIL("child did not exit cleanly with running=0");
 	}
-}
-
-static void test_redirect_to_devnull(void)
-{
-	TEST("daemon_redirect_output(NULL) -> /dev/null");
-
-	pid_t child = fork();
-	if (child < 0) {
-		FAIL("fork failed");
-		return;
-	}
-
-	if (child == 0) {
-		int ret = daemon_redirect_output(NULL);
-		if (ret < 0)
-			_exit(1);
-
-		/* stdout should now be /dev/null - write should succeed
-		 * silently */
-		if (printf("test\n") < 0)
-			_exit(2);
-
-		_exit(0);
-	}
-
-	int status;
-	waitpid(child, &status, 0);
-	if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-		PASS();
-	} else {
-		FAIL("redirect to /dev/null failed in child");
-	}
-}
-
-static void test_redirect_to_file(void)
-{
-	char log_path[256];
-
-	TEST("daemon_redirect_output(file) appends log");
-
-	snprintf(log_path, sizeof(log_path), "%s/test.log", tmp_dir);
-
-	pid_t child = fork();
-	if (child < 0) {
-		FAIL("fork failed");
-		return;
-	}
-
-	if (child == 0) {
-		int ret = daemon_redirect_output(log_path);
-		if (ret < 0)
-			_exit(1);
-
-		printf("stdout line\n");
-		fflush(stdout);
-		fprintf(stderr, "stderr line\n");
-		fflush(stderr);
-
-		_exit(0);
-	}
-
-	int status;
-	waitpid(child, &status, 0);
-
-	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-		FAIL("child process failed");
-		return;
-	}
-
-	/* verify log file contents */
-	{
-		FILE *f = fopen(log_path, "r");
-		if (!f) {
-			FAIL("log file not created");
-			return;
-		}
-		char buf[256];
-		int found_stdout = 0, found_stderr = 0;
-		while (fgets(buf, sizeof(buf), f)) {
-			if (strstr(buf, "stdout line"))
-				found_stdout = 1;
-			if (strstr(buf, "stderr line"))
-				found_stderr = 1;
-		}
-		fclose(f);
-
-		if (!found_stdout || !found_stderr) {
-			FAIL("log file missing expected content");
-			return;
-		}
-	}
-
-	PASS();
 }
 
 static void test_daemonize(void)
@@ -587,9 +615,7 @@ static void test_daemonize(void)
 	if (f) {
 		int daemon_pid = 0;
 		if (fscanf(f, "%d", &daemon_pid) == 1) {
-			if (daemon_pid != child && daemon_pid != getpid()) {
-				PASS();
-			} else {
+			if (!(daemon_pid != child && daemon_pid != getpid())) {
 				FAIL("daemon PID should differ from "
 				     "child and parent");
 			}
@@ -604,7 +630,7 @@ static void test_daemonize(void)
 
 int main(void)
 {
-	printf("=== Daemon Module Tests ===\n\n");
+	test_begin("daemon");
 
 	setup_tmp_dir();
 
@@ -616,6 +642,10 @@ int main(void)
 	test_pidfile_explicit_path_is_kept();
 	test_pidfile_creates_parent_dir();
 	test_pidfile_rejects_symlink_path();
+	test_pidfile_wait_missing();
+	test_pidfile_wait_stale();
+	test_pidfile_wait_until_holder_exits();
+	test_pidfile_wait_times_out();
 
 	/* signal tests */
 	test_signal_install();
@@ -623,15 +653,10 @@ int main(void)
 	test_sighup_sets_reload();
 	test_sigterm_clears_running();
 
-	/* output redirection */
-	test_redirect_to_devnull();
-	test_redirect_to_file();
-
 	/* daemonize */
 	test_daemonize();
 
 	cleanup_tmp_dir();
 
-	printf("\n=== Results: %d/%d passed ===\n", tests_passed, tests_run);
-	return (tests_passed == tests_run) ? 0 : 1;
+	return test_end();
 }

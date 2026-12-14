@@ -21,6 +21,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"os"
@@ -37,7 +38,7 @@ import (
 )
 
 // newRigVerifier mirrors the production wiring in src/verifier/main.go:
-// certificate-verifying AIK store over the rig CA,
+// certificate verifier over the rig CA,
 // strict default config,
 // generated policy loaded from YAML
 func newRigVerifier(t *testing.T, fleet *synth.Fleet) *verify.Verifier {
@@ -48,14 +49,14 @@ func newRigVerifier(t *testing.T, fleet *synth.Fleet) *verify.Verifier {
 	if err := os.WriteFile(caPath, fleet.CA.CertPEM(), 0o600); err != nil {
 		t.Fatalf("write CA cert: %v", err)
 	}
-	aikStore, err := store.NewCertificateStore(filepath.Join(dir, "aiks"), []string{caPath}, true)
+	aikVerifier, err := store.NewCertificateVerifier([]string{caPath}, nil)
 	if err != nil {
-		t.Fatalf("NewCertificateStore: %v", err)
+		t.Fatalf("NewCertificateVerifier: %v", err)
 	}
 
 	// no Close cleanup here:
 	// server.Stop closes the verifier it wraps
-	v := verify.NewVerifier(verify.DefaultConfig(), aikStore)
+	v := verify.NewVerifier(verify.DefaultConfig(), aikVerifier)
 
 	policyYAML, err := fleet.PolicyYAML()
 	if err != nil {
@@ -67,9 +68,6 @@ func newRigVerifier(t *testing.T, fleet *synth.Fleet) *verify.Verifier {
 	}
 	if err := v.LoadPolicy(policyPath); err != nil {
 		t.Fatalf("LoadPolicy: %v", err)
-	}
-	if err := v.SetActivePolicy(synth.PolicyName); err != nil {
-		t.Fatalf("SetActivePolicy: %v", err)
 	}
 	return v
 }
@@ -129,10 +127,13 @@ func startTestServer(t *testing.T, fleet *synth.Fleet) (addr string, clientTLSCf
 	certPath, keyPath := writeServerTLS(t, dir)
 	addr = freePort(t)
 
-	cfg := server.DefaultServerConfig()
-	cfg.Address = addr
-	cfg.CertFile = certPath
-	cfg.KeyFile = keyPath
+	cfg := server.ServerConfig{
+		Address:      addr,
+		CertFile:     certPath,
+		KeyFile:      keyPath,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 10 * time.Second,
+	}
 
 	srv, err := server.NewServer(cfg, newRigVerifier(t, fleet))
 	if err != nil {
@@ -156,7 +157,11 @@ func testFleet(t *testing.T, n int) *synth.Fleet {
 	if err != nil {
 		t.Fatalf("NewCA: %v", err)
 	}
-	fleet, err := synth.NewFleet(ca, n, 2, "")
+	keys, err := synth.GenerateKeyPool(2)
+	if err != nil {
+		t.Fatalf("GenerateKeyPool: %v", err)
+	}
+	fleet, err := synth.NewFleet(ca, n, keys, "")
 	if err != nil {
 		t.Fatalf("NewFleet: %v", err)
 	}
@@ -206,6 +211,34 @@ func TestStormAgainstLiveServer(t *testing.T) {
 	}
 	if rec.ValidUntil == 0 || rec.Agent == "" {
 		t.Errorf("incomplete attestation record: %+v", rec)
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) {
+	return 0, errors.New("no space left on device")
+}
+
+// A write the attestation log refuses fails the run,
+// so a log that lost attestations never passes for a complete one.
+func TestStormFailsOnAttestationLogWriteError(t *testing.T) {
+	fleet := testFleet(t, 2)
+	addr, tlsCfg := startTestServer(t, fleet)
+
+	cfg := &runConfig{
+		Server:   addr,
+		TLS:      tlsCfg,
+		Fleet:    fleet,
+		Agents:   2,
+		Mode:     modeStorm,
+		InFlight: 2,
+		Timeout:  10 * time.Second,
+		AttestW:  failingWriter{},
+	}
+	_, err := run(context.Background(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "no space left") {
+		t.Fatalf("run: %v, want the attestation log write error", err)
 	}
 }
 
@@ -277,6 +310,70 @@ func TestRunAgainstDeadServer(t *testing.T) {
 	}
 	if sum.AgentsNeverOK != 2 {
 		t.Errorf("agents_never_ok = %d, want 2", sum.AgentsNeverOK)
+	}
+}
+
+// -timeout bounds the whole attestation: a server that spends most of it
+// on the handshake and then stays silent fails the round at the deadline,
+// not a full timeout after the handshake.
+func TestAttestOnceTimeoutCoversDialAndExchange(t *testing.T) {
+	certPath, keyPath := writeServerTLS(t, t.TempDir())
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		t.Fatalf("LoadX509KeyPair: %v", err)
+	}
+	const timeout = 600 * time.Millisecond
+	srvCfg := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS13,
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config,
+			error,
+		) {
+			time.Sleep(timeout * 2 / 3)
+			return nil, nil
+		},
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", srvCfg)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			// finish the handshake, then send nothing
+			go func() {
+				defer c.Close()
+				_, _ = io.Copy(io.Discard, c)
+			}()
+		}
+	}()
+
+	pemBytes, err := os.ReadFile(certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(pemBytes)
+	cfg := &runConfig{
+		Server: ln.Addr().String(),
+		TLS: &tls.Config{RootCAs: roots,
+			MinVersion: tls.VersionTLS13},
+		Fleet:   testFleet(t, 1),
+		Timeout: timeout,
+	}
+	start := time.Now()
+	_, err = attestOnce(cfg, cfg.Fleet.Agents[0])
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("attestOnce against a silent server succeeded")
+	}
+	if elapsed > timeout*7/5 {
+		t.Fatalf("attestOnce took %v with -timeout %v",
+			elapsed, timeout)
 	}
 }
 

@@ -3,51 +3,31 @@
 /*
  * Unit tests for the initramfs PCR14 lock helper's pure derivation.
  * Hardware TPM behaviour is covered by the production helper and
- * test-hardware; these tests keep the tag/endian contract pinned in
- * normal unit-test runs.
+ * test-hardware; these tests keep the tag pinned in normal unit-test
+ * runs.
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <openssl/evp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <openssl/types.h>
+
+#include "test.h"
 
 #define HASH_SIZE 32
 
-int lota_initramfs_lock_commit(uint32_t reset_count, uint32_t restart_count,
-			       uint8_t out_digest[HASH_SIZE]);
+int lota_initramfs_lock_commit(uint8_t out_digest[HASH_SIZE]);
+int lota_initramfs_lock_read_baseline(const char *path, uint8_t out[HASH_SIZE]);
 
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-55s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
-
-static int reference_commit(uint32_t reset_count, uint32_t restart_count,
-			    uint8_t out[HASH_SIZE])
+static int reference_commit(uint8_t out[HASH_SIZE])
 {
 	static const char tag[] = "LOTA-PCR14-INITRAMFS-LOCK-v1";
 	EVP_MD_CTX *md;
 	int ok;
-
-	(void)reset_count;
-	(void)restart_count;
 
 	md = EVP_MD_CTX_new();
 	if (!md)
@@ -69,11 +49,11 @@ static void test_commit_matches_reference(void)
 	memset(got, 0, sizeof(got));
 	memset(want, 0, sizeof(want));
 
-	if (lota_initramfs_lock_commit(0x10203040U, 0x50607080U, got) != 0) {
+	if (lota_initramfs_lock_commit(got) != 0) {
 		FAIL("helper derivation failed");
 		return;
 	}
-	if (reference_commit(0x10203040U, 0x50607080U, want) != 0) {
+	if (reference_commit(want) != 0) {
 		FAIL("reference derivation failed");
 		return;
 	}
@@ -81,49 +61,67 @@ static void test_commit_matches_reference(void)
 		FAIL("digest mismatch");
 		return;
 	}
-
-	PASS();
-}
-
-static void test_commit_ignores_clock_counters(void)
-{
-	uint8_t first[HASH_SIZE];
-	uint8_t second[HASH_SIZE];
-
-	TEST("initramfs lock commit ignores TPM clock counters");
-	memset(first, 0, sizeof(first));
-	memset(second, 0, sizeof(second));
-
-	if (lota_initramfs_lock_commit(0, 0, first) != 0 ||
-	    lota_initramfs_lock_commit(0xAABBCCDDU, 0x01020304U, second) != 0) {
-		FAIL("helper derivation failed");
-		return;
-	}
-	if (memcmp(first, second, HASH_SIZE) != 0) {
-		FAIL("clock counters changed initramfs lock digest");
-		return;
-	}
-
-	PASS();
 }
 
 static void test_commit_rejects_null_output(void)
 {
 	TEST("initramfs lock commit rejects NULL output");
-	if (lota_initramfs_lock_commit(1, 2, NULL) != -EINVAL) {
+	if (lota_initramfs_lock_commit(NULL) != -EINVAL) {
 		FAIL("expected -EINVAL");
 		return;
 	}
-	PASS();
+}
+
+static void test_baseline_read_takes_exactly_one_digest(void)
+{
+	static const size_t lens[] = { HASH_SIZE, HASH_SIZE - 1,
+				       HASH_SIZE + 1 };
+	static const int want[] = { 1, 0, 0 };
+	uint8_t buf[HASH_SIZE + 1];
+	uint8_t out[HASH_SIZE];
+	char path[64];
+
+	TEST("a saved baseline is read only at exactly 32 bytes");
+	snprintf(path, sizeof(path), "/tmp/lota-lock-base.%d", (int)getpid());
+	memset(buf, 0x5a, sizeof(buf));
+	for (size_t i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {
+		int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+			      0600);
+
+		if (fd < 0 || write(fd, buf, lens[i]) != (ssize_t)lens[i]) {
+			if (fd >= 0)
+				close(fd);
+			unlink(path);
+			FAIL("could not write the fixture");
+			return;
+		}
+		close(fd);
+		memset(out, 0, sizeof(out));
+		if (lota_initramfs_lock_read_baseline(path, out) != want[i]) {
+			unlink(path);
+			FAIL("a baseline of the wrong length was taken");
+			return;
+		}
+		if (want[i] && memcmp(out, buf, HASH_SIZE) != 0) {
+			unlink(path);
+			FAIL("the baseline bytes were not copied");
+			return;
+		}
+	}
+	unlink(path);
+	if (lota_initramfs_lock_read_baseline("/nonexistent/lota-base", out) !=
+	    0) {
+		FAIL("a missing baseline was not read as absent");
+		return;
+	}
 }
 
 int main(void)
 {
-	printf("=== initramfs lock tests ===\n");
+	test_begin("initramfs lock");
 	test_commit_matches_reference();
-	test_commit_ignores_clock_counters();
 	test_commit_rejects_null_output();
+	test_baseline_read_takes_exactly_one_digest();
 
-	printf("\nResult: %d/%d tests passed\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

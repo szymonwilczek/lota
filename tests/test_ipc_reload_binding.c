@@ -26,6 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "test.h"
 #include "../include/lota_ipc.h"
 #include "../src/agent/agent.h"
 #include "../src/agent/bpf_loader.h"
@@ -35,6 +36,7 @@
 #include "../src/agent/profile.h"
 #include "../src/agent/runtime_image_measure.h"
 #include "../src/agent/tpm.h"
+#include "../src/agent/boot_evidence.h"
 
 /*
  * The daemon's state and the layers below the socket.
@@ -80,6 +82,17 @@ int tpm_bind_profile(struct tpm_context *ctx, const struct profile_paths *paths)
 	return -ENOTSUP;
 }
 
+int boot_evidence_collect(struct tpm_context *tpm, uint32_t pcr_mask,
+			  uint8_t *out, size_t out_size, size_t *out_len)
+{
+	(void)tpm;
+	(void)pcr_mask;
+	(void)out;
+	(void)out_size;
+	(void)out_len;
+	return -ENOTSUP;
+}
+
 /* no TPM: the census refuses, so the bind goes ahead */
 int tpm_aik_slot_census(struct tpm_context *ctx, const char *base_dir,
 			struct profile_aik_slots *out)
@@ -112,6 +125,91 @@ int bpf_loader_unprotect_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
 	return -ENOTSUP;
 }
 
+int bpf_loader_born_protected(struct bpf_loader_ctx *ctx, uint32_t pid,
+			      uint64_t start_ticks)
+{
+	(void)ctx;
+	(void)pid;
+	(void)start_ticks;
+	return 0;
+}
+
+int bpf_loader_get_refusal(struct bpf_loader_ctx *ctx, int pidfd,
+			   uint64_t *at_ns, char *object, size_t len)
+{
+	(void)ctx;
+	(void)pidfd;
+	(void)at_ns;
+	(void)object;
+	(void)len;
+	return -ENOENT;
+}
+
+int bpf_loader_task_instance(struct bpf_loader_ctx *ctx, int pidfd,
+			     uint32_t pid, uint32_t *root_tgid,
+			     uint64_t *root_start_ticks)
+{
+	(void)ctx;
+	(void)pidfd;
+	(void)pid;
+	(void)root_tgid;
+	(void)root_start_ticks;
+	return 0;
+}
+
+int bpf_loader_instance_stopped_ms(struct bpf_loader_ctx *ctx, uint32_t pid,
+				   uint64_t *ms)
+{
+	(void)ctx;
+	(void)pid;
+	*ms = 0;
+	return 0;
+}
+
+int bpf_loader_adopt_instance_member(struct bpf_loader_ctx *ctx, uint32_t pid,
+				     struct bpf_instance_member *member)
+{
+	(void)ctx;
+	(void)pid;
+	(void)member;
+	return 0;
+}
+
+int bpf_loader_exec_history(struct bpf_loader_ctx *ctx,
+			    int (*alive)(uint32_t tgid, uint64_t start_ticks),
+			    struct lota_exec_history_key **keys,
+			    struct lota_exec_history_val **vals, size_t *n)
+{
+	(void)ctx;
+	(void)alive;
+	*keys = NULL;
+	*vals = NULL;
+	*n = 0;
+	return -ENOENT;
+}
+
+int bpf_loader_instance_actors(struct bpf_loader_ctx *ctx,
+			       int (*alive)(uint32_t tgid,
+					    uint64_t start_ticks),
+			       struct lota_instance_actor_key **keys,
+			       struct lota_instance_actor_val **vals, size_t *n)
+{
+	(void)ctx;
+	(void)alive;
+	*keys = NULL;
+	*vals = NULL;
+	*n = 0;
+	return -ENOENT;
+}
+
+int bpf_loader_get_extended_stats(struct bpf_loader_ctx *ctx,
+				  struct bpf_extended_stats *stats)
+{
+	(void)ctx;
+	memset(stats, 0, sizeof(*stats));
+	return 0;
+}
+
 int dbus_get_fd(struct dbus_context *ctx)
 {
 	(void)ctx;
@@ -125,10 +223,9 @@ int dbus_process(struct dbus_context *ctx, uint64_t timeout_us)
 	return 0;
 }
 
-void dbus_emit_status_changed(struct dbus_context *ctx, uint32_t flags)
+void dbus_emit_status_changed(struct dbus_context *ctx)
 {
 	(void)ctx;
-	(void)flags;
 }
 
 void dbus_emit_attestation_result(struct dbus_context *ctx, bool success)
@@ -143,11 +240,6 @@ void dbus_emit_mode_changed(struct dbus_context *ctx, uint8_t mode)
 	(void)mode;
 }
 
-void dbus_emit_rotation_changed(struct dbus_context *ctx)
-{
-	(void)ctx;
-}
-
 /* No enrollment on disk, which is the state a first session finds */
 int enroll_state_load_path(const char *path, struct enroll_state *out)
 {
@@ -156,16 +248,31 @@ int enroll_state_load_path(const char *path, struct enroll_state *out)
 	return -ENOENT;
 }
 
-int lota_runtime_measure_pid(pid_t pid,
-			     uint8_t out_digest[LOTA_RUNTIME_IMAGE_DIGEST_SIZE],
-			     struct lota_runtime_measure_coverage *cov,
-			     struct lota_runtime_measure_failure *fail)
+int lota_runtime_measure_pid_objects(
+	pid_t pid, uint8_t out_digest[LOTA_RUNTIME_IMAGE_DIGEST_SIZE],
+	struct lota_runtime_measure_coverage *cov,
+	struct lota_runtime_measure_failure *fail,
+	struct lota_rt_object_record *objs, size_t *n_objs)
 {
 	(void)pid;
 	(void)out_digest;
 	(void)cov;
 	(void)fail;
+	(void)objs;
+	if (n_objs)
+		*n_objs = 0;
 	return -ENOTSUP;
+}
+
+void lota_rt_measure_round_begin(void)
+{
+}
+
+int lota_rt_measure_round_end(size_t *released)
+{
+	if (released)
+		*released = 0;
+	return 0;
 }
 
 int lota_runtime_coverage_pid(pid_t pid,
@@ -184,26 +291,6 @@ void lota_rt_failure_reason(const struct lota_runtime_measure_failure *fail,
 	if (buf && buflen)
 		buf[0] = '\0';
 }
-
-static int tests_run;
-static int tests_passed;
-
-#define TEST(name)                                         \
-	do {                                               \
-		tests_run++;                               \
-		printf("  [%2d] %-58s ", tests_run, name); \
-	} while (0)
-
-#define PASS()                    \
-	do {                      \
-		tests_passed++;   \
-		printf("PASS\n"); \
-	} while (0)
-
-#define FAIL(msg)                          \
-	do {                               \
-		printf("FAIL: %s\n", msg); \
-	} while (0)
 
 /* The publisher a title names in these tests, and its hex form */
 static const uint8_t test_profile_id[32] = {
@@ -376,7 +463,7 @@ static void profile_forget(struct attest_target *target)
 {
 	char base[64];
 
-	profile_consent_forget(&target->paths);
+	unlink(target->paths.consent);
 	rmdir(target->paths.dir);
 	snprintf(base, sizeof(base), "/tmp/lota-reload-%d.profiles",
 		 (int)getpid());
@@ -534,7 +621,6 @@ static void test_binding_survives_reload(struct ipc_context *ctx,
 		goto out;
 	}
 
-	PASS();
 out:
 	close(title_fd);
 	close(loop_fd);
@@ -581,7 +667,6 @@ static void test_removed_publisher_unbinds(struct ipc_context *ctx,
 		goto out;
 	}
 
-	PASS();
 out:
 	close(title_fd);
 	close(loop_fd);
@@ -593,17 +678,17 @@ int main(void)
 	struct ipc_context ctx;
 	int listen_fd;
 
-	printf("=== IPC publisher-reload binding tests ===\n\n");
+	test_begin("ipc reload binding");
 
 	listen_fd = listener_open();
 	if (listen_fd < 0) {
-		printf("SKIP: cannot create a Unix socket in /tmp (%s)\n",
-		       strerror(-listen_fd));
+		SKIP("cannot create a Unix socket in /tmp (%s)",
+		     strerror(-listen_fd));
 		return 0;
 	}
 
 	if (ipc_init_activated(&ctx, listen_fd) < 0) {
-		printf("SKIP: ipc_init_activated failed\n");
+		SKIP("ipc_init_activated failed");
 		close(listen_fd);
 		unlink(test_socket);
 		return 0;
@@ -613,7 +698,7 @@ int main(void)
 	rebuilt = calloc(1, sizeof(*rebuilt));
 	replacement = calloc(1, sizeof(*replacement));
 	if (!profiles || !rebuilt || !replacement) {
-		printf("FAIL: out of memory\n");
+		FAIL("out of memory");
 		ipc_cleanup(&ctx);
 		free(profiles);
 		free(rebuilt);
@@ -625,7 +710,7 @@ int main(void)
 	if (profile_init(profiles) < 0 ||
 	    profile_init_id(rebuilt, test_profile_hex) < 0 ||
 	    profile_init_id(replacement, other_profile_hex) < 0) {
-		printf("SKIP: cannot record consent under /tmp\n");
+		SKIP("cannot record consent under /tmp");
 		ipc_cleanup(&ctx);
 		free(profiles);
 		free(rebuilt);
@@ -647,6 +732,5 @@ int main(void)
 	free(replacement);
 	unlink(test_socket);
 
-	printf("\n=== %d/%d passed ===\n", tests_passed, tests_run);
-	return tests_passed == tests_run ? 0 : 1;
+	return test_end();
 }

@@ -1,12 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (C) 2026 Szymon Wilczek */
-/*
- * Attestation target list.
- * See attest_targets.h for what a target is.
- *
- * No logging and no TPM here: the loop reports what this produced, including
- * the reason anchor yielded no profile, so the list itself stays testable.
- */
+/* Attestation target list; see attest_targets.h */
 
 #include <errno.h>
 #include <stddef.h>
@@ -14,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "attest.h"
 #include "attest_targets.h"
 
 bool attest_target_should_announce_wait(struct attest_target *t)
@@ -39,10 +34,7 @@ enum attest_renew_say attest_target_resolve_renew(struct attest_target *t,
 	was = t->auto_renew;
 	t->auto_renew = t->has_profile && rec_server && rec_server[0];
 
-	/*
-	 * No stale endpoint on a target that cannot renew;
-	 * a changed endpoint is logged again.
-	 */
+	/* one that cannot renew keeps no endpoint; a changed one logs again */
 	if (t->auto_renew) {
 		if (strcmp(t->renew_ca, rec_server) != 0 ||
 		    t->renew_ca_port != rec_port)
@@ -104,11 +96,7 @@ bool attest_target_should_announce_renew_move(struct attest_target *t)
 }
 
 /*
- * Same publisher as before the reload.
- *
- * The identity is the trust anchor's key, so a publisher that moved its CA
- * or its verifier is still the one this list was holding state for.
- * A target without a profile has no identity to compare and falls back to
+ * The identity is the trust anchor's key; a target without a profile compares
  * where it reports.
  */
 static bool same_target(const struct attest_target *a,
@@ -121,8 +109,7 @@ static bool same_target(const struct attest_target *a,
 	return strcmp(a->server, b->server) == 0 && a->port == b->port;
 }
 
-/* What the loop knows and the file does not: the schedule,
- * the failure state and the session count the IPC layer maintains here */
+/* What the loop holds and the file does not */
 static void carry_live_state(struct attest_target *to,
 			     const struct attest_target *from)
 {
@@ -133,7 +120,9 @@ static void carry_live_state(struct attest_target *to,
 	to->backoff_sec = from->backoff_sec;
 	to->last_success = from->last_success;
 	to->key_mismatch_announced = from->key_mismatch_announced;
+	to->cert_unreadable_announced = from->cert_unreadable_announced;
 	to->auth_fail_announced = from->auth_fail_announced;
+	to->shared_key_announced = from->shared_key_announced;
 	to->attested = from->attested;
 	to->valid_until = from->valid_until;
 	to->auto_renew = from->auto_renew;
@@ -144,42 +133,159 @@ static void carry_live_state(struct attest_target *to,
 	to->enroll_pending = from->enroll_pending;
 	to->enroll_backoff = from->enroll_backoff;
 	to->next_enroll_ms = from->next_enroll_ms;
+	to->reenrolling = from->reenrolling;
+	to->reenroll_refused_announced = from->reenroll_refused_announced;
+	to->reenroll_backoff = from->reenroll_backoff;
+	to->next_reenroll_ms = from->next_reenroll_ms;
+	to->protected_terminated = from->protected_terminated;
 }
 
-int attest_targets_reload(const char *config_path, const char *server, int port,
-			  const char *ca_cert, int interval_sec,
-			  struct attest_target *targets, size_t max,
-			  size_t *count)
+enum attest_cert_say attest_target_note_cert_match(struct attest_target *t,
+						   int match_rc)
 {
-	struct lota_config *fresh;
+	if (match_rc == -EKEYREJECTED) {
+		t->cert_unreadable_announced = false;
+		if (t->key_mismatch_announced)
+			return ATTEST_CERT_SILENT;
+		t->key_mismatch_announced = true;
+		return ATTEST_CERT_MISMATCH;
+	}
+
+	if (match_rc < 0) {
+		if (t->cert_unreadable_announced)
+			return ATTEST_CERT_SILENT;
+		t->cert_unreadable_announced = true;
+		return ATTEST_CERT_UNREADABLE;
+	}
+
+	t->cert_unreadable_announced = false;
+	if (!t->key_mismatch_announced)
+		return ATTEST_CERT_SILENT;
+	t->key_mismatch_announced = false;
+	return ATTEST_CERT_MATCHES_AGAIN;
+}
+
+enum attest_reenroll attest_target_reenroll_decide(struct attest_target *t,
+						   int consent_rc,
+						   uint64_t now_ms)
+{
+	if (consent_rc < 0) {
+		t->reenrolling = false;
+		if (t->reenroll_refused_announced)
+			return ATTEST_REENROLL_REFUSED_SILENT;
+		t->reenroll_refused_announced = true;
+		return ATTEST_REENROLL_REFUSED;
+	}
+
+	t->reenroll_refused_announced = false;
+	t->reenrolling = true;
+	return now_ms < t->next_reenroll_ms ? ATTEST_REENROLL_WAIT :
+					      ATTEST_REENROLL_NOW;
+}
+
+/* Seconds before the next attempt, doubling per failure counted in @backoff */
+static int backoff_next(int *backoff)
+{
+	int shift = *backoff > 5 ? 5 : *backoff;
+	int delay = ATTEST_BACKOFF_BASE_SEC * (1 << shift);
+
+	(*backoff)++;
+	return delay > MAX_BACKOFF_SECONDS ? MAX_BACKOFF_SECONDS : delay;
+}
+
+static int wait_until(const struct attest_target *t, uint64_t due_ms,
+		      uint64_t now_ms)
+{
+	if (due_ms <= now_ms)
+		return t->interval;
+	return (int)((due_ms - now_ms + 999) / 1000);
+}
+
+int attest_target_enroll_failed(struct attest_target *t, uint64_t now_ms)
+{
+	int delay = backoff_next(&t->enroll_backoff);
+
+	t->next_enroll_ms = now_ms + (uint64_t)delay * 1000;
+	return delay;
+}
+
+int attest_target_enroll_wait(const struct attest_target *t, uint64_t now_ms)
+{
+	return wait_until(t, t->next_enroll_ms, now_ms);
+}
+
+int attest_target_renew_failed(struct attest_target *t, uint64_t now_ms)
+{
+	int delay = backoff_next(&t->renew_backoff);
+
+	if (delay < t->interval)
+		delay = t->interval;
+	t->next_renew_ms = now_ms + (uint64_t)delay * 1000;
+	return delay;
+}
+
+int attest_target_reenroll_failed(struct attest_target *t, uint64_t now_ms)
+{
+	int delay = backoff_next(&t->reenroll_backoff);
+
+	t->next_reenroll_ms = now_ms + (uint64_t)delay * 1000;
+	return delay;
+}
+
+int attest_target_reenroll_wait(const struct attest_target *t, uint64_t now_ms)
+{
+	if (!t->reenrolling)
+		return t->interval;
+	return wait_until(t, t->next_reenroll_ms, now_ms);
+}
+
+void attest_target_reenroll_clear(struct attest_target *t)
+{
+	t->reenrolling = false;
+	t->reenroll_refused_announced = false;
+	t->reenroll_backoff = 0;
+	t->next_reenroll_ms = 0;
+}
+
+bool attest_targets_take_wakeups(struct attest_target *targets, size_t count,
+				 uint64_t now_ms)
+{
+	bool asked = false;
+
+	for (size_t i = 0; i < count; i++) {
+		if (!targets[i].enroll_pending && !targets[i].session_changed)
+			continue;
+		targets[i].enroll_pending = false;
+		targets[i].session_changed = false;
+		targets[i].next_due_ms = now_ms;
+		asked = true;
+	}
+	return asked;
+}
+
+int attest_targets_rebuild(const struct lota_config *cfg, const char *server,
+			   int port, const char *ca_cert, int interval_sec,
+			   struct attest_target *targets, size_t max,
+			   size_t *count)
+{
 	struct attest_target *rebuilt;
 	size_t n = 0;
 	int ret;
 
-	if (!config_path || !targets || !count || max == 0)
+	if (!targets || !count || max == 0)
 		return -EINVAL;
 
-	/* Both are far too large for this frame, and neither may touch what
-	 * the loop is using until the whole rebuild has succeeded */
-	fresh = config_new();
+	/* the live list stays as it is until the whole rebuild has succeeded */
 	rebuilt = calloc(max, sizeof(*rebuilt));
-	if (!fresh || !rebuilt) {
-		ret = -ENOMEM;
-		goto out;
-	}
+	if (!rebuilt)
+		return -ENOMEM;
 
-	ret = config_load(fresh, config_path);
-	if (ret < 0)
-		goto out;
-
-	ret = attest_targets_build(fresh, server, port, ca_cert, interval_sec,
+	ret = attest_targets_build(cfg, server, port, ca_cert, interval_sec,
 				   rebuilt, max, &n);
 	if (ret < 0) {
 		/*
-		 * A file that names no publisher and no single verifier is
-		 * an operator with nothing configured, which is a state
-		 * and not a failure.
-		 * Every other error leaves the list alone.
+		 * Nothing configured is a state: it empties the list. Every
+		 * other error leaves the list alone.
 		 */
 		if (ret != -EINVAL)
 			goto out;
@@ -200,8 +306,33 @@ int attest_targets_reload(const char *config_path, const char *server, int port,
 	ret = 0;
 
 out:
-	config_free(fresh);
 	free(rebuilt);
+	return ret;
+}
+
+int attest_targets_reload(const char *config_path, const char *server, int port,
+			  const char *ca_cert, int interval_sec, bool pinned,
+			  struct attest_target *targets, size_t max,
+			  size_t *count)
+{
+	struct lota_config *fresh;
+	int ret;
+
+	if (!config_path || !targets || !count || max == 0)
+		return -EINVAL;
+
+	fresh = config_new();
+	if (!fresh)
+		return -ENOMEM;
+
+	ret = config_load(fresh, config_path);
+	if (ret == 0 && pinned && fresh->profile_count > 0)
+		ret = -ENOTUNIQ;
+	if (ret == 0)
+		ret = attest_targets_rebuild(fresh, server, port, ca_cert,
+					     interval_sec, targets, max, count);
+
+	config_free(fresh);
 	return ret;
 }
 
@@ -237,14 +368,13 @@ int attest_targets_build(const struct lota_config *cfg, const char *server,
 				p->pin_sha256[0] &&
 				lota_pin_sha256_parse(p->pin_sha256,
 						      out[n].pin_sha256) == 0;
-			/* profile without its own cadence keeps the host's */
 			out[n].interval = p->attest_interval ?
 						  p->attest_interval :
 						  interval_sec;
 			n++;
 		}
 	} else {
-		if (!server)
+		if (!server || !server[0])
 			return -EINVAL;
 
 		snprintf(out[n].server, sizeof(out[n].server), "%s", server);
@@ -261,8 +391,8 @@ int attest_targets_build(const struct lota_config *cfg, const char *server,
 		int ret;
 
 		/*
-		 * Label from the configuration only; the enrolled endpoint
-		 * lives in the --enroll record, which this list never reads.
+		 * From the configuration only: the enrolled endpoint lives in
+		 * the --enroll record, which this list never reads.
 		 */
 		if (out[i].token_only)
 			snprintf(out[i].label, sizeof(out[i].label),
