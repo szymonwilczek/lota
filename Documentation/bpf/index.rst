@@ -48,8 +48,9 @@ After the load, in this order:
 #. The startup policy writes ``lota_config`` (`Mode and switches`_).
 #. Each program is attached. The start fails when one does not attach, or
    when any of ``lota_ptrace_access_check``, ``lota_ptrace_traceme``,
-   ``lota_agent_exit``, ``lota_no_core``, ``lota_agent_moved``,
-   ``lota_stop_change`` and ``lota_stop_again`` is missing from the object.
+   ``lota_agent_exit``, ``lota_agent_oom``, ``lota_no_core``,
+   ``lota_agent_moved``, ``lota_stop_change`` and ``lota_stop_again`` is
+   missing from the object.
 
 Mode and switches
 =================
@@ -211,6 +212,12 @@ Processes and signals
   process. The kernel skips a tracing program on a CPU where a run of it was
   preempted, so an agent that stops, crashes or is ended by its watchdog has
   ``lsm/bpf`` do the same first (`The bpf syscall`_).
+
+``tp_btf/mark_victim``
+  When the OOM killer takes the agent, sends ``SIGKILL`` to every protected
+  process, before the agent can give up its memory. The kernel takes one
+  victim at a time, so this program is not skipped. It can send no signal
+  from a kernel thread that ran out of memory.
 
 ``lsm/task_free``
   Removes a protected process from ``protected_pids`` when its group leader

@@ -79,11 +79,15 @@ in :doc:`../bpf/index`.
 
 When the agent stops, crashes or is ended by its watchdog, it has ``lsm/bpf``
 send ``SIGKILL`` to every protected process first: nothing the agent vouched
-for outlives it. When the kernel ends the agent, as for want of memory,
+for outlives it. When the kernel's OOM killer takes the agent,
+``tp_btf/mark_victim`` sends it.
+
+When the kernel ends the agent in another way, as when a kernel thread runs
+the OOM killer or the agent makes a system call its seccomp filter forbids,
 ``tp_btf/sched_process_exit`` sends it. The kernel skips that program on a CPU
 where a run of it was preempted, which happens when many threads exit there,
 and protected processes then outlive the agent. The unit's
-``OOMScoreAdjust=-900`` makes such an end unlikely.
+``OOMScoreAdjust=-900`` makes the OOM killer unlikely to take it.
 
 What protection does not reach
 ------------------------------

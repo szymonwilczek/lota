@@ -3018,6 +3018,27 @@ int BPF_PROG(lota_agent_exit, struct task_struct *task, bool group_dead)
 }
 
 /* ======================================================================
+ * The OOM killer takes the agent
+ *
+ * The agent gets no turn to ask lota_bpf. The kernel takes one victim at
+ * a time under oom_lock, so no run of this program is preempted by another
+ * and none is skipped. The agent is still there when this returns: it runs
+ * this itself, or the kernel holds its task_lock, which it needs to give up
+ * its memory.
+ * bpf_send_signal_task() refuses a kernel thread: where one ran out of memory,
+ * only lota_agent_exit is left.
+ * ====================================================================== */
+SEC("tp_btf/mark_victim")
+int BPF_PROG(lota_agent_oom, struct task_struct *task, uid_t uid)
+{
+	(void)uid;
+
+	if (is_lota_agent_task(task))
+		kill_instances(0);
+	return 0;
+}
+
+/* ======================================================================
  * Tracepoint: signal_deliver
  *
  * A core file is a read of the memory the hooks guard, and a terminal's ^\ or

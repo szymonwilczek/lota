@@ -1288,9 +1288,13 @@ int bpf_loader_attach(struct bpf_loader_ctx *ctx)
 		return -EALREADY;
 
 	static const char *const required_programs[] = {
-		"lota_ptrace_access_check", "lota_ptrace_traceme",
-		"lota_agent_exit",	    "lota_no_core",
-		"lota_agent_moved",	    "lota_stop_change",
+		"lota_ptrace_access_check",
+		"lota_ptrace_traceme",
+		"lota_agent_exit",
+		"lota_agent_oom",
+		"lota_no_core",
+		"lota_agent_moved",
+		"lota_stop_change",
 		"lota_stop_again",
 	};
 	const size_t required_count =
