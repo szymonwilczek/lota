@@ -213,7 +213,9 @@ Processes and signals
 ``lsm/task_free``
   Removes a protected process from ``protected_pids`` when its group leader
   is freed. A ``clone`` that fails before the new task has a PID of its own
-  frees a copy that carries its creator's; it removes nothing.
+  frees a copy that carries its creator's; it removes nothing. Nor does a
+  leader whose PID and start tick a live process has: the entry is then that
+  process's.
 
 Sockets
 -------

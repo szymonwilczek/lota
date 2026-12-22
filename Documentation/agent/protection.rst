@@ -45,6 +45,11 @@ process or thread. The agent adds the children to its protected set when
 it next looks at it. A process leaves the set when it exits, or when the
 kernel's map no longer names it under its start time.
 
+A process is named by its PID and the clock tick it started in, 10 ms on
+the kernels supported. One that takes the PID of a protected process within
+the tick the first started in is taken for it, and stays protected until it
+exits itself.
+
 What protection enforces
 ========================
 
@@ -91,12 +96,6 @@ LSM judges. ``brk()`` under ``personality(READ_IMPLIES_EXEC)`` returns
 executable memory with ``block_anon_exec`` set, and a write through
 ``/proc/self/mem`` changes a page of code that is mapped read-only. The
 digest of the title does not change with either.
-
-A process is named by its PID and the clock tick it started in, 10 ms on
-the kernels supported. One that takes the PID of a protected process within
-the tick the first started in is taken for it until the first is freed, and
-loses its own entry then. Choosing a PID takes ``CAP_CHECKPOINT_RESTORE`` or
-``CAP_SYS_ADMIN``.
 
 Root is outside what protection promises (:doc:`../security/threat-model`).
 It can sample the title's stack with ``perf_event_open()``, page the title

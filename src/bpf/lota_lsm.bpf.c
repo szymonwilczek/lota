@@ -3017,12 +3017,28 @@ int BPF_PROG(lota_no_core, int sig, struct kernel_siginfo *info,
  *
  * A freed group leader takes its protected_pids entry with it. A copy
  * freed by a clone that failed before it had a pid of its own carries
- * its creator's and takes nothing.
+ * its creator's and takes nothing, and neither does a leader whose PID
+ * and start tick a live process has.
  * ====================================================================== */
+static __always_inline int identity_in_use(u32 tgid, u64 start_ticks)
+{
+	struct task_struct *task;
+	int in_use;
+
+	task = bpf_task_from_pid(tgid);
+	if (!task)
+		return 0;
+	in_use = BPF_CORE_READ(task, tgid) == tgid &&
+		 get_task_start_ticks(task) == start_ticks;
+	bpf_task_release(task);
+	return in_use;
+}
+
 SEC("lsm/task_free")
 int BPF_PROG(lota_task_free, struct task_struct *task)
 {
 	u64 start_ticks = 0;
+	int registered;
 	int is_leader;
 	u32 tgid;
 
@@ -3030,11 +3046,15 @@ int BPF_PROG(lota_task_free, struct task_struct *task)
 		return 0;
 
 	is_leader = BPF_CORE_READ(task, group_leader) == task;
-	if (!lota_free_ends_protection(is_leader,
-				       is_registered_task(task, &start_ticks)))
+	registered = is_registered_task(task, &start_ticks);
+	if (!is_leader || !registered)
 		return 0;
 
 	tgid = BPF_CORE_READ(task, tgid);
+	if (!lota_free_ends_protection(is_leader, registered,
+				       identity_in_use(tgid, start_ticks)))
+		return 0;
+
 	bpf_map_delete_elem(&protected_pids, &tgid);
 	return 0;
 }
