@@ -141,6 +141,27 @@ static struct {
 static int g_refusal_pidfd = -1;
 static __u64 g_refusal_flags;
 
+/* instance_stops with room for one record, or for none */
+#define FAKE_STOPS_FD 12
+struct fake_root {
+	uint64_t start_ticks;
+	uint32_t tgid;
+	uint32_t pad;
+};
+struct fake_stops {
+	uint32_t lock;
+	uint32_t stopped_threads;
+	uint64_t since_ns;
+	uint64_t total_ns;
+	uint64_t made_ns;
+	uint32_t inherited;
+	uint32_t root_tgid;
+};
+static struct fake_root g_stops_root;
+static struct fake_stops g_stops;
+static int g_stops_held;
+static int g_stops_full;
+
 static struct {
 	size_t ksz;
 	size_t vsz;
@@ -209,6 +230,13 @@ int __wrap_bpf_map_lookup_elem_flags(int fd, const void *key, void *value,
 				     __u64 flags)
 {
 	g_refusal_flags = flags;
+	if (fd == FAKE_STOPS_FD && g_stops_held &&
+	    memcmp(key, &g_stops_root, sizeof(g_stops_root)) == 0) {
+		memcpy(value, &g_stops, sizeof(g_stops));
+		return 0;
+	}
+	if (fd == FAKE_MAP_FD)
+		return __wrap_bpf_map_lookup_elem(fd, key, value);
 	if (fd != FAKE_REFUSAL_FD || *(const int *)key != g_refusal_pidfd) {
 		errno = ENOENT;
 		return -ENOENT;
@@ -225,6 +253,11 @@ int __wrap_bpf_map_delete_elem(int fd, const void *key)
 		g_task_marked = 0;
 		return 0;
 	}
+	if (fd == FAKE_STOPS_FD && g_stops_held &&
+	    memcmp(key, &g_stops_root, sizeof(g_stops_root)) == 0) {
+		g_stops_held = 0;
+		return 0;
+	}
 	if (at < 0)
 		return -ENOENT;
 	g_map.gone[at] = 1;
@@ -235,10 +268,26 @@ int __wrap_bpf_map_delete_elem(int fd, const void *key)
 int __wrap_bpf_map_update_elem(int fd, const void *key, const void *value,
 			       __u64 flags)
 {
-	(void)key;
-	(void)value;
-	(void)flags;
+	if (fd == FAKE_STOPS_FD) {
+		if (flags == BPF_NOEXIST && (g_stops_held || g_stops_full)) {
+			errno = g_stops_held ? EEXIST : E2BIG;
+			return -errno;
+		}
+		memcpy(&g_stops_root, key, sizeof(g_stops_root));
+		memcpy(&g_stops, value, sizeof(g_stops));
+		g_stops_held = 1;
+		return 0;
+	}
+	if (fd == FAKE_MAP_FD && g_map.n < FAKE_MAP_SLOTS) {
+		int at = fake_map_find(key);
 
+		if (at >= 0)
+			g_map.gone[at] = 1;
+		memcpy(g_map.keys[g_map.n], key, g_map.ksz);
+		memcpy(g_map.vals[g_map.n], value, g_map.vsz);
+		g_map.n++;
+		return 0;
+	}
 	if (fd == FAKE_SLOT_FD)
 		return 0;
 	if (fd == FAKE_PIN_FD) {
@@ -454,6 +503,100 @@ static void test_pid_protected(void)
 	TEST("an entry under the process's start time protects it");
 	if (bpf_loader_pid_protected(&ctx, pid) != 1)
 		FAIL("expected: bpf_loader_pid_protected(&ctx, pid) == 1");
+}
+
+/* the stopped time is read under the name an exec from any thread keeps */
+static void test_stopped_ms(void)
+{
+	struct fake_root root = { own_start_ticks() - 1, (uint32_t)getpid(),
+				  0 };
+	struct fake_stops stops = { .total_ns = 1100000000ULL };
+	struct bpf_loader_ctx ctx;
+	uint64_t ms = 1;
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.loaded = true;
+	ctx.instance_fd = FAKE_TASK_FD;
+	ctx.instance_stops_fd = FAKE_MAP_FD;
+	g_task_marked = 0;
+
+	fake_map_reset(sizeof(root), sizeof(stops));
+	fake_map_put(&root, &stops);
+	TEST("the stopped time of an earlier process is not a successor's");
+	if (bpf_loader_instance_stopped_ms(&ctx, root.tgid, &ms) != 0 ||
+	    ms != 0)
+		FAIL("expected: 0 ms, got %llu", (unsigned long long)ms);
+
+	fake_map_reset(sizeof(root), sizeof(stops));
+	root.start_ticks++;
+	fake_map_put(&root, &stops);
+	g_refusal_flags = 0;
+	TEST("a root's stopped time is read under its PID and start time");
+	if (bpf_loader_instance_stopped_ms(&ctx, root.tgid, &ms) != 0 ||
+	    ms != 1100 || g_refusal_flags != BPF_F_LOCK)
+		FAIL("expected: 1100 ms under the lock, got %llu",
+		     (unsigned long long)ms);
+}
+
+/* a refused process leaves nothing in instance_stops, whatever it did there */
+static void test_stops_record(void)
+{
+	uint32_t pid = (uint32_t)getpid();
+	uint64_t earlier = own_start_ticks() - 1;
+	struct bpf_loader_ctx ctx;
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.loaded = true;
+	ctx.born_protected_fd = -1;
+	ctx.instance_fd = FAKE_TASK_FD;
+	ctx.instance_stops_fd = FAKE_STOPS_FD;
+	ctx.protected_pids_fd = FAKE_MAP_FD;
+
+	fake_map_reset(sizeof(pid), sizeof(earlier));
+	g_stops_held = 0;
+	g_stops_full = 1;
+	TEST("no room to count the stopped time refuses the protection");
+	if (bpf_loader_protect_pid(&ctx, pid) != -E2BIG ||
+	    bpf_loader_pid_protected(&ctx, pid) != 0)
+		FAIL("expected: -E2BIG and no entry");
+
+	g_stops_full = 0;
+	TEST("protecting a process makes its stopped-time record");
+	if (bpf_loader_protect_pid(&ctx, pid) != 1 || !g_stops_held ||
+	    g_stops.made_ns == 0 || g_stops.root_tgid != pid ||
+	    bpf_loader_pid_protected(&ctx, pid) != 1)
+		FAIL("expected: 1, a named record and an entry");
+
+	g_stops.stopped_threads = 1;
+	TEST("refusing it takes the record of a thread standing stopped");
+	if (bpf_loader_refuse_pid(&ctx, pid) != 0 || g_stops_held ||
+	    bpf_loader_pid_protected(&ctx, pid) != 0)
+		FAIL("expected: 0, no record and no entry");
+
+	(void)bpf_loader_protect_pid(&ctx, pid);
+	g_stops.inherited = 1;
+	g_stops.stopped_threads = 1;
+	TEST("a record another process was born under outlives a refusal");
+	if (bpf_loader_refuse_pid(&ctx, pid) != 0 || !g_stops_held ||
+	    g_stops.stopped_threads != 1)
+		FAIL("expected: 0 and the record as it was");
+
+	g_stops.inherited = 0;
+	g_stops.total_ns = 5;
+	TEST("a record from before is found, not made");
+	if (bpf_loader_protect_pid(&ctx, pid) != 0 || g_stops.total_ns != 5)
+		FAIL("expected: 0 and the total kept");
+
+	TEST("withdrawing leaves the count to the thread that stands");
+	if (bpf_loader_unprotect_pid(&ctx, pid) != 0 || !g_stops_held ||
+	    g_stops.stopped_threads != 1 || g_stops.total_ns != 5)
+		FAIL("expected: 0 and the record as it was");
+
+	fake_map_put(&pid, &earlier);
+	g_stops_root = (struct fake_root){ earlier, pid, 0 };
+	TEST("withdrawing from a process that has gone takes its record");
+	if (bpf_loader_unprotect_pid(&ctx, pid) != 0 || g_stops_held)
+		FAIL("expected: 0 and no record");
 }
 
 static void test_refusal(void)
@@ -725,6 +868,8 @@ int main(void)
 	test_instance_actors_walk();
 	test_born_protected();
 	test_pid_protected();
+	test_stopped_ms();
+	test_stops_record();
 	test_refusal();
 	test_pin_answer();
 

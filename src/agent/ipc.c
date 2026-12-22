@@ -2892,11 +2892,24 @@ static int protect_target_live(int pidfd, uint32_t pid, uint64_t *ticks)
 	return 0;
 }
 
+/* undo bpf_loader_protect_pid(), which returned @made, for a refused @pid */
+static void protect_take_back(uint32_t pid, int made)
+{
+	int ret = made ? bpf_loader_refuse_pid(&g_agent.bpf_ctx, pid) :
+			 bpf_loader_unprotect_pid(&g_agent.bpf_ctx, pid);
+
+	/* lota_task_free drops the entry of a process that exited */
+	if (ret < 0 && ret != -ENOENT)
+		lota_err("Failed to withdraw protection from PID %u: %s", pid,
+			 strerror(-ret));
+}
+
 static void protect_peer(struct ipc_client *client, int pidfd, uint32_t pid)
 {
 	uint32_t *new_pids = NULL;
 	int new_count = 0;
 	uint64_t ticks = 0;
+	int made;
 	int ret;
 
 	if (check_protect_pid_rate_limit(client->peer_uid) < 0) {
@@ -2961,10 +2974,17 @@ static void protect_peer(struct ipc_client *client, int pidfd, uint32_t pid)
 		return;
 	}
 
-	ret = bpf_loader_protect_pid(&g_agent.bpf_ctx, pid);
-	if (ret < 0) {
+	made = bpf_loader_protect_pid(&g_agent.bpf_ctx, pid);
+	if (made == -E2BIG) {
+		lota_warn("Refusing PROTECT_PID %u: no room to protect it or "
+			  "to count its stopped time",
+			  pid);
+		build_error_response(client, LOTA_IPC_ERR_BAD_REQUEST);
+		return;
+	}
+	if (made < 0) {
 		lota_err("Failed to protect PID %u (IPC): %s", pid,
-			 strerror(-ret));
+			 strerror(-made));
 		build_error_response(client, LOTA_IPC_ERR_INTERNAL);
 		return;
 	}
@@ -2976,10 +2996,7 @@ static void protect_peer(struct ipc_client *client, int pidfd, uint32_t pid)
 	 */
 	if (protect_target_untraced(pid) < 0 ||
 	    protect_target_live(pidfd, pid, &ticks) < 0) {
-		if (bpf_loader_unprotect_pid(&g_agent.bpf_ctx, pid) < 0)
-			lota_err("Failed to withdraw protection from "
-				 "PID %u",
-				 pid);
+		protect_take_back(pid, made);
 		build_error_response(client, LOTA_IPC_ERR_ACCESS_DENIED);
 		return;
 	}
@@ -2989,7 +3006,7 @@ static void protect_peer(struct ipc_client *client, int pidfd, uint32_t pid)
 			  &new_count);
 	if (ret < 0) {
 		lota_err("PID set update failed: %s", strerror(-ret));
-		(void)bpf_loader_unprotect_pid(&g_agent.bpf_ctx, pid);
+		protect_take_back(pid, made);
 		build_error_response(client, LOTA_IPC_ERR_INTERNAL);
 		return;
 	}

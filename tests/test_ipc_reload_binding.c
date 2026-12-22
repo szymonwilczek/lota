@@ -125,6 +125,13 @@ int bpf_loader_unprotect_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
 	return -ENOTSUP;
 }
 
+int bpf_loader_refuse_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
+{
+	(void)ctx;
+	(void)pid;
+	return -ENOTSUP;
+}
+
 int bpf_loader_born_protected(struct bpf_loader_ctx *ctx, uint32_t pid,
 			      uint64_t start_ticks)
 {

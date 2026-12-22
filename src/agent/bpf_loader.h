@@ -417,10 +417,12 @@ int bpf_loader_verify_kernel_runtime_hardening(bool allow_mutable_rootfs);
  * @pid: Process ID to protect.
  *
  * The entry carries the start time from /proc/<pid>/stat, which a process that
- * reuses @pid does not match.
+ * reuses @pid does not match. The record of its stopped time is made first,
+ * so a full instance_stops refuses the protection and no stop goes uncounted.
  *
- * Return: 0, -ENOTSUP without the map or outside the initial PID namespace,
- * or another negative errno.
+ * Return: 1 when the record was made by this call, 0 when the process had one,
+ * -E2BIG when either map is full, -ENOTSUP without the map or outside the
+ * initial PID namespace, or another negative errno.
  */
 int bpf_loader_protect_pid(struct bpf_loader_ctx *ctx, uint32_t pid);
 
@@ -561,6 +563,19 @@ int bpf_loader_protected_pids(const struct bpf_loader_ctx *ctx, uint32_t *pid,
  * Return: 0 or a negative errno.
  */
 int bpf_loader_unprotect_pid(struct bpf_loader_ctx *ctx, uint32_t pid);
+
+/**
+ * bpf_loader_refuse_pid() - Take back a protection just given.
+ * @ctx: Loaded context.
+ * @pid: Process for which bpf_loader_protect_pid() returned 1.
+ *
+ * As bpf_loader_unprotect_pid(), and the record of its stopped time goes too:
+ * refused processes would fill instance_stops. It stays when the process has
+ * created another meanwhile, which is protected and counted under it.
+ *
+ * Return: 0 or a negative errno.
+ */
+int bpf_loader_refuse_pid(struct bpf_loader_ctx *ctx, uint32_t pid);
 
 /**
  * bpf_loader_trust_lib() - Add a library to the trusted set.

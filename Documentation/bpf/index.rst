@@ -215,7 +215,7 @@ Processes and signals
   is freed. A ``clone`` that fails before the new task has a PID of its own
   frees a copy that carries its creator's; it removes nothing. Nor does a
   leader whose PID and start tick a live process has: the entry is then that
-  process's.
+  process's. The ``instance_stops`` entry of the leader goes with it.
 
 Sockets
 -------
@@ -282,8 +282,12 @@ Maps
      - task storage
      - Set by ``bprm_committed_creds``.
    * - ``instance_stops``
+     - hash, 1024
+     - Stopped threads and stopped time of an instance, by the PID and start
+       tick of its root; made by the agent with the protection.
+   * - ``counted_stop``
      - task storage
-     - Stopped threads and stopped time of an instance root.
+     - The ``instance_stops`` entry that counts the thread as stopped.
    * - ``lota_refusal``
      - task storage
      - The last refused mapping and its time.
