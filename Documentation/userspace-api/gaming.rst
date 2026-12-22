@@ -224,6 +224,11 @@ needs no trusted executable to do so. The LSM guards the process and its
 children from then on; the hooks and the policy keys are described in
 :doc:`../agent/protection`.
 
+A descriptor of ``/proc/<pid>/mem`` or a process sharing the title's memory
+that predates the call keeps its access. Start the title with
+``lota-protect``, which is protected before it executes the title, to leave
+none behind.
+
 ``lota_get_refusal()`` returns the last object the runtime gate refused to
 map into the calling process, with the ``CLOCK_MONOTONIC`` time of the
 refusal. The Wine hook uses it to report a failed ``dlopen()``.

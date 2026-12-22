@@ -74,6 +74,35 @@ in :doc:`../bpf/index`.
 When the agent exits, ``tp_btf/sched_process_exit`` sends ``SIGKILL`` to
 every protected process: nothing the agent vouched for outlives it.
 
+What protection does not reach
+------------------------------
+
+Access gained before the request stays. The kernel checks an open of
+``/proc/<pid>/mem`` when it opens the file, and a process the title created
+with ``CLONE_VM`` shares its memory; neither is looked for when protection
+is given, and both read and write the title afterwards. ``lota-protect``
+protects itself and then executes the title, which gets new memory that
+such a descriptor or process does not reach. A relying party can require
+``LOTA_IPC_REGISTRY_FROM_EXEC`` (`Objects`_), which a process protected
+after it started lacks.
+
+Code already running in a title can make more code without a mapping the
+LSM judges. ``brk()`` under ``personality(READ_IMPLIES_EXEC)`` returns
+executable memory with ``block_anon_exec`` set, and a write through
+``/proc/self/mem`` changes a page of code that is mapped read-only. The
+digest of the title does not change with either.
+
+A process is named by its PID and the clock tick it started in, 10 ms on
+the kernels supported. One that takes the PID of a protected process within
+the tick the first started in is taken for it until the first is freed, and
+loses its own entry then. Choosing a PID takes ``CAP_CHECKPOINT_RESTORE`` or
+``CAP_SYS_ADMIN``.
+
+Root is outside what protection promises (:doc:`../security/threat-model`).
+It can sample the title's stack with ``perf_event_open()``, page the title
+out and read the swap device, and stop the title with a signal sent from a
+BPF program, which the token reports as stopped time.
+
 The agent itself
 ----------------
 
