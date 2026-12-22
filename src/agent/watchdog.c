@@ -25,6 +25,7 @@
 /* relaxed: only its age is read, and a stale read costs one wake-up */
 static atomic_uint_least64_t g_last_beat_ns;
 static uint64_t g_deadline_ns;
+static void (*g_before_kill)(void);
 static pthread_t g_thread;
 static bool g_thread_running;
 static pthread_mutex_t g_stop_lock;
@@ -83,6 +84,8 @@ static void end_wedged_process(uint64_t age_ns)
 		 (unsigned long long)(age_ns / 1000000ULL),
 		 (unsigned long long)(g_deadline_ns / 1000000ULL));
 
+	if (g_before_kill)
+		g_before_kill();
 	kill(getpid(), SIGKILL);
 }
 
@@ -156,7 +159,7 @@ static void *watchdog_thread(void *arg)
 	return NULL;
 }
 
-int watchdog_start(uint64_t wd_usec)
+int watchdog_start(uint64_t wd_usec, void (*before_kill)(void))
 {
 	pthread_condattr_t attr;
 	int ret;
@@ -168,6 +171,7 @@ int watchdog_start(uint64_t wd_usec)
 		return -EALREADY;
 
 	g_deadline_ns = wd_usec * NSEC_PER_USEC;
+	g_before_kill = before_kill;
 	g_stop_requested = false;
 	watchdog_beat();
 

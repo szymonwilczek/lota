@@ -158,7 +158,8 @@ not advanced in N ms, holding the ping``; when the loop advances again it
 logs that pings resumed. After the whole interval it logs ``Watchdog: the
 main loop has not advanced in N ms, past the M ms interval. Ending the
 process from inside: the signal systemd sends is refused by this agent's
-own kill guard.`` and sends itself ``SIGKILL``.
+own kill guard.``, ends every protected process and sends itself
+``SIGKILL``.
 
 A kill, like a crash, skips the PCR 14 poison. ``Restart=on-failure``
 starts the daemon again while the start limit allows, the commitment is

@@ -487,6 +487,12 @@ static int run_daemon(const struct run_daemon_params *params)
 	}
 	lota_info("BPF programs attached under full enforcement policy");
 
+	ret = bpf_loader_end_protected_on_crash();
+	if (ret < 0) {
+		lota_err("Failed to handle crash signals: %s", strerror(-ret));
+		goto cleanup_bpf;
+	}
+
 	/* only once attached: an unattached program answers no open */
 	lota_rt_set_content_hasher(agent_kernel_hash_file);
 	lota_rt_set_pin_object(agent_kernel_pin_object,
@@ -567,7 +573,7 @@ static int run_daemon(const struct run_daemon_params *params)
 	};
 	/* task_kill refuses systemd's watchdog kill; supervise from inside */
 	if (wd_enabled) {
-		ret = watchdog_start(wd_usec);
+		ret = watchdog_start(wd_usec, bpf_loader_end_protected);
 		if (ret < 0) {
 			lota_err("Failed to start the watchdog supervisor: %s. "
 				 "The unit declares WatchdogSec= and nothing "

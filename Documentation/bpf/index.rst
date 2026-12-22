@@ -208,7 +208,9 @@ Processes and signals
 
 ``tp_btf/sched_process_exit``
   When the agent's thread group exits, sends ``SIGKILL`` to every protected
-  process.
+  process. The kernel skips a tracing program on a CPU where a run of it was
+  preempted, so an agent that stops, crashes or is ended by its watchdog has
+  ``lsm/bpf`` do the same first (`The bpf syscall`_).
 
 ``lsm/task_free``
   Removes a protected process from ``protected_pids`` when its group leader
@@ -247,9 +249,14 @@ The bpf syscall
 
 With ``LOTA_CFG_LOCK_BPF`` set, in every mode, ``lsm/bpf_map`` refuses a
 descriptor of a map the object declares in ``.maps`` to all but the agent,
-and ``lsm/bpf`` refuses ``BPF_LINK_DETACH``. The hook compares the map's
-address with those maps, so a map of another program with the same name
+and ``lsm/bpf`` refuses ``BPF_LINK_DETACH``. ``lsm/bpf_map`` compares the
+map's address with those maps, so a map of another program with the same name
 stays open, and so does the frozen map of the object's string constants.
+
+From the agent, ``BPF_LINK_DETACH`` ends every protected process with
+``SIGKILL``. The agent issues it before it exits, before its watchdog kills
+it, and from its handler of the signals that write a core file. The kernel
+skips no LSM program.
 
 Maps
 ====

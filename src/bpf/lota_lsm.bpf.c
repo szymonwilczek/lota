@@ -2961,8 +2961,10 @@ int BPF_PROG(lota_task_alloc, struct task_struct *task,
  *
  * The agent is what a report rests on, and the programs end with it. Its links
  * close in exit_files(), after this tracepoint, so the signal goes out with
- * every hook still on, whatever ended the agent. A process forking meanwhile
- * adds its child behind the walk, or is refused the fork once signalled.
+ * every hook still on, whatever ended the agent. The kernel skips this program
+ * on a CPU where a run of it was preempted, so an agent that still can asks
+ * lota_bpf first. A process forking meanwhile adds its child behind the walk,
+ * or is refused the fork once signalled.
  * Threads are walked, not leaders: a leader that exited takes no signal, and
  * its group can be running.
  * ====================================================================== */
@@ -3200,7 +3202,8 @@ int BPF_PROG(lota_bpf_map, struct bpf_map *map, fmode_t fmode, int ret)
  *
  * With lock_bpf, refuses BPF_LINK_DETACH to all but the admin identity.
  * It names its link by a descriptor the caller can swap after this hook
- * read it, so one link cannot be told from another here.
+ * read it, so one link cannot be told from another here. From the agent it
+ * ends every protected process: the kernel skips no LSM program.
  * ====================================================================== */
 SEC("lsm/bpf")
 int BPF_PROG(lota_bpf, int cmd, union bpf_attr *attr, unsigned int size,
@@ -3213,8 +3216,15 @@ int BPF_PROG(lota_bpf, int cmd, union bpf_attr *attr, unsigned int size,
 	if (ret != 0)
 		return -EPERM;
 
-	if (cmd == BPF_LINK_DETACH && get_config(LOTA_CFG_LOCK_BPF) &&
-	    !is_bpf_admin_task()) {
+	if (cmd != BPF_LINK_DETACH)
+		return 0;
+
+	if (is_current_lota_agent_task()) {
+		kill_instances(0);
+		return 0;
+	}
+
+	if (get_config(LOTA_CFG_LOCK_BPF) && !is_bpf_admin_task()) {
 		inc_stat(STAT_BPF_SYSCALL_BLOCKED);
 		return -EPERM;
 	}

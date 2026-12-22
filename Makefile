@@ -1396,6 +1396,7 @@ $(BUILD_DIR)/test_bpf_loader_open_fails_closed: TEST_LDLIBS += \
 	-Wl,--wrap=bpf_program__type \
 	-Wl,--wrap=bpf_program__name \
 	-Wl,--wrap=bpf_program__attach \
+	-Wl,--wrap=bpf_link_detach \
 	-Wl,--wrap=ring_buffer__new \
 	-Wl,--wrap=bpf_map_get_next_key \
 	-Wl,--wrap=bpf_map_lookup_elem \

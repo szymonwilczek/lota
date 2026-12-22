@@ -77,8 +77,13 @@ In ``enforce`` mode, ``strict_mmap`` and ``block_anon_exec``
 (:doc:`runtime-measurement`). The program that refuses each is described
 in :doc:`../bpf/index`.
 
-When the agent exits, ``tp_btf/sched_process_exit`` sends ``SIGKILL`` to
-every protected process: nothing the agent vouched for outlives it.
+When the agent stops, crashes or is ended by its watchdog, it has ``lsm/bpf``
+send ``SIGKILL`` to every protected process first: nothing the agent vouched
+for outlives it. When the kernel ends the agent, as for want of memory,
+``tp_btf/sched_process_exit`` sends it. The kernel skips that program on a CPU
+where a run of it was preempted, which happens when many threads exit there,
+and protected processes then outlive the agent. The unit's
+``OOMScoreAdjust=-900`` makes such an end unlikely.
 
 What protection does not reach
 ------------------------------
