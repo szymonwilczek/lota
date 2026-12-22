@@ -1648,13 +1648,48 @@ int BPF_PROG(lota_file_post_open_measure, struct file *file, int mask)
 	return 0;
 }
 
+/*
+ * An exec from a side thread makes that thread the group leader and frees the
+ * old one, which holds the mark of an inherited protection. The mark is put on
+ * the thread first; an exec that fails leaves it unread, since the mark is
+ * looked up on the leader. The root of an instance is named by its PID,
+ * which the thread takes over.
+ */
+static __always_inline int carry_instance_to_thread(void)
+{
+	struct lota_instance_entry id = {};
+	struct lota_instance_entry *entry;
+	struct task_struct *current;
+	struct task_struct *leader;
+
+	current = (struct task_struct *)bpf_get_current_task_btf();
+	leader = current->group_leader;
+	if (!leader ||
+	    BPF_CORE_READ(current, pid) == BPF_CORE_READ(current, tgid))
+		return 0;
+
+	entry = bpf_task_storage_get(&lota_instance, leader, 0, 0);
+	if (!entry)
+		return 0;
+	id = *entry;
+
+	entry = bpf_task_storage_get(&lota_instance, current, 0,
+				     BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!entry)
+		return -ENOMEM;
+
+	*entry = id;
+	return 0;
+}
+
 /* =====================================================================
  * LSM hook: bprm_check_security
  *
- * In enforce mode with strict_exec, refuses an exec of a file starting with
- * "#!", of an interpreter a binfmt handler hands the exec to, through a
- * descriptor (fdpath set), and of a file without an fs-verity digest in
- * allow_verity.
+ * In enforce mode with strict_exec, refuses an exec of a file starting
+ * with "#!", of an interpreter a binfmt handler hands the exec to,
+ * through a descriptor (fdpath set), and of a file without an fs-verity
+ * digest in allow_verity. In every mode, refuses an exec from a side
+ * thread that cannot take the mark of its process along.
  * ====================================================================== */
 SEC("lsm/bprm_check_security")
 int BPF_PROG(lota_bprm_check_security, struct linux_binprm *bprm)
@@ -1668,6 +1703,9 @@ int BPF_PROG(lota_bprm_check_security, struct linux_binprm *bprm)
 	int have_digest = 0;
 
 	inc_stat(STAT_TOTAL_EXECS);
+
+	if (carry_instance_to_thread())
+		return -ENOMEM;
 
 	mode = get_mode();
 
@@ -2977,23 +3015,26 @@ int BPF_PROG(lota_no_core, int sig, struct kernel_siginfo *info,
 /* ======================================================================
  * LSM hook: task_free
  *
- * A freed group leader takes its protected_pids entry with it.
+ * A freed group leader takes its protected_pids entry with it. A copy
+ * freed by a clone that failed before it had a pid of its own carries
+ * its creator's and takes nothing.
  * ====================================================================== */
 SEC("lsm/task_free")
 int BPF_PROG(lota_task_free, struct task_struct *task)
 {
-	u32 pid;
+	u64 start_ticks = 0;
+	int is_leader;
 	u32 tgid;
 
 	if (!task)
 		return 0;
 
-	pid = BPF_CORE_READ(task, pid);
-	tgid = BPF_CORE_READ(task, tgid);
-
-	if (pid != tgid)
+	is_leader = BPF_CORE_READ(task, group_leader) == task;
+	if (!lota_free_ends_protection(is_leader,
+				       is_registered_task(task, &start_ticks)))
 		return 0;
 
+	tgid = BPF_CORE_READ(task, tgid);
 	bpf_map_delete_elem(&protected_pids, &tgid);
 	return 0;
 }

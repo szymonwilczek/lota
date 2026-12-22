@@ -227,6 +227,20 @@ static void test_a_tracer_from_outside_stops_creation(void)
 		FAIL("expected: !lota_clone_refused(0, 1, 0)");
 }
 
+/* A failed clone frees a copy that still carries its creator's identity */
+static void test_a_failed_clone_ends_no_protection(void)
+{
+	TEST("a freed group leader takes its entry along");
+	if (!lota_free_ends_protection(1, 1))
+		FAIL("expected: lota_free_ends_protection(1, 1)");
+	TEST("the copy a failed clone frees takes nothing");
+	if (lota_free_ends_protection(0, 1))
+		FAIL("expected: !lota_free_ends_protection(0, 1)");
+	TEST("a leader the entry does not name takes nothing");
+	if (lota_free_ends_protection(1, 0))
+		FAIL("expected: !lota_free_ends_protection(1, 0)");
+}
+
 static void test_access_inside_an_instance(void)
 {
 	TEST("two processes of one instance are inside it");
@@ -324,6 +338,7 @@ int main(void)
 	test_a_child_inherits_protection();
 	test_a_thread_takes_no_mark();
 	test_a_tracer_from_outside_stops_creation();
+	test_a_failed_clone_ends_no_protection();
 	test_access_inside_an_instance();
 	test_an_attach_inside_the_instance_is_allowed();
 
