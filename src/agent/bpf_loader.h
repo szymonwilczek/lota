@@ -417,12 +417,27 @@ int bpf_loader_verify_kernel_runtime_hardening(bool allow_mutable_rootfs);
  * @pid: Process ID to protect.
  *
  * The entry carries the start time from /proc/<pid>/stat, which a process that
- * reuses @pid does not match.
+ * reuses @pid does not match. The record of its stopped time is made first,
+ * so a full instance_stops refuses the protection and no stop goes uncounted.
  *
- * Return: 0, -ENOTSUP without the map or outside the initial PID namespace,
- * or another negative errno.
+ * Return: 1 when the record was made by this call, 0 when the process had one,
+ * -E2BIG when either map is full, -ENOTSUP without the map or outside the
+ * initial PID namespace, or another negative errno.
  */
 int bpf_loader_protect_pid(struct bpf_loader_ctx *ctx, uint32_t pid);
+
+/**
+ * bpf_loader_pid_protected() - Whether the protected set names a process.
+ * @ctx: Loaded context.
+ * @pid: Process ID to ask about.
+ *
+ * The LSM reads an entry only for the start time it carries, so an entry left
+ * by an earlier process on @pid does not count.
+ *
+ * Return: 1 when protected_pids holds @pid under its start time, 0 when it
+ * does not, or a negative errno.
+ */
+int bpf_loader_pid_protected(struct bpf_loader_ctx *ctx, uint32_t pid);
 
 /**
  * struct bpf_instance_member - An adopted member and the root it came from.
@@ -550,6 +565,19 @@ int bpf_loader_protected_pids(const struct bpf_loader_ctx *ctx, uint32_t *pid,
 int bpf_loader_unprotect_pid(struct bpf_loader_ctx *ctx, uint32_t pid);
 
 /**
+ * bpf_loader_refuse_pid() - Take back a protection just given.
+ * @ctx: Loaded context.
+ * @pid: Process for which bpf_loader_protect_pid() returned 1.
+ *
+ * As bpf_loader_unprotect_pid(), and the record of its stopped time goes too:
+ * refused processes would fill instance_stops. It stays when the process has
+ * created another meanwhile, which is protected and counted under it.
+ *
+ * Return: 0 or a negative errno.
+ */
+int bpf_loader_refuse_pid(struct bpf_loader_ctx *ctx, uint32_t pid);
+
+/**
  * bpf_loader_trust_lib() - Add a library to the trusted set.
  * @ctx: Loaded context.
  * @path: Absolute path to a regular file, with no symlink along it.
@@ -669,9 +697,27 @@ int bpf_loader_get_extended_stats(struct bpf_loader_ctx *ctx,
 				  struct bpf_extended_stats *stats);
 
 /**
+ * bpf_loader_end_protected() - End every protected process with SIGKILL.
+ *
+ * Acts for the process that loaded the attached programs. Async-signal-safe.
+ */
+void bpf_loader_end_protected(void);
+
+/**
+ * bpf_loader_end_protected_on_crash() - Do the same when this process crashes.
+ *
+ * Handles each signal whose default action writes a core file, then lets that
+ * action end the process. The alternate stack serves the calling thread.
+ *
+ * Return: 0, or a negative errno.
+ */
+int bpf_loader_end_protected_on_crash(void);
+
+/**
  * bpf_loader_cleanup() - Release the object and reset the context.
  * @ctx: Context to clean up.
  *
+ * Ends every protected process when the programs are attached.
  * The links stay open, so the attached programs run until this process exits.
  */
 void bpf_loader_cleanup(struct bpf_loader_ctx *ctx);

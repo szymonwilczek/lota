@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,6 +90,9 @@ struct lota_instance_stops {
 	uint32_t stopped_threads;
 	uint64_t since_ns;
 	uint64_t total_ns;
+	uint64_t made_ns;
+	uint32_t inherited;
+	uint32_t root_tgid;
 };
 
 struct lota_refusal_entry {
@@ -1284,10 +1288,14 @@ int bpf_loader_attach(struct bpf_loader_ctx *ctx)
 		return -EALREADY;
 
 	static const char *const required_programs[] = {
-		"lota_ptrace_access_check", "lota_ptrace_traceme",
-		"lota_agent_exit",	    "lota_no_core",
-		"lota_agent_moved",	    "lota_stop_enter",
-		"lota_stop_leave",
+		"lota_ptrace_access_check",
+		"lota_ptrace_traceme",
+		"lota_agent_exit",
+		"lota_agent_oom",
+		"lota_no_core",
+		"lota_agent_moved",
+		"lota_stop_change",
+		"lota_stop_again",
 	};
 	const size_t required_count =
 		sizeof(required_programs) / sizeof(required_programs[0]);
@@ -1390,10 +1398,46 @@ int bpf_loader_consume(struct bpf_loader_ctx *ctx)
 	return ring_buffer__consume(ctx->ringbuf);
 }
 
+void bpf_loader_end_protected(void)
+{
+	/* lota_bpf acts on the command, before the kernel looks for the link */
+	(void)bpf_link_detach(-1);
+}
+
+static void crash_handler(int sig)
+{
+	bpf_loader_end_protected();
+	/* blocked until the handler returns, then taken by the default action */
+	raise(sig);
+}
+
+int bpf_loader_end_protected_on_crash(void)
+{
+	static char stack[64 * 1024];
+	const stack_t ss = { .ss_sp = stack, .ss_size = sizeof(stack) };
+	struct sigaction sa;
+
+	if (sigaltstack(&ss, NULL) < 0)
+		return -errno;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = crash_handler;
+	sa.sa_flags = (int)(SA_RESETHAND | SA_ONSTACK);
+	sigfillset(&sa.sa_mask);
+	for (int sig = 1; sig < 32; sig++) {
+		if (lota_signal_dumps(sig) && sigaction(sig, &sa, NULL) < 0)
+			return -errno;
+	}
+	return 0;
+}
+
 void bpf_loader_cleanup(struct bpf_loader_ctx *ctx)
 {
 	if (!ctx)
 		return;
+
+	if (ctx->attached)
+		bpf_loader_end_protected();
 
 	if (ctx->ringbuf) {
 		ring_buffer__free(ctx->ringbuf);
@@ -1402,7 +1446,7 @@ void bpf_loader_cleanup(struct bpf_loader_ctx *ctx)
 
 	/*
 	 * The links stay open: the kernel closes them when this process exits,
-	 * after lota_agent_exit has ended what the agent protected.
+	 * and what the agent protected has ended by then.
 	 */
 	ctx->link_count = 0;
 
@@ -2140,9 +2184,46 @@ int bpf_loader_protected_pids(const struct bpf_loader_ctx *ctx, uint32_t *pid,
 	return (int)n;
 }
 
+/* the clock bpf_ktime_get_ns() reads */
+static uint64_t monotonic_ns(void)
+{
+	struct timespec now;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+		return 0;
+	return (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
+}
+
+/* 1 when the record was made, 0 when the root has one, or a negative errno */
+static int open_instance_stops(struct bpf_loader_ctx *ctx, uint32_t pid,
+			       uint64_t start_ticks)
+{
+	struct lota_instance_entry root = { .root_start_ticks = start_ticks,
+					    .root_tgid = pid };
+	struct lota_instance_stops stops = { .made_ns = monotonic_ns(),
+					     .root_tgid = pid };
+
+	if (ctx->instance_stops_fd < 0)
+		return 0;
+	if (bpf_map_update_elem(ctx->instance_stops_fd, &root, &stops,
+				BPF_NOEXIST) < 0)
+		return errno == EEXIST ? 0 : -errno;
+	return 1;
+}
+
+static void drop_instance_stops(struct bpf_loader_ctx *ctx, uint32_t pid,
+				uint64_t start_ticks)
+{
+	struct lota_instance_entry root = { .root_start_ticks = start_ticks,
+					    .root_tgid = pid };
+
+	(void)bpf_map_delete_elem(ctx->instance_stops_fd, &root);
+}
+
 int bpf_loader_protect_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
 {
 	struct protected_pid_entry value = { 0 };
+	int created;
 	int ret;
 
 	if (!ctx || !ctx->loaded)
@@ -2158,11 +2239,42 @@ int bpf_loader_protect_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
 	if (value.start_time_ticks == 0)
 		return -EINVAL;
 
-	if (bpf_map_update_elem(ctx->protected_pids_fd, &pid, &value, BPF_ANY) <
-	    0)
-		return -errno;
+	/* first: once protected, a stop has its place to be counted */
+	created = open_instance_stops(ctx, pid, value.start_time_ticks);
+	if (created < 0)
+		return created;
 
-	return 0;
+	if (bpf_map_update_elem(ctx->protected_pids_fd, &pid, &value, BPF_ANY) <
+	    0) {
+		ret = -errno;
+		if (created)
+			drop_instance_stops(ctx, pid, value.start_time_ticks);
+		return ret;
+	}
+
+	return created;
+}
+
+int bpf_loader_pid_protected(struct bpf_loader_ctx *ctx, uint32_t pid)
+{
+	struct protected_pid_entry value = { 0 };
+	uint64_t ticks = 0;
+	int ret;
+
+	if (!ctx || !ctx->loaded || pid == 0)
+		return -EINVAL;
+
+	if (ctx->protected_pids_fd < 0)
+		return -ENOTSUP;
+
+	ret = read_pid_start_time_ticks(pid, &ticks);
+	if (ret < 0)
+		return ret;
+
+	if (bpf_map_lookup_elem(ctx->protected_pids_fd, &pid, &value) < 0)
+		return errno == ENOENT ? 0 : -errno;
+
+	return ticks != 0 && value.start_time_ticks == ticks;
 }
 
 int bpf_loader_adopt_instance_member(struct bpf_loader_ctx *ctx, uint32_t pid,
@@ -2275,24 +2387,12 @@ int bpf_loader_probe_protect_pid(uint32_t pid)
 	return 0;
 }
 
-/* the clock bpf_ktime_get_ns() reads */
-static uint64_t monotonic_ns(void)
-{
-	struct timespec now;
-
-	if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
-		return 0;
-	return (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
-}
-
 int bpf_loader_instance_stopped_ms(struct bpf_loader_ctx *ctx, uint32_t pid,
 				   uint64_t *ms)
 {
+	struct lota_instance_entry root = { 0 };
 	struct lota_instance_stops stops;
-	struct lota_instance_entry entry;
-	uint64_t root_ticks = 0;
 	uint64_t ticks = 0;
-	uint32_t root = pid;
 	int pidfd;
 	int ret;
 
@@ -2310,79 +2410,61 @@ int bpf_loader_instance_stopped_ms(struct bpf_loader_ctx *ctx, uint32_t pid,
 	if (pidfd < 0)
 		return errno == ESRCH ? 0 : -errno;
 
-	if (bpf_map_lookup_elem(ctx->instance_fd, &pidfd, &entry) == 0) {
-		root = entry.root_tgid;
-		root_ticks = entry.root_start_ticks;
-	} else if (errno != ENOENT) {
-		ret = errno == ESRCH ? 0 : -errno;
-		close(pidfd);
+	ret = bpf_map_lookup_elem(ctx->instance_fd, &pidfd, &root) < 0 ?
+		      -errno :
+		      0;
+	close(pidfd);
+	if (ret == -ESRCH)
+		return 0;
+	if (ret < 0 && ret != -ENOENT)
 		return ret;
+	if (ret == -ENOENT) {
+		root.root_tgid = pid;
+		root.root_start_ticks = 0;
+		root.pad = 0;
 	}
 
-	if (root != pid) {
-		close(pidfd);
-		pidfd = (int)syscall(SYS_pidfd_open, (pid_t)root, 0);
-		if (pidfd < 0)
-			return errno == ESRCH ? 0 : -errno;
+	ret = read_pid_start_time_ticks(root.root_tgid, &ticks);
+	if (ret < 0)
+		return ret == -ENOENT ? 0 : ret;
+	if (root.root_tgid == pid)
+		root.root_start_ticks = ticks;
+	else if (ticks != root.root_start_ticks)
+		return 0;
 
-		/* pidfd first: a PID reused after this read fails the lookup */
-		ret = read_pid_start_time_ticks(root, &ticks);
-		if (ret < 0) {
-			ret = ret == -ENOENT ? 0 : ret;
-			goto out;
-		}
-		if (ticks != root_ticks) {
-			ret = 0;
-			goto out;
-		}
-	}
-
-	if (bpf_map_lookup_elem_flags(ctx->instance_stops_fd, &pidfd, &stops,
-				      BPF_F_LOCK) < 0) {
-		ret = (errno == ENOENT || errno == ESRCH) ? 0 : -errno;
-		goto out;
-	}
+	if (bpf_map_lookup_elem_flags(ctx->instance_stops_fd, &root, &stops,
+				      BPF_F_LOCK) < 0)
+		return errno == ENOENT ? 0 : -errno;
 
 	*ms = lota_stopped_ns(stops.total_ns, stops.stopped_threads,
 			      stops.since_ns, monotonic_ns()) /
 	      1000000ULL;
-	ret = 0;
-out:
-	close(pidfd);
-	return ret;
+	return 0;
 #endif
 }
 
 /*
- * A thread of an unprotected process leaves its stop unseen, and the count it
- * holds would run on through a later protection. Keep the total, close the
- * period.
+ * Settle the record of a root that is no longer protected. It goes when the
+ * process has gone, or, for a @refused one, when no other process is in the
+ * instance. Else it stays as it is: a thread counted as stopped leaves the
+ * count when it runs, protected still or not.
  */
-static void close_instance_stops(struct bpf_loader_ctx *ctx, uint32_t pid)
+static void close_instance_stops(struct bpf_loader_ctx *ctx, uint32_t pid,
+				 uint64_t start_ticks, bool refused)
 {
+	struct lota_instance_entry root = { .root_start_ticks = start_ticks,
+					    .root_tgid = pid };
 	struct lota_instance_stops stops;
-	int pidfd;
+	uint64_t ticks = 0;
 
-	if (ctx->instance_stops_fd < 0)
+	if (ctx->instance_stops_fd < 0 ||
+	    bpf_map_lookup_elem_flags(ctx->instance_stops_fd, &root, &stops,
+				      BPF_F_LOCK) < 0)
 		return;
 
-#ifdef SYS_pidfd_open
-	pidfd = (int)syscall(SYS_pidfd_open, (pid_t)pid, 0);
-	if (pidfd < 0)
-		return;
-
-	if (bpf_map_lookup_elem_flags(ctx->instance_stops_fd, &pidfd, &stops,
-				      BPF_F_LOCK) == 0 &&
-	    stops.stopped_threads) {
-		stops.total_ns =
-			lota_stopped_ns(stops.total_ns, stops.stopped_threads,
-					stops.since_ns, monotonic_ns());
-		stops.stopped_threads = 0;
-		(void)bpf_map_update_elem(ctx->instance_stops_fd, &pidfd,
-					  &stops, BPF_EXIST | BPF_F_LOCK);
-	}
-	close(pidfd);
-#endif
+	if ((refused && !stops.inherited) ||
+	    read_pid_start_time_ticks(pid, &ticks) < 0 || ticks != start_ticks)
+		drop_instance_stops(ctx, pid, start_ticks);
 }
 
 int bpf_loader_get_refusal(struct bpf_loader_ctx *ctx, int pidfd,
@@ -2466,20 +2548,34 @@ static void forget_born_protected(struct bpf_loader_ctx *ctx, uint32_t pid)
 #endif
 }
 
-int bpf_loader_unprotect_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
+static int withdraw_pid(struct bpf_loader_ctx *ctx, uint32_t pid, bool refused)
 {
+	struct protected_pid_entry value = { 0 };
+
 	if (!ctx || !ctx->loaded)
 		return -EINVAL;
 
 	if (ctx->protected_pids_fd < 0)
 		return -ENOTSUP;
 
-	if (bpf_map_delete_elem(ctx->protected_pids_fd, &pid) < 0)
+	/* the process may be gone: its start time is read from the map */
+	if (bpf_map_lookup_elem(ctx->protected_pids_fd, &pid, &value) < 0 ||
+	    bpf_map_delete_elem(ctx->protected_pids_fd, &pid) < 0)
 		return -errno;
 
 	forget_born_protected(ctx, pid);
-	close_instance_stops(ctx, pid);
+	close_instance_stops(ctx, pid, value.start_time_ticks, refused);
 	return 0;
+}
+
+int bpf_loader_unprotect_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
+{
+	return withdraw_pid(ctx, pid, false);
+}
+
+int bpf_loader_refuse_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
+{
+	return withdraw_pid(ctx, pid, true);
 }
 
 static int stat_regular_file_nofollow(const char *path, struct stat *st,

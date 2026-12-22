@@ -125,6 +125,13 @@ int bpf_loader_unprotect_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
 	return -ENOTSUP;
 }
 
+int bpf_loader_refuse_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
+{
+	(void)ctx;
+	(void)pid;
+	return -ENOTSUP;
+}
+
 int bpf_loader_born_protected(struct bpf_loader_ctx *ctx, uint32_t pid,
 			      uint64_t start_ticks)
 {
@@ -155,6 +162,13 @@ int bpf_loader_task_instance(struct bpf_loader_ctx *ctx, int pidfd,
 	(void)root_tgid;
 	(void)root_start_ticks;
 	return 0;
+}
+
+int bpf_loader_pid_protected(struct bpf_loader_ctx *ctx, uint32_t pid)
+{
+	(void)ctx;
+	(void)pid;
+	return 1;
 }
 
 int bpf_loader_instance_stopped_ms(struct bpf_loader_ctx *ctx, uint32_t pid,

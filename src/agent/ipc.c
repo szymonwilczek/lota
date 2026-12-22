@@ -2538,14 +2538,18 @@ static int u32_cmp(const void *a, const void *b)
 
 /*
  * A pid whose /proc/<pid>/stat cannot be read counts as gone. That file is
- * world-readable, so this works on a process with dumpable cleared.
+ * world-readable, so this works on a process with dumpable cleared. A pid the
+ * kernel's map does not name under its start time belongs to a successor,
+ * or lost its protection: keeping it would report a process nothing protects.
  */
 static bool protect_pid_is_alive(uint32_t pid, void *ctx)
 {
 	uint64_t ticks = 0;
 
 	(void)ctx;
-	return read_pid_start_time_ticks((pid_t)pid, &ticks) == 0;
+	if (read_pid_start_time_ticks((pid_t)pid, &ticks) != 0)
+		return false;
+	return bpf_loader_pid_protected(&g_agent.bpf_ctx, pid) != 0;
 }
 
 /*
@@ -2597,8 +2601,8 @@ static void runtime_protect_reap_exited(void)
 		if (still_kept)
 			continue;
 
-		lota_info("Protected PID %u has exited; dropping it from the "
-			  "runtime set",
+		lota_info("Protected PID %u has exited or is no longer "
+			  "protected; dropping it from the runtime set",
 			  pid);
 		(void)bpf_loader_unprotect_pid(&g_agent.bpf_ctx, pid);
 	}
@@ -2824,7 +2828,7 @@ static int pid_set_add(const uint32_t *pids, int count, uint32_t pid,
 }
 
 /*
- * 0 when @pid has no tracer. A process under one is refused protection:
+ * 0 when no thread of @pid has a tracer. A process under one is refused:
  * the LSM stops new attaches, not the one already there.
  */
 static int protect_target_untraced(uint32_t pid)
@@ -2832,7 +2836,7 @@ static int protect_target_untraced(uint32_t pid)
 	long tracer = 0;
 	int ret;
 
-	ret = hardening_read_tracer_pid((pid_t)pid, &tracer);
+	ret = hardening_read_any_tracer_pid((pid_t)pid, &tracer);
 	if (ret == -EPERM)
 		lota_warn("Refusing PROTECT_PID %u: traced by pid %ld, "
 			  "which protection does not detach",
@@ -2888,11 +2892,24 @@ static int protect_target_live(int pidfd, uint32_t pid, uint64_t *ticks)
 	return 0;
 }
 
+/* undo bpf_loader_protect_pid(), which returned @made, for a refused @pid */
+static void protect_take_back(uint32_t pid, int made)
+{
+	int ret = made ? bpf_loader_refuse_pid(&g_agent.bpf_ctx, pid) :
+			 bpf_loader_unprotect_pid(&g_agent.bpf_ctx, pid);
+
+	/* lota_task_free drops the entry of a process that exited */
+	if (ret < 0 && ret != -ENOENT)
+		lota_err("Failed to withdraw protection from PID %u: %s", pid,
+			 strerror(-ret));
+}
+
 static void protect_peer(struct ipc_client *client, int pidfd, uint32_t pid)
 {
 	uint32_t *new_pids = NULL;
 	int new_count = 0;
 	uint64_t ticks = 0;
+	int made;
 	int ret;
 
 	if (check_protect_pid_rate_limit(client->peer_uid) < 0) {
@@ -2957,10 +2974,17 @@ static void protect_peer(struct ipc_client *client, int pidfd, uint32_t pid)
 		return;
 	}
 
-	ret = bpf_loader_protect_pid(&g_agent.bpf_ctx, pid);
-	if (ret < 0) {
+	made = bpf_loader_protect_pid(&g_agent.bpf_ctx, pid);
+	if (made == -E2BIG) {
+		lota_warn("Refusing PROTECT_PID %u: no room to protect it or "
+			  "to count its stopped time",
+			  pid);
+		build_error_response(client, LOTA_IPC_ERR_BAD_REQUEST);
+		return;
+	}
+	if (made < 0) {
 		lota_err("Failed to protect PID %u (IPC): %s", pid,
-			 strerror(-ret));
+			 strerror(-made));
 		build_error_response(client, LOTA_IPC_ERR_INTERNAL);
 		return;
 	}
@@ -2972,10 +2996,7 @@ static void protect_peer(struct ipc_client *client, int pidfd, uint32_t pid)
 	 */
 	if (protect_target_untraced(pid) < 0 ||
 	    protect_target_live(pidfd, pid, &ticks) < 0) {
-		if (bpf_loader_unprotect_pid(&g_agent.bpf_ctx, pid) < 0)
-			lota_err("Failed to withdraw protection from "
-				 "PID %u",
-				 pid);
+		protect_take_back(pid, made);
 		build_error_response(client, LOTA_IPC_ERR_ACCESS_DENIED);
 		return;
 	}
@@ -2985,7 +3006,7 @@ static void protect_peer(struct ipc_client *client, int pidfd, uint32_t pid)
 			  &new_count);
 	if (ret < 0) {
 		lota_err("PID set update failed: %s", strerror(-ret));
-		(void)bpf_loader_unprotect_pid(&g_agent.bpf_ctx, pid);
+		protect_take_back(pid, made);
 		build_error_response(client, LOTA_IPC_ERR_INTERNAL);
 		return;
 	}

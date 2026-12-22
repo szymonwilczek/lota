@@ -25,6 +25,22 @@
 int hardening_read_tracer_pid(pid_t pid, long *out_tracer);
 
 /**
+ * hardening_read_any_tracer_pid() - Find a tracer on any thread of a process.
+ * @pid: The process.
+ * @out_tracer: The tracer's pid on -EPERM, else 0.
+ *
+ * ptrace holds a thread, and one held thread gives the tracer the memory all
+ * of them share. A thread that exits meanwhile is skipped, and the threads are
+ * read again until the list is known to have held every one of them, or 100 ms
+ * have passed; a reading under way is finished.
+ *
+ * Return: 0 when no thread has a tracer, -EPERM when one has, -EAGAIN when
+ * threads came and went too fast to read them all, or another negative errno:
+ * -ENOENT or -ESRCH when the process is gone.
+ */
+int hardening_read_any_tracer_pid(pid_t pid, long *out_tracer);
+
+/**
  * hardening_refuse_if_traced() - Refuse to start under a tracer.
  *
  * Logs the tracer it finds. After hardening_apply_basics() the process is not

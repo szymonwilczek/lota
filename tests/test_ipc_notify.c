@@ -128,6 +128,13 @@ int bpf_loader_unprotect_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
 	return -ENOTSUP;
 }
 
+int bpf_loader_refuse_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
+{
+	(void)ctx;
+	(void)pid;
+	return -ENOTSUP;
+}
+
 int bpf_loader_born_protected(struct bpf_loader_ctx *ctx, uint32_t pid,
 			      uint64_t start_ticks)
 {
@@ -169,6 +176,15 @@ int bpf_loader_task_instance(struct bpf_loader_ctx *ctx, int pidfd,
 		return 1;
 	}
 	return 0;
+}
+
+/* a live PID the kernel's map does not name, 0 for none */
+static uint32_t unprotected_pid;
+
+int bpf_loader_pid_protected(struct bpf_loader_ctx *ctx, uint32_t pid)
+{
+	(void)ctx;
+	return pid != unprotected_pid;
 }
 
 int bpf_loader_instance_stopped_ms(struct bpf_loader_ctx *ctx, uint32_t pid,
@@ -1299,6 +1315,37 @@ out:
 }
 
 /*
+ * The set holds a number. A live process on it that the kernel does not
+ * protect is a successor and is not taken for the one that was named.
+ */
+static void test_unprotected_successor_leaves_the_set(struct ipc_context *ctx)
+{
+	uint32_t result = 0;
+	pid_t pid;
+
+	TEST("a live PID the kernel does not protect leaves the set");
+
+	pid = protected_child();
+	if (pid < 0) {
+		FAIL("cannot fork a protected process");
+		return;
+	}
+
+	unprotected_pid = (uint32_t)pid;
+	if (terminate_request(ctx, pid, &result) < 0)
+		FAIL("terminate request");
+	else if (result != LOTA_IPC_ERR_NOT_PROTECTED)
+		FAIL("result %u, expected NOT_PROTECTED", result);
+	else if (g_agent.policy_protect_pid_count != 0)
+		FAIL("the PID is still in the set");
+
+	unprotected_pid = 0;
+	kill(pid, SIGKILL);
+	waitpid(pid, NULL, 0);
+	protected_forget();
+}
+
+/*
  * A target reaped after the owner read leaves its number free for another
  * process; the request must not reach anything by that number.
  */
@@ -2056,6 +2103,7 @@ int main(void)
 	test_sync_after_notification_is_answered(&ctx);
 	test_title_push_carries_its_publisher_view(&ctx);
 	test_terminate_reaches_the_target(&ctx);
+	test_unprotected_successor_leaves_the_set(&ctx);
 	test_terminate_target_reaped_mid_request(&ctx);
 	test_terminate_flags_the_owner_publisher(&ctx, profiles);
 	test_status_push_follows_the_title_word(&ctx, profiles);

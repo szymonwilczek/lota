@@ -81,17 +81,34 @@ static void test_verdicts(void)
 		     "== WATCHDOG_PING");
 }
 
+static int g_told_fd = -1;
+
+static void tell_parent(void)
+{
+	(void)!write(g_told_fd, "k", 1);
+}
+
 /*
  * Must end as a kill, not a clean exit: the shutdown path spends PCR 14,
  * and a watchdog restart has to keep the boot commitment.
  */
 static void test_wedged_process_ends_itself(void)
 {
-	pid_t pid = fork();
+	int told[2] = { -1, -1 };
 	int status = 0;
+	char c = 0;
+	pid_t pid;
 
+	TEST("a pipe from the wedged agent");
+	if (pipe(told) < 0) {
+		FAIL("pipe failed");
+		return;
+	}
+
+	pid = fork();
 	if (pid == 0) {
-		if (watchdog_start(200000ULL) < 0)
+		g_told_fd = told[1];
+		if (watchdog_start(200000ULL, tell_parent) < 0)
 			_exit(70);
 		/* the wedge: the main loop never advances again */
 		for (;;)
@@ -114,6 +131,12 @@ static void test_wedged_process_ends_itself(void)
 	if (!(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL))
 		FAIL("expected: WIFSIGNALED(status) && WTERMSIG(status) == "
 		     "SIGKILL");
+
+	close(told[1]);
+	TEST("the supervisor called before_kill first");
+	if (read(told[0], &c, 1) != 1 || c != 'k')
+		FAIL("expected: a byte from before_kill");
+	close(told[0]);
 }
 
 /* A loop that keeps advancing is left alone for several intervals. */
@@ -123,7 +146,7 @@ static void test_live_process_is_left_alone(void)
 	int status = 0;
 
 	if (pid == 0) {
-		if (watchdog_start(200000ULL) < 0)
+		if (watchdog_start(200000ULL, NULL) < 0)
 			_exit(70);
 		for (int i = 0; i < 40; i++) {
 			watchdog_beat();

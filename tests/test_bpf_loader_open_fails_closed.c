@@ -11,12 +11,16 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
@@ -39,6 +43,7 @@ __wrap_bpf_object__next_program(const struct bpf_object *obj,
 enum bpf_prog_type __wrap_bpf_program__type(const struct bpf_program *prog);
 const char *__wrap_bpf_program__name(const struct bpf_program *prog);
 struct bpf_link *__wrap_bpf_program__attach(const struct bpf_program *prog);
+int __wrap_bpf_link_detach(int link_fd);
 struct ring_buffer *
 __wrap_ring_buffer__new(int map_fd, ring_buffer_sample_fn sample_cb, void *ctx,
 			const struct ring_buffer_opts *opts);
@@ -103,6 +108,17 @@ struct bpf_link *__wrap_bpf_program__attach(const struct bpf_program *prog)
 	return NULL;
 }
 
+/* shared with a child that crashes */
+static volatile int *g_detach_calls;
+
+int __wrap_bpf_link_detach(int link_fd)
+{
+	(void)link_fd;
+	(*g_detach_calls)++;
+	errno = EBADF;
+	return -EBADF;
+}
+
 struct ring_buffer *__wrap_ring_buffer__new(int map_fd,
 					    ring_buffer_sample_fn sample_cb,
 					    void *ctx,
@@ -140,6 +156,27 @@ static struct {
 } g_refusal;
 static int g_refusal_pidfd = -1;
 static __u64 g_refusal_flags;
+
+/* instance_stops with room for one record, or for none */
+#define FAKE_STOPS_FD 12
+struct fake_root {
+	uint64_t start_ticks;
+	uint32_t tgid;
+	uint32_t pad;
+};
+struct fake_stops {
+	uint32_t lock;
+	uint32_t stopped_threads;
+	uint64_t since_ns;
+	uint64_t total_ns;
+	uint64_t made_ns;
+	uint32_t inherited;
+	uint32_t root_tgid;
+};
+static struct fake_root g_stops_root;
+static struct fake_stops g_stops;
+static int g_stops_held;
+static int g_stops_full;
 
 static struct {
 	size_t ksz;
@@ -197,8 +234,10 @@ int __wrap_bpf_map_lookup_elem(int fd, const void *key, void *value)
 		errno = ENOENT;
 		return -ENOENT;
 	}
-	if (at < 0)
+	if (at < 0) {
+		errno = ENOENT;
 		return -ENOENT;
+	}
 	memcpy(value, g_map.vals[at], g_map.vsz);
 	return 0;
 }
@@ -207,6 +246,13 @@ int __wrap_bpf_map_lookup_elem_flags(int fd, const void *key, void *value,
 				     __u64 flags)
 {
 	g_refusal_flags = flags;
+	if (fd == FAKE_STOPS_FD && g_stops_held &&
+	    memcmp(key, &g_stops_root, sizeof(g_stops_root)) == 0) {
+		memcpy(value, &g_stops, sizeof(g_stops));
+		return 0;
+	}
+	if (fd == FAKE_MAP_FD)
+		return __wrap_bpf_map_lookup_elem(fd, key, value);
 	if (fd != FAKE_REFUSAL_FD || *(const int *)key != g_refusal_pidfd) {
 		errno = ENOENT;
 		return -ENOENT;
@@ -223,6 +269,11 @@ int __wrap_bpf_map_delete_elem(int fd, const void *key)
 		g_task_marked = 0;
 		return 0;
 	}
+	if (fd == FAKE_STOPS_FD && g_stops_held &&
+	    memcmp(key, &g_stops_root, sizeof(g_stops_root)) == 0) {
+		g_stops_held = 0;
+		return 0;
+	}
 	if (at < 0)
 		return -ENOENT;
 	g_map.gone[at] = 1;
@@ -233,10 +284,26 @@ int __wrap_bpf_map_delete_elem(int fd, const void *key)
 int __wrap_bpf_map_update_elem(int fd, const void *key, const void *value,
 			       __u64 flags)
 {
-	(void)key;
-	(void)value;
-	(void)flags;
+	if (fd == FAKE_STOPS_FD) {
+		if (flags == BPF_NOEXIST && (g_stops_held || g_stops_full)) {
+			errno = g_stops_held ? EEXIST : E2BIG;
+			return -errno;
+		}
+		memcpy(&g_stops_root, key, sizeof(g_stops_root));
+		memcpy(&g_stops, value, sizeof(g_stops));
+		g_stops_held = 1;
+		return 0;
+	}
+	if (fd == FAKE_MAP_FD && g_map.n < FAKE_MAP_SLOTS) {
+		int at = fake_map_find(key);
 
+		if (at >= 0)
+			g_map.gone[at] = 1;
+		memcpy(g_map.keys[g_map.n], key, g_map.ksz);
+		memcpy(g_map.vals[g_map.n], value, g_map.vsz);
+		g_map.n++;
+		return 0;
+	}
 	if (fd == FAKE_SLOT_FD)
 		return 0;
 	if (fd == FAKE_PIN_FD) {
@@ -423,6 +490,129 @@ static void test_born_protected(void)
 		FAIL("expected: bpf_loader_unprotect_pid(&ctx, pid) == 0 && "
 		     "g_task_marked == 0 && bpf_loader_born_protected(&ctx, "
 		     "pid, ticks) == 0");
+}
+
+/* the agent and the LSM agree on which process an entry names */
+static void test_pid_protected(void)
+{
+	struct bpf_loader_ctx ctx;
+	uint32_t pid = (uint32_t)getpid();
+	uint64_t ticks = own_start_ticks();
+	uint64_t earlier = ticks - 1;
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.loaded = true;
+	ctx.protected_pids_fd = FAKE_MAP_FD;
+
+	fake_map_reset(sizeof(pid), sizeof(ticks));
+	TEST("a PID without an entry is not protected");
+	if (bpf_loader_pid_protected(&ctx, pid) != 0)
+		FAIL("expected: bpf_loader_pid_protected(&ctx, pid) == 0");
+
+	fake_map_put(&pid, &earlier);
+	TEST("an entry of an earlier process does not protect a successor");
+	if (bpf_loader_pid_protected(&ctx, pid) != 0)
+		FAIL("expected: bpf_loader_pid_protected(&ctx, pid) == 0");
+
+	fake_map_reset(sizeof(pid), sizeof(ticks));
+	fake_map_put(&pid, &ticks);
+	TEST("an entry under the process's start time protects it");
+	if (bpf_loader_pid_protected(&ctx, pid) != 1)
+		FAIL("expected: bpf_loader_pid_protected(&ctx, pid) == 1");
+}
+
+/* the stopped time is read under the name an exec from any thread keeps */
+static void test_stopped_ms(void)
+{
+	struct fake_root root = { own_start_ticks() - 1, (uint32_t)getpid(),
+				  0 };
+	struct fake_stops stops = { .total_ns = 1100000000ULL };
+	struct bpf_loader_ctx ctx;
+	uint64_t ms = 1;
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.loaded = true;
+	ctx.instance_fd = FAKE_TASK_FD;
+	ctx.instance_stops_fd = FAKE_MAP_FD;
+	g_task_marked = 0;
+
+	fake_map_reset(sizeof(root), sizeof(stops));
+	fake_map_put(&root, &stops);
+	TEST("the stopped time of an earlier process is not a successor's");
+	if (bpf_loader_instance_stopped_ms(&ctx, root.tgid, &ms) != 0 ||
+	    ms != 0)
+		FAIL("expected: 0 ms, got %llu", (unsigned long long)ms);
+
+	fake_map_reset(sizeof(root), sizeof(stops));
+	root.start_ticks++;
+	fake_map_put(&root, &stops);
+	g_refusal_flags = 0;
+	TEST("a root's stopped time is read under its PID and start time");
+	if (bpf_loader_instance_stopped_ms(&ctx, root.tgid, &ms) != 0 ||
+	    ms != 1100 || g_refusal_flags != BPF_F_LOCK)
+		FAIL("expected: 1100 ms under the lock, got %llu",
+		     (unsigned long long)ms);
+}
+
+/* a refused process leaves nothing in instance_stops, whatever it did there */
+static void test_stops_record(void)
+{
+	uint32_t pid = (uint32_t)getpid();
+	uint64_t earlier = own_start_ticks() - 1;
+	struct bpf_loader_ctx ctx;
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.loaded = true;
+	ctx.born_protected_fd = -1;
+	ctx.instance_fd = FAKE_TASK_FD;
+	ctx.instance_stops_fd = FAKE_STOPS_FD;
+	ctx.protected_pids_fd = FAKE_MAP_FD;
+
+	fake_map_reset(sizeof(pid), sizeof(earlier));
+	g_stops_held = 0;
+	g_stops_full = 1;
+	TEST("no room to count the stopped time refuses the protection");
+	if (bpf_loader_protect_pid(&ctx, pid) != -E2BIG ||
+	    bpf_loader_pid_protected(&ctx, pid) != 0)
+		FAIL("expected: -E2BIG and no entry");
+
+	g_stops_full = 0;
+	TEST("protecting a process makes its stopped-time record");
+	if (bpf_loader_protect_pid(&ctx, pid) != 1 || !g_stops_held ||
+	    g_stops.made_ns == 0 || g_stops.root_tgid != pid ||
+	    bpf_loader_pid_protected(&ctx, pid) != 1)
+		FAIL("expected: 1, a named record and an entry");
+
+	g_stops.stopped_threads = 1;
+	TEST("refusing it takes the record of a thread standing stopped");
+	if (bpf_loader_refuse_pid(&ctx, pid) != 0 || g_stops_held ||
+	    bpf_loader_pid_protected(&ctx, pid) != 0)
+		FAIL("expected: 0, no record and no entry");
+
+	(void)bpf_loader_protect_pid(&ctx, pid);
+	g_stops.inherited = 1;
+	g_stops.stopped_threads = 1;
+	TEST("a record another process was born under outlives a refusal");
+	if (bpf_loader_refuse_pid(&ctx, pid) != 0 || !g_stops_held ||
+	    g_stops.stopped_threads != 1)
+		FAIL("expected: 0 and the record as it was");
+
+	g_stops.inherited = 0;
+	g_stops.total_ns = 5;
+	TEST("a record from before is found, not made");
+	if (bpf_loader_protect_pid(&ctx, pid) != 0 || g_stops.total_ns != 5)
+		FAIL("expected: 0 and the total kept");
+
+	TEST("withdrawing leaves the count to the thread that stands");
+	if (bpf_loader_unprotect_pid(&ctx, pid) != 0 || !g_stops_held ||
+	    g_stops.stopped_threads != 1 || g_stops.total_ns != 5)
+		FAIL("expected: 0 and the record as it was");
+
+	fake_map_put(&pid, &earlier);
+	g_stops_root = (struct fake_root){ earlier, pid, 0 };
+	TEST("withdrawing from a process that has gone takes its record");
+	if (bpf_loader_unprotect_pid(&ctx, pid) != 0 || g_stops_held)
+		FAIL("expected: 0 and no record");
 }
 
 static void test_refusal(void)
@@ -637,6 +827,59 @@ static int sample_handler(void *ctx, void *data, size_t len)
 	return 0;
 }
 
+/* the agent asks lota_bpf to end what it protects, on its way out */
+static void test_end_protected(void)
+{
+	static const int crashes[] = { SIGSEGV, SIGABRT, SIGQUIT };
+	const struct rlimit no_core = { 0, 0 };
+	struct bpf_loader_ctx ctx;
+	int status;
+	pid_t pid;
+
+	g_detach_calls = mmap(NULL, sizeof(*g_detach_calls),
+			      PROT_READ | PROT_WRITE,
+			      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	TEST("a counter shared with a child");
+	if (g_detach_calls == MAP_FAILED) {
+		FAIL("mmap: %s", strerror(errno));
+		return;
+	}
+
+	memset(&ctx, 0, sizeof(ctx));
+	bpf_loader_cleanup(&ctx);
+	TEST("a cleanup with nothing attached ends nothing");
+	if (*g_detach_calls != 0)
+		FAIL("%d calls", *g_detach_calls);
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.attached = true;
+	bpf_loader_cleanup(&ctx);
+	TEST("a cleanup of attached programs ends the protected processes");
+	if (*g_detach_calls != 1)
+		FAIL("%d calls", *g_detach_calls);
+
+	for (size_t i = 0; i < sizeof(crashes) / sizeof(crashes[0]); i++) {
+		*g_detach_calls = 0;
+		pid = fork();
+		if (pid == 0) {
+			(void)setrlimit(RLIMIT_CORE, &no_core);
+			if (bpf_loader_end_protected_on_crash() < 0)
+				_exit(1);
+			raise(crashes[i]);
+			_exit(0);
+		}
+		status = 0;
+		TEST("a crash ends them and stays a crash");
+		if (pid < 0 || waitpid(pid, &status, 0) != pid)
+			FAIL("child: %s", strerror(errno));
+		else if (!WIFSIGNALED(status) || WTERMSIG(status) != crashes[i])
+			FAIL("signal %d, status %x", crashes[i],
+			     (unsigned int)status);
+		else if (*g_detach_calls != 1)
+			FAIL("%d calls", *g_detach_calls);
+	}
+}
+
 int main(void)
 {
 	test_begin("bpf loader open fails closed");
@@ -693,8 +936,12 @@ int main(void)
 	test_exec_history_past_first_buffer();
 	test_instance_actors_walk();
 	test_born_protected();
+	test_pid_protected();
+	test_stopped_ms();
+	test_stops_record();
 	test_refusal();
 	test_pin_answer();
+	test_end_protected();
 
 	return test_end();
 }
