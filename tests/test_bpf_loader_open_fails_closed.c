@@ -11,12 +11,16 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
@@ -39,6 +43,7 @@ __wrap_bpf_object__next_program(const struct bpf_object *obj,
 enum bpf_prog_type __wrap_bpf_program__type(const struct bpf_program *prog);
 const char *__wrap_bpf_program__name(const struct bpf_program *prog);
 struct bpf_link *__wrap_bpf_program__attach(const struct bpf_program *prog);
+int __wrap_bpf_link_detach(int link_fd);
 struct ring_buffer *
 __wrap_ring_buffer__new(int map_fd, ring_buffer_sample_fn sample_cb, void *ctx,
 			const struct ring_buffer_opts *opts);
@@ -101,6 +106,17 @@ struct bpf_link *__wrap_bpf_program__attach(const struct bpf_program *prog)
 	(void)prog;
 	errno = 0;
 	return NULL;
+}
+
+/* shared with a child that crashes */
+static volatile int *g_detach_calls;
+
+int __wrap_bpf_link_detach(int link_fd)
+{
+	(void)link_fd;
+	(*g_detach_calls)++;
+	errno = EBADF;
+	return -EBADF;
 }
 
 struct ring_buffer *__wrap_ring_buffer__new(int map_fd,
@@ -811,6 +827,59 @@ static int sample_handler(void *ctx, void *data, size_t len)
 	return 0;
 }
 
+/* the agent asks lota_bpf to end what it protects, on its way out */
+static void test_end_protected(void)
+{
+	static const int crashes[] = { SIGSEGV, SIGABRT, SIGQUIT };
+	const struct rlimit no_core = { 0, 0 };
+	struct bpf_loader_ctx ctx;
+	int status;
+	pid_t pid;
+
+	g_detach_calls = mmap(NULL, sizeof(*g_detach_calls),
+			      PROT_READ | PROT_WRITE,
+			      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	TEST("a counter shared with a child");
+	if (g_detach_calls == MAP_FAILED) {
+		FAIL("mmap: %s", strerror(errno));
+		return;
+	}
+
+	memset(&ctx, 0, sizeof(ctx));
+	bpf_loader_cleanup(&ctx);
+	TEST("a cleanup with nothing attached ends nothing");
+	if (*g_detach_calls != 0)
+		FAIL("%d calls", *g_detach_calls);
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.attached = true;
+	bpf_loader_cleanup(&ctx);
+	TEST("a cleanup of attached programs ends the protected processes");
+	if (*g_detach_calls != 1)
+		FAIL("%d calls", *g_detach_calls);
+
+	for (size_t i = 0; i < sizeof(crashes) / sizeof(crashes[0]); i++) {
+		*g_detach_calls = 0;
+		pid = fork();
+		if (pid == 0) {
+			(void)setrlimit(RLIMIT_CORE, &no_core);
+			if (bpf_loader_end_protected_on_crash() < 0)
+				_exit(1);
+			raise(crashes[i]);
+			_exit(0);
+		}
+		status = 0;
+		TEST("a crash ends them and stays a crash");
+		if (pid < 0 || waitpid(pid, &status, 0) != pid)
+			FAIL("child: %s", strerror(errno));
+		else if (!WIFSIGNALED(status) || WTERMSIG(status) != crashes[i])
+			FAIL("signal %d, status %x", crashes[i],
+			     (unsigned int)status);
+		else if (*g_detach_calls != 1)
+			FAIL("%d calls", *g_detach_calls);
+	}
+}
+
 int main(void)
 {
 	test_begin("bpf loader open fails closed");
@@ -872,6 +941,7 @@ int main(void)
 	test_stops_record();
 	test_refusal();
 	test_pin_answer();
+	test_end_protected();
 
 	return test_end();
 }

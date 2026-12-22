@@ -697,9 +697,27 @@ int bpf_loader_get_extended_stats(struct bpf_loader_ctx *ctx,
 				  struct bpf_extended_stats *stats);
 
 /**
+ * bpf_loader_end_protected() - End every protected process with SIGKILL.
+ *
+ * Acts for the process that loaded the attached programs. Async-signal-safe.
+ */
+void bpf_loader_end_protected(void);
+
+/**
+ * bpf_loader_end_protected_on_crash() - Do the same when this process crashes.
+ *
+ * Handles each signal whose default action writes a core file, then lets that
+ * action end the process. The alternate stack serves the calling thread.
+ *
+ * Return: 0, or a negative errno.
+ */
+int bpf_loader_end_protected_on_crash(void);
+
+/**
  * bpf_loader_cleanup() - Release the object and reset the context.
  * @ctx: Context to clean up.
  *
+ * Ends every protected process when the programs are attached.
  * The links stay open, so the attached programs run until this process exits.
  */
 void bpf_loader_cleanup(struct bpf_loader_ctx *ctx);

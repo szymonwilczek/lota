@@ -2961,8 +2961,10 @@ int BPF_PROG(lota_task_alloc, struct task_struct *task,
  *
  * The agent is what a report rests on, and the programs end with it. Its links
  * close in exit_files(), after this tracepoint, so the signal goes out with
- * every hook still on, whatever ended the agent. A process forking meanwhile
- * adds its child behind the walk, or is refused the fork once signalled.
+ * every hook still on, whatever ended the agent. The kernel skips this program
+ * on a CPU where a run of it was preempted, so an agent that still can asks
+ * lota_bpf first. A process forking meanwhile adds its child behind the walk,
+ * or is refused the fork once signalled.
  * Threads are walked, not leaders: a leader that exited takes no signal, and
  * its group can be running.
  * ====================================================================== */
@@ -3012,6 +3014,27 @@ int BPF_PROG(lota_agent_exit, struct task_struct *task, bool group_dead)
 		return 0;
 
 	kill_instances(0);
+	return 0;
+}
+
+/* ======================================================================
+ * The OOM killer takes the agent
+ *
+ * The agent gets no turn to ask lota_bpf. The kernel takes one victim at
+ * a time under oom_lock, so no run of this program is preempted by another
+ * and none is skipped. The agent is still there when this returns: it runs
+ * this itself, or the kernel holds its task_lock, which it needs to give up
+ * its memory.
+ * bpf_send_signal_task() refuses a kernel thread: where one ran out of memory,
+ * only lota_agent_exit is left.
+ * ====================================================================== */
+SEC("tp_btf/mark_victim")
+int BPF_PROG(lota_agent_oom, struct task_struct *task, uid_t uid)
+{
+	(void)uid;
+
+	if (is_lota_agent_task(task))
+		kill_instances(0);
 	return 0;
 }
 
@@ -3200,7 +3223,8 @@ int BPF_PROG(lota_bpf_map, struct bpf_map *map, fmode_t fmode, int ret)
  *
  * With lock_bpf, refuses BPF_LINK_DETACH to all but the admin identity.
  * It names its link by a descriptor the caller can swap after this hook
- * read it, so one link cannot be told from another here.
+ * read it, so one link cannot be told from another here. From the agent it
+ * ends every protected process: the kernel skips no LSM program.
  * ====================================================================== */
 SEC("lsm/bpf")
 int BPF_PROG(lota_bpf, int cmd, union bpf_attr *attr, unsigned int size,
@@ -3213,8 +3237,15 @@ int BPF_PROG(lota_bpf, int cmd, union bpf_attr *attr, unsigned int size,
 	if (ret != 0)
 		return -EPERM;
 
-	if (cmd == BPF_LINK_DETACH && get_config(LOTA_CFG_LOCK_BPF) &&
-	    !is_bpf_admin_task()) {
+	if (cmd != BPF_LINK_DETACH)
+		return 0;
+
+	if (is_current_lota_agent_task()) {
+		kill_instances(0);
+		return 0;
+	}
+
+	if (get_config(LOTA_CFG_LOCK_BPF) && !is_bpf_admin_task()) {
 		inc_stat(STAT_BPF_SYSCALL_BLOCKED);
 		return -EPERM;
 	}
@@ -3269,10 +3300,13 @@ int BPF_PROG(lota_agent_moved, struct cgroup *dst_cgrp,
 /* =====================================================================
  * STOPPED TIME
  *
- * A frozen cgroup, a job-control stop and a ptrace stop all pass through
- * these two, in the thread that stands. An unfrozen thread passing through
- * cgroup_leave_frozen() is what ends a stop: leaving with the freeze still on
- * re-arms the trap and the thread stays frozen.
+ * A frozen cgroup, a job-control stop and a ptrace stop all set
+ * current->frozen, in the thread that stands. The kernel skips a tracing
+ * program whose run on the same CPU was preempted, and a skipped end
+ * would leave the clock running. cgroup_update_frozen() is called with
+ * interrupts off on both ways, so no run there is preempted. A thread
+ * sets its state before it stands and is TASK_RUNNING when it leaves,
+ * and in vfork(), which sets current->frozen for a wait that is no stop.
  * ===================================================================== */
 
 /*
@@ -3297,10 +3331,9 @@ instance_root_acquire(struct task_struct *task, struct lota_instance_entry *id)
 	return root;
 }
 
-SEC("fentry/cgroup_enter_frozen")
-int BPF_PROG(lota_stop_enter)
+/* count @task as stopped, once; the caller keeps preemption off */
+static __always_inline void stop_begins(struct task_struct *task)
 {
-	struct task_struct *task = bpf_get_current_task_btf();
 	struct lota_instance_stops fresh = {};
 	struct lota_instance_entry id = {};
 	struct lota_counted_stop *counted;
@@ -3309,12 +3342,9 @@ int BPF_PROG(lota_stop_enter)
 	u64 made_ns = 0;
 	u64 now;
 
-	if (BPF_CORE_READ_BITFIELD_PROBED(task, frozen))
-		return 0;
-
 	root = instance_root_acquire(task, &id);
 	if (!root)
-		return 0;
+		return;
 
 	stops = bpf_map_lookup_elem(&instance_stops, &id);
 	if (!stops) {
@@ -3333,6 +3363,8 @@ int BPF_PROG(lota_stop_enter)
 		inc_stat(STAT_INSTANCE_STOPS_LOST);
 		goto out;
 	}
+	if (counted->made_ns && counted->made_ns == stops->made_ns)
+		goto out;
 
 	now = bpf_ktime_get_ns();
 	bpf_spin_lock(&stops->lock);
@@ -3346,34 +3378,26 @@ int BPF_PROG(lota_stop_enter)
 	counted->made_ns = made_ns;
 out:
 	bpf_task_release(root);
-	return 0;
 }
 
-SEC("fexit/cgroup_leave_frozen")
-int BPF_PROG(lota_stop_leave, bool always_leave)
+static __always_inline void stop_ends(struct task_struct *task)
 {
-	struct task_struct *task = bpf_get_current_task_btf();
 	struct lota_instance_entry id;
 	struct lota_counted_stop *counted;
 	struct lota_instance_stops *stops;
 	u64 made_ns;
 	u64 now;
 
-	(void)always_leave;
-
-	if (BPF_CORE_READ_BITFIELD_PROBED(task, frozen))
-		return 0;
-
 	counted = bpf_task_storage_get(&counted_stop, task, 0, 0);
 	if (!counted || !counted->made_ns)
-		return 0;
+		return;
 	id = counted->root;
 	made_ns = counted->made_ns;
 	counted->made_ns = 0;
 
 	stops = bpf_map_lookup_elem(&instance_stops, &id);
 	if (!stops)
-		return 0;
+		return;
 
 	now = bpf_ktime_get_ns();
 	bpf_spin_lock(&stops->lock);
@@ -3382,5 +3406,42 @@ int BPF_PROG(lota_stop_leave, bool always_leave)
 		stops->total_ns = lota_stopped_ns(stops->total_ns, 1,
 						  stops->since_ns, now);
 	bpf_spin_unlock(&stops->lock);
+}
+
+SEC("fentry/cgroup_update_frozen")
+int BPF_PROG(lota_stop_change, struct cgroup *cgrp)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+
+	(void)cgrp;
+
+	/* a cgroup's writer comes here for the threads of others */
+	if (!BPF_CORE_READ_BITFIELD_PROBED(task, frozen))
+		return 0;
+
+	if (BPF_CORE_READ(task, __state))
+		stop_begins(task);
+	else
+		stop_ends(task);
+	return 0;
+}
+
+/*
+ * A thread that kept current->frozen since vfork() or a wakeup that did not end
+ * the freeze stands again without a cgroup_update_frozen(). An end taken for
+ * it, when a dying task of its cgroup was switched out for it, is undone here.
+ */
+SEC("fentry/cgroup_enter_frozen")
+int BPF_PROG(lota_stop_again)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+
+	if (!BPF_CORE_READ_BITFIELD_PROBED(task, frozen) ||
+	    !BPF_CORE_READ(task, __state))
+		return 0;
+
+	bpf_preempt_disable();
+	stop_begins(task);
+	bpf_preempt_enable();
 	return 0;
 }

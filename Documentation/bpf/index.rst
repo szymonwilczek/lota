@@ -48,8 +48,9 @@ After the load, in this order:
 #. The startup policy writes ``lota_config`` (`Mode and switches`_).
 #. Each program is attached. The start fails when one does not attach, or
    when any of ``lota_ptrace_access_check``, ``lota_ptrace_traceme``,
-   ``lota_agent_exit``, ``lota_no_core``, ``lota_agent_moved``,
-   ``lota_stop_enter`` and ``lota_stop_leave`` is missing from the object.
+   ``lota_agent_exit``, ``lota_agent_oom``, ``lota_no_core``,
+   ``lota_agent_moved``, ``lota_stop_change`` and ``lota_stop_again`` is
+   missing from the object.
 
 Mode and switches
 =================
@@ -208,7 +209,15 @@ Processes and signals
 
 ``tp_btf/sched_process_exit``
   When the agent's thread group exits, sends ``SIGKILL`` to every protected
-  process.
+  process. The kernel skips a tracing program on a CPU where a run of it was
+  preempted, so an agent that stops, crashes or is ended by its watchdog has
+  ``lsm/bpf`` do the same first (`The bpf syscall`_).
+
+``tp_btf/mark_victim``
+  When the OOM killer takes the agent, sends ``SIGKILL`` to every protected
+  process, before the agent can give up its memory. The kernel takes one
+  victim at a time, so this program is not skipped. It can send no signal
+  from a kernel thread that ran out of memory.
 
 ``lsm/task_free``
   Removes a protected process from ``protected_pids`` when its group leader
@@ -234,18 +243,27 @@ Cgroups
   A move of the agent to another cgroup ends every protected process and the
   agent before the move takes effect (``AGENT_MOVED``).
 
-``fentry/cgroup_enter_frozen``, ``fexit/cgroup_leave_frozen``
+``fentry/cgroup_update_frozen``, ``fentry/cgroup_enter_frozen``
   Add the time a thread of an instance stands stopped to ``instance_stops``
-  of the instance root (:doc:`../agent/protection`).
+  of the instance root (:doc:`../agent/protection`). The kernel skips a
+  tracing program on a CPU where a run of it was preempted; it calls
+  ``cgroup_update_frozen()`` with interrupts off, so neither the start nor
+  the end of a stop is skipped there. The second program counts a thread that
+  stands again without that call.
 
 The bpf syscall
 ---------------
 
 With ``LOTA_CFG_LOCK_BPF`` set, in every mode, ``lsm/bpf_map`` refuses a
 descriptor of a map the object declares in ``.maps`` to all but the agent,
-and ``lsm/bpf`` refuses ``BPF_LINK_DETACH``. The hook compares the map's
-address with those maps, so a map of another program with the same name
+and ``lsm/bpf`` refuses ``BPF_LINK_DETACH``. ``lsm/bpf_map`` compares the
+map's address with those maps, so a map of another program with the same name
 stays open, and so does the frozen map of the object's string constants.
+
+From the agent, ``BPF_LINK_DETACH`` ends every protected process with
+``SIGKILL``. The agent issues it before it exits, before its watchdog kills
+it, and from its handler of the signals that write a core file. The kernel
+skips no LSM program.
 
 Maps
 ====
@@ -400,8 +418,8 @@ Statistics
 
 ``stats`` counts executions, mappings, refusals, ``ptrace`` access checks,
 events sent, ring-buffer drops, events suppressed or yielded by the budget,
-signal-0 probes, and the entries ``exec_history``,
-``instance_actors`` and ``instance_stops`` could not store. When the daemon
+signal-0 probes, and the entries ``exec_history``, ``instance_actors``,
+``instance_stops`` and ``counted_stop`` could not store. When the daemon
 leaves its event loop it logs them on one line that starts ``Shutdown
 statistics: exec=``, without the suppressed events, ``STAT_EXEC_BLOCKED``,
 ``STAT_ANON_EXEC`` and ``STAT_ANON_EXEC_BLOCKED``.

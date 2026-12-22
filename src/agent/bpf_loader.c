@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1287,10 +1288,14 @@ int bpf_loader_attach(struct bpf_loader_ctx *ctx)
 		return -EALREADY;
 
 	static const char *const required_programs[] = {
-		"lota_ptrace_access_check", "lota_ptrace_traceme",
-		"lota_agent_exit",	    "lota_no_core",
-		"lota_agent_moved",	    "lota_stop_enter",
-		"lota_stop_leave",
+		"lota_ptrace_access_check",
+		"lota_ptrace_traceme",
+		"lota_agent_exit",
+		"lota_agent_oom",
+		"lota_no_core",
+		"lota_agent_moved",
+		"lota_stop_change",
+		"lota_stop_again",
 	};
 	const size_t required_count =
 		sizeof(required_programs) / sizeof(required_programs[0]);
@@ -1393,10 +1398,46 @@ int bpf_loader_consume(struct bpf_loader_ctx *ctx)
 	return ring_buffer__consume(ctx->ringbuf);
 }
 
+void bpf_loader_end_protected(void)
+{
+	/* lota_bpf acts on the command, before the kernel looks for the link */
+	(void)bpf_link_detach(-1);
+}
+
+static void crash_handler(int sig)
+{
+	bpf_loader_end_protected();
+	/* blocked until the handler returns, then taken by the default action */
+	raise(sig);
+}
+
+int bpf_loader_end_protected_on_crash(void)
+{
+	static char stack[64 * 1024];
+	const stack_t ss = { .ss_sp = stack, .ss_size = sizeof(stack) };
+	struct sigaction sa;
+
+	if (sigaltstack(&ss, NULL) < 0)
+		return -errno;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = crash_handler;
+	sa.sa_flags = (int)(SA_RESETHAND | SA_ONSTACK);
+	sigfillset(&sa.sa_mask);
+	for (int sig = 1; sig < 32; sig++) {
+		if (lota_signal_dumps(sig) && sigaction(sig, &sa, NULL) < 0)
+			return -errno;
+	}
+	return 0;
+}
+
 void bpf_loader_cleanup(struct bpf_loader_ctx *ctx)
 {
 	if (!ctx)
 		return;
+
+	if (ctx->attached)
+		bpf_loader_end_protected();
 
 	if (ctx->ringbuf) {
 		ring_buffer__free(ctx->ringbuf);
@@ -1405,7 +1446,7 @@ void bpf_loader_cleanup(struct bpf_loader_ctx *ctx)
 
 	/*
 	 * The links stay open: the kernel closes them when this process exits,
-	 * after lota_agent_exit has ended what the agent protected.
+	 * and what the agent protected has ended by then.
 	 */
 	ctx->link_count = 0;
 

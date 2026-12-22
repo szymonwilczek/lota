@@ -48,12 +48,14 @@ enum watchdog_verdict watchdog_verdict_for(uint64_t now_ns,
 /**
  * watchdog_start() - Spawn the supervisor thread.
  * @wd_usec: WATCHDOG_USEC from systemd; 0 does nothing.
+ * @before_kill: called on the supervisor's thread before it kills a wedged
+ *               process, or NULL.
  *
  * Beats once first, so the deadline counts from the start.
  *
  * Return: 0, -EALREADY when a supervisor runs, or a negative errno.
  */
-int watchdog_start(uint64_t wd_usec);
+int watchdog_start(uint64_t wd_usec, void (*before_kill)(void));
 
 /**
  * watchdog_beat() - Record that the main loop advanced.
