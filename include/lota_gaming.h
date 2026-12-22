@@ -351,7 +351,8 @@ int lota_ping(struct lota_client *client, uint64_t *uptime_sec);
  * digest or a trusted_libs inode.
  *
  * Return: LOTA_OK, LOTA_ERR_ACCESS_DENIED if the process exited, runs in a PID
- * namespace outside the agent's or a tracer already holds it,
+ * namespace outside the agent's, a tracer already holds one of its threads or
+ * they start and end too fast to be read,
  * LOTA_ERR_RATE_LIMITED if the caller's UID exceeded the rate window,
  * or another negative LOTA_ERR_*.
  */
