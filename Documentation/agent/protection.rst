@@ -25,8 +25,10 @@ side.
 The request is refused with:
 
 * ``LOTA_IPC_ERR_ACCESS_DENIED`` when the caller runs in another PID
-  namespace or has exited, or when it is held by a tracer: protection
-  stops new attaches, not one already there;
+  namespace or has exited, or when a tracer holds any of its threads:
+  protection stops new attaches, not one already there. So is a caller whose
+  threads start and end too fast for the agent to read every one within
+  100 ms;
 * ``LOTA_IPC_ERR_RATE_LIMITED`` past 60 requests per uid in a minute;
 * ``LOTA_IPC_ERR_NO_ENFORCEMENT`` when the agent applied no startup policy;
 * ``LOTA_IPC_ERR_BAD_REQUEST`` when ``LOTA_MAX_PROTECTED_PIDS`` (1024)

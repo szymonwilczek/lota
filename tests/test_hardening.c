@@ -19,13 +19,16 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /*
@@ -221,6 +224,265 @@ static int child_read_tracer_pid_seized(void)
 	waitpid(target, NULL, 0);
 
 	return ret == -EPERM && tracer == getpid() ? 0 : 1;
+}
+
+static void *idle_thread(void *arg)
+{
+	pid_t tid = gettid();
+
+	if (write(*(int *)arg, &tid, sizeof(tid)) != sizeof(tid))
+		_exit(1);
+	pause();
+	return NULL;
+}
+
+/* the main thread is free, a side thread is held: the process has a tracer */
+static int child_read_any_tracer_pid_side_thread(void)
+{
+	long tracer = 0;
+	pid_t target, tid = 0;
+	int fds[2];
+	int ret = 1;
+
+	if (pipe(fds) != 0)
+		return 2;
+	target = fork();
+	if (target < 0)
+		return 2;
+	if (target == 0) {
+		pthread_t t;
+
+		if (pthread_create(&t, NULL, idle_thread, &fds[1]) != 0)
+			_exit(1);
+		pause();
+		_exit(0);
+	}
+	if (read(fds[0], &tid, sizeof(tid)) != sizeof(tid)) {
+		ret = 3;
+		goto out;
+	}
+	if (hardening_read_any_tracer_pid(target, &tracer) != 0 ||
+	    tracer != 0) {
+		ret = 4;
+		goto out;
+	}
+	if (ptrace(PTRACE_SEIZE, tid, NULL, NULL) != 0) {
+		ret = 5;
+		goto out;
+	}
+	if (hardening_read_tracer_pid(target, &tracer) == 0 &&
+	    hardening_read_any_tracer_pid(target, &tracer) == -EPERM &&
+	    tracer == getpid())
+		ret = 0;
+out:
+	kill(target, SIGKILL);
+	/* a held thread is reaped by its tracer before the process can be */
+	if (tid > 0)
+		waitpid(tid, NULL, __WALL);
+	waitpid(target, NULL, 0);
+	return ret;
+}
+
+#define BRIEF_THREADS 30
+#define BRIEF_ROUNDS 100
+
+struct brief_shared {
+	volatile int go;
+};
+
+struct brief_arg {
+	struct brief_shared *shared;
+	int nr;
+};
+
+/* ends a little after the thread before it */
+static void *brief_thread(void *arg)
+{
+	struct brief_arg *a = arg;
+
+	while (!a->shared->go)
+		usleep(50);
+	for (volatile int i = 0; i < a->nr * 300; i++)
+		;
+	return NULL;
+}
+
+/* threads that end while the list is read hide the held one behind them */
+static void brief_target(struct brief_shared *shared, int fd)
+{
+	static struct brief_arg args[BRIEF_THREADS];
+	pthread_attr_t attr;
+	pthread_t t;
+
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	for (int i = 0; i < BRIEF_THREADS; i++) {
+		args[i] = (struct brief_arg){ .shared = shared, .nr = i };
+		if (pthread_create(&t, &attr, brief_thread, &args[i]) != 0)
+			_exit(1);
+	}
+	if (pthread_create(&t, &attr, idle_thread, &fd) != 0)
+		_exit(1);
+	for (;;)
+		pause();
+}
+
+static int child_read_any_tracer_pid_threads_ending(void)
+{
+	struct brief_shared *shared;
+	int ret = 0;
+
+	shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE,
+		      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (shared == MAP_FAILED)
+		return 2;
+
+	for (int round = 0; round < BRIEF_ROUNDS && ret == 0; round++) {
+		pid_t target, tid = 0;
+		long tracer = 0;
+		int fds[2];
+
+		if (pipe(fds) != 0)
+			return 2;
+		shared->go = 0;
+		target = fork();
+		if (target < 0)
+			return 2;
+		if (target == 0)
+			brief_target(shared, fds[1]);
+		close(fds[1]);
+		if (read(fds[0], &tid, sizeof(tid)) != sizeof(tid)) {
+			ret = 3;
+		} else if (ptrace(PTRACE_SEIZE, tid, NULL, NULL) != 0) {
+			ret = 4;
+		} else {
+			shared->go = 1;
+			usleep((useconds_t)(round * 3 % 150));
+			if (hardening_read_any_tracer_pid(target, &tracer) !=
+				    -EPERM ||
+			    tracer != getpid())
+				ret = 5;
+		}
+		kill(target, SIGKILL);
+		if (tid > 0)
+			waitpid(tid, NULL, __WALL);
+		waitpid(target, NULL, 0);
+		close(fds[0]);
+	}
+	munmap(shared, sizeof(*shared));
+	return ret;
+}
+
+#define CROWD_THREADS 1000
+#define CROWD_CHURNERS 4
+/* a reading takes this many times the time of a quiet one at most */
+#define CROWD_READINGS 20
+
+static void *no_thread(void *arg)
+{
+	return arg;
+}
+
+static void *churn_thread(void *arg)
+{
+	struct brief_shared *shared = arg;
+	pthread_attr_t attr;
+	pthread_t t;
+
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	while (!shared->go)
+		usleep(50);
+	for (;;)
+		(void)pthread_create(&t, &attr, no_thread, NULL);
+	return NULL;
+}
+
+static void crowd_target(struct brief_shared *shared, int fd)
+{
+	pthread_attr_t attr;
+	pthread_t t;
+
+	pthread_attr_init(&attr);
+	pthread_attr_setstacksize(&attr, 32768);
+	for (int i = 0; i < CROWD_CHURNERS; i++) {
+		if (pthread_create(&t, &attr, churn_thread, shared) != 0)
+			_exit(1);
+	}
+	for (int i = 0; i < CROWD_THREADS; i++) {
+		if (pthread_create(&t, &attr, idle_thread, &fd) != 0)
+			_exit(1);
+	}
+	for (;;)
+		pause();
+}
+
+static uint64_t test_clock_ms(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
+
+/* the process that asks does not choose how long the agent reads */
+static int child_read_any_tracer_pid_bounded(void)
+{
+	struct brief_shared *shared;
+	uint64_t quiet, busy = 0;
+	long tracer = 0;
+	pid_t target, tid;
+	int fds[2];
+	int ret = 0;
+
+	shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE,
+		      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (shared == MAP_FAILED || pipe(fds) != 0)
+		return 2;
+	target = fork();
+	if (target < 0)
+		return 2;
+	if (target == 0)
+		crowd_target(shared, fds[1]);
+	close(fds[1]);
+	for (int i = 0; i < CROWD_THREADS && ret == 0; i++) {
+		if (read(fds[0], &tid, sizeof(tid)) != sizeof(tid))
+			ret = 3;
+	}
+
+	quiet = test_clock_ms();
+	if (ret == 0 && hardening_read_any_tracer_pid(target, &tracer) != 0)
+		ret = 4;
+	quiet = test_clock_ms() - quiet + 1;
+
+	shared->go = 1;
+	for (int i = 0; i < 3 && ret == 0; i++) {
+		uint64_t start = test_clock_ms();
+		int got = hardening_read_any_tracer_pid(target, &tracer);
+
+		start = test_clock_ms() - start;
+		if (start > busy)
+			busy = start;
+		if (got != 0 && got != -EAGAIN)
+			ret = 5;
+	}
+	if (ret == 0 && busy > 100 + CROWD_READINGS * quiet)
+		ret = 6;
+
+	kill(target, SIGKILL);
+	waitpid(target, NULL, 0);
+	close(fds[0]);
+	munmap(shared, sizeof(*shared));
+	return ret;
+}
+
+static int child_read_any_tracer_pid_gone(void)
+{
+	long tracer = -1;
+
+	return hardening_read_any_tracer_pid(0x3fffffff, &tracer) == -ENOENT ?
+		       0 :
+		       1;
 }
 
 static int child_no_new_privs_sets_flag(void)
@@ -568,6 +830,14 @@ int main(void)
 		       child_read_tracer_pid_gone);
 	run_child_case("read_tracer_pid: a seized process names its tracer",
 		       child_read_tracer_pid_seized);
+	run_child_case("read_any_tracer_pid: a seized side thread is found",
+		       child_read_any_tracer_pid_side_thread);
+	run_child_case("read_any_tracer_pid: threads ending do not hide it",
+		       child_read_any_tracer_pid_threads_ending);
+	run_child_case("read_any_tracer_pid: the reading has a time limit",
+		       child_read_any_tracer_pid_bounded);
+	run_child_case("read_any_tracer_pid: a process that is gone is -ENOENT",
+		       child_read_any_tracer_pid_gone);
 	run_child_case("apply_no_new_privs: PR_GET_NO_NEW_PRIVS == 1",
 		       child_no_new_privs_sets_flag);
 	run_child_case("apply_no_dumpable: PR_GET_DUMPABLE == 0",

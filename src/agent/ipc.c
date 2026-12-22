@@ -2824,7 +2824,7 @@ static int pid_set_add(const uint32_t *pids, int count, uint32_t pid,
 }
 
 /*
- * 0 when @pid has no tracer. A process under one is refused protection:
+ * 0 when no thread of @pid has a tracer. A process under one is refused:
  * the LSM stops new attaches, not the one already there.
  */
 static int protect_target_untraced(uint32_t pid)
@@ -2832,7 +2832,7 @@ static int protect_target_untraced(uint32_t pid)
 	long tracer = 0;
 	int ret;
 
-	ret = hardening_read_tracer_pid((pid_t)pid, &tracer);
+	ret = hardening_read_any_tracer_pid((pid_t)pid, &tracer);
 	if (ret == -EPERM)
 		lota_warn("Refusing PROTECT_PID %u: traced by pid %ld, "
 			  "which protection does not detach",
