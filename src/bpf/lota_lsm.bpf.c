@@ -2977,23 +2977,26 @@ int BPF_PROG(lota_no_core, int sig, struct kernel_siginfo *info,
 /* ======================================================================
  * LSM hook: task_free
  *
- * A freed group leader takes its protected_pids entry with it.
+ * A freed group leader takes its protected_pids entry with it. A copy
+ * freed by a clone that failed before it had a pid of its own carries
+ * its creator's and takes nothing.
  * ====================================================================== */
 SEC("lsm/task_free")
 int BPF_PROG(lota_task_free, struct task_struct *task)
 {
-	u32 pid;
+	u64 start_ticks = 0;
+	int is_leader;
 	u32 tgid;
 
 	if (!task)
 		return 0;
 
-	pid = BPF_CORE_READ(task, pid);
-	tgid = BPF_CORE_READ(task, tgid);
-
-	if (pid != tgid)
+	is_leader = BPF_CORE_READ(task, group_leader) == task;
+	if (!lota_free_ends_protection(is_leader,
+				       is_registered_task(task, &start_ticks)))
 		return 0;
 
+	tgid = BPF_CORE_READ(task, tgid);
 	bpf_map_delete_elem(&protected_pids, &tgid);
 	return 0;
 }

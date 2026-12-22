@@ -12,10 +12,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/sched.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/ptrace.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <lota/lota_gaming.h>
@@ -61,10 +65,30 @@ static int exec_map_error(const char *path)
 	return err;
 }
 
+/*
+ * A clone the kernel gives up on after security_task_alloc(): PID 1 is taken.
+ * Without CAP_CHECKPOINT_RESTORE it fails at the same place with EPERM.
+ */
+static int failing_clone(void)
+{
+	pid_t taken = 1;
+	struct clone_args args = {
+		.exit_signal = SIGCHLD,
+		.set_tid = (uintptr_t)&taken,
+		.set_tid_size = 1,
+	};
+	long pid = syscall(SYS_clone3, &args, sizeof(args));
+
+	if (pid == 0)
+		_exit(0);
+	return pid < 0 && (errno == EEXIST || errno == EPERM) ? 0 : -1;
+}
+
 int main(int argc, char *argv[])
 {
 	int sleep_mode = 0;
 	int traceme_mode = 0;
+	int clone_mode = 0;
 	char evil_path[PATH_MAX];
 	struct lota_client *client;
 	int ret;
@@ -73,10 +97,14 @@ int main(int argc, char *argv[])
 
 	if (argc == 2 && !strcmp(argv[1], "--sleep"))
 		sleep_mode = 1;
+	else if (argc == 2 && !strcmp(argv[1], "--failed-clone"))
+		sleep_mode = clone_mode = 1;
 	else if (argc == 2 && !strcmp(argv[1], "--traceme"))
 		traceme_mode = 1;
 	else if (argc != 1) {
-		fprintf(stderr, "usage: %s [--sleep | --traceme]\n", argv[0]);
+		fprintf(stderr,
+			"usage: %s [--sleep | --failed-clone | --traceme]\n",
+			argv[0]);
 		return 2;
 	}
 	if (evil_path_beside_self(evil_path, sizeof(evil_path)) < 0) {
@@ -119,6 +147,17 @@ int main(int argc, char *argv[])
 	}
 	printf("[victim] registered self into protected_pids\n");
 	fflush(stdout);
+
+	if (clone_mode) {
+		if (failing_clone() < 0) {
+			fprintf(stderr, "[victim] the clone did not fail as "
+					"asked\n");
+			lota_disconnect(client);
+			return 2;
+		}
+		printf("[victim] clone failed\n");
+		fflush(stdout);
+	}
 
 	/*
 	 * --sleep holds a protected process for the ptrace and signal stages

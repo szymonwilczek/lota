@@ -23,6 +23,7 @@
 #                      maps the segment RW then upgrades to RX
 #   ptrace_access_check -> this script, "ptrace block" stage
 #   ptrace_traceme  -> this script, "traceme" stage
+#   task_free       -> this script, "failed clone" stage
 #   task_kill       -> this script, "signal" stage
 #
 # Each stage starts block_victim, which protects itself through
@@ -163,6 +164,38 @@ elif [[ $rc -ne 0 ]]; then
     FAIL "traceme stage inconclusive (rc=%d):" "$rc"
     FAIL "%s" "$(cat /tmp/bpf-gates-traceme.log)"
 fi
+
+#
+# Stage 2c: task_free -- a clone that fails frees a copy of the victim
+# with the victim's pid; the victim stays protected.
+#
+TEST "a failed clone leaves the creator protected"
+CLONE_FIFO=$(mktemp -u /tmp/bpf-gates-clone.fifo.XXXXXX)
+mkfifo "$CLONE_FIFO"
+"$VICTIM_BIN" --failed-clone <"$CLONE_FIFO" \
+	      >/tmp/bpf-gates-clone.log 2>&1 &
+CLONE_PID=$!
+exec {CLONE_IN}>"$CLONE_FIFO"
+for _ in $(seq 1 50); do
+    grep -q "clone failed" /tmp/bpf-gates-clone.log && break
+    sleep 0.1
+done
+if ! grep -q "clone failed" /tmp/bpf-gates-clone.log; then
+    FAIL "failed clone stage inconclusive:"
+    FAIL "%s" "$(cat /tmp/bpf-gates-clone.log)"
+elif timeout 2 strace -p "$CLONE_PID" -e trace=none \
+	     -o /dev/null </dev/null \
+	     2>/tmp/bpf-gates-strace.err ||
+	grep -q "attached" /tmp/bpf-gates-strace.err; then
+    FAIL "ptrace attach succeeded after a failed clone"
+elif ! grep -q "Operation not permitted\|EPERM" \
+       /tmp/bpf-gates-strace.err; then
+    FAIL "ptrace after a failed clone inconclusive; strace err:"
+    FAIL "%s" "$(cat /tmp/bpf-gates-strace.err)"
+fi
+exec {CLONE_IN}>&-
+wait "$CLONE_PID" 2>/dev/null || true
+rm -f "$CLONE_FIFO"
 
 #
 # Stage 3: task_kill -- external SIGKILL against the same

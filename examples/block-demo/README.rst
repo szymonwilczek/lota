@@ -103,7 +103,7 @@ block_victim
 
 .. code-block:: console
 
-   $ build/examples/block_victim [PATH | --sleep]
+   $ build/examples/block_victim [PATH | --sleep | --failed-clone]
 
 ``PATH`` is the library to load, default ``/tmp/evil.so``. The victim
 first maps one page of it ``PROT_READ | PROT_EXEC`` while unprotected,
@@ -116,6 +116,9 @@ It exits 0 when ``dlopen()`` fails with ``failed to map segment``, 1 when
 the library loads, and 2 when the first mapping, the connection,
 ``lota_protect_self()`` or ``dlopen()`` fails for another reason, with
 a line on stderr.
+
+``--failed-clone`` makes one ``clone3()`` fail after protecting the process,
+then holds it like ``--sleep``.
 
 ``--sleep`` protects the process and holds it until stdin closes, then
 exits 0. ``tests/integration/test_bpf_gates.sh`` uses it as the target of
