@@ -2538,14 +2538,18 @@ static int u32_cmp(const void *a, const void *b)
 
 /*
  * A pid whose /proc/<pid>/stat cannot be read counts as gone. That file is
- * world-readable, so this works on a process with dumpable cleared.
+ * world-readable, so this works on a process with dumpable cleared. A pid the
+ * kernel's map does not name under its start time belongs to a successor,
+ * or lost its protection: keeping it would report a process nothing protects.
  */
 static bool protect_pid_is_alive(uint32_t pid, void *ctx)
 {
 	uint64_t ticks = 0;
 
 	(void)ctx;
-	return read_pid_start_time_ticks((pid_t)pid, &ticks) == 0;
+	if (read_pid_start_time_ticks((pid_t)pid, &ticks) != 0)
+		return false;
+	return bpf_loader_pid_protected(&g_agent.bpf_ctx, pid) != 0;
 }
 
 /*
@@ -2597,8 +2601,8 @@ static void runtime_protect_reap_exited(void)
 		if (still_kept)
 			continue;
 
-		lota_info("Protected PID %u has exited; dropping it from the "
-			  "runtime set",
+		lota_info("Protected PID %u has exited or is no longer "
+			  "protected; dropping it from the runtime set",
 			  pid);
 		(void)bpf_loader_unprotect_pid(&g_agent.bpf_ctx, pid);
 	}

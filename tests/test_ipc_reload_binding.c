@@ -157,6 +157,13 @@ int bpf_loader_task_instance(struct bpf_loader_ctx *ctx, int pidfd,
 	return 0;
 }
 
+int bpf_loader_pid_protected(struct bpf_loader_ctx *ctx, uint32_t pid)
+{
+	(void)ctx;
+	(void)pid;
+	return 1;
+}
+
 int bpf_loader_instance_stopped_ms(struct bpf_loader_ctx *ctx, uint32_t pid,
 				   uint64_t *ms)
 {

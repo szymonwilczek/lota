@@ -2165,6 +2165,28 @@ int bpf_loader_protect_pid(struct bpf_loader_ctx *ctx, uint32_t pid)
 	return 0;
 }
 
+int bpf_loader_pid_protected(struct bpf_loader_ctx *ctx, uint32_t pid)
+{
+	struct protected_pid_entry value = { 0 };
+	uint64_t ticks = 0;
+	int ret;
+
+	if (!ctx || !ctx->loaded || pid == 0)
+		return -EINVAL;
+
+	if (ctx->protected_pids_fd < 0)
+		return -ENOTSUP;
+
+	ret = read_pid_start_time_ticks(pid, &ticks);
+	if (ret < 0)
+		return ret;
+
+	if (bpf_map_lookup_elem(ctx->protected_pids_fd, &pid, &value) < 0)
+		return errno == ENOENT ? 0 : -errno;
+
+	return ticks != 0 && value.start_time_ticks == ticks;
+}
+
 int bpf_loader_adopt_instance_member(struct bpf_loader_ctx *ctx, uint32_t pid,
 				     struct bpf_instance_member *member)
 {

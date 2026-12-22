@@ -42,7 +42,8 @@ A process created by a protected one is marked before it first runs
 (``lsm/task_alloc``); when the mark cannot be stored the clone fails. A
 protected process held by a tracer outside its instance creates no
 process or thread. The agent adds the children to its protected set when
-it next looks at it. A process leaves the set when it exits.
+it next looks at it. A process leaves the set when it exits, or when the
+kernel's map no longer names it under its start time.
 
 What protection enforces
 ========================
