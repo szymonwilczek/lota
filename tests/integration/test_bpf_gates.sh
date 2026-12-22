@@ -10,7 +10,9 @@
 #   - a running lota-agent in enforce mode with BPF attached;
 #     stage 1 also needs strict_mmap = true, read from `$AGENT_BIN --status`
 #     (default lota-agent), and is skipped without it or when the status
-#     cannot be read
+#     cannot be read. strict_mmap also refuses the image stage 2d
+#     executes and its libraries, so that stage is skipped with it:
+#     covering every stage takes a run with strict_mmap and one without
 #   - ${BUILD_DIR}/examples/block_victim + ${BUILD_DIR}/examples/evil.so
 #     (build with `make all examples`, or set BUILD_DIR= to point
 #     at an out-of-tree build root).
@@ -24,6 +26,7 @@
 #   ptrace_access_check -> this script, "ptrace block" stage
 #   ptrace_traceme  -> this script, "traceme" stage
 #   task_free       -> this script, "failed clone" stage
+#   bprm_check_security -> this script, "thread exec" stage
 #   task_kill       -> this script, "signal" stage
 #
 # Each stage starts block_victim, which protects itself through
@@ -196,6 +199,43 @@ fi
 exec {CLONE_IN}>&-
 wait "$CLONE_PID" 2>/dev/null || true
 rm -f "$CLONE_FIFO"
+
+#
+# Stage 2d: bprm_check_security -- an exec from a side thread of a child
+# replaces the leader that holds the child's mark.
+#
+TEST "a child stays protected across an exec from a side thread"
+if [[ ",${policy%%;*}," == *,strict_mmap,* ]]; then
+    SKIP "thread exec stage needs strict_mmap off (Policy: %s)" "$policy"
+else
+    EXEC_FIFO=$(mktemp -u /tmp/bpf-gates-exec.fifo.XXXXXX)
+    mkfifo "$EXEC_FIFO"
+    "$VICTIM_BIN" --thread-exec <"$EXEC_FIFO" \
+	          >/tmp/bpf-gates-exec.log 2>&1 &
+    EXEC_PID=$!
+    exec {EXEC_IN}>"$EXEC_FIFO"
+    for _ in $(seq 1 50); do
+        grep -q "image pid=" /tmp/bpf-gates-exec.log && break
+        sleep 0.1
+    done
+    IMAGE_PID=$(sed -n 's/.*image pid=//p' /tmp/bpf-gates-exec.log)
+    if [[ -z "$IMAGE_PID" ]]; then
+        FAIL "thread exec stage inconclusive:"
+        FAIL "%s" "$(cat /tmp/bpf-gates-exec.log)"
+    elif timeout 2 strace -p "$IMAGE_PID" -e trace=none \
+	         -o /dev/null </dev/null \
+	         2>/tmp/bpf-gates-strace.err ||
+	    grep -q "attached" /tmp/bpf-gates-strace.err; then
+        FAIL "ptrace attach succeeded after an exec from a side thread"
+    elif ! grep -q "Operation not permitted\|EPERM" \
+           /tmp/bpf-gates-strace.err; then
+        FAIL "ptrace after a thread exec inconclusive; strace err:"
+        FAIL "%s" "$(cat /tmp/bpf-gates-strace.err)"
+    fi
+    exec {EXEC_IN}>&-
+    wait "$EXEC_PID" 2>/dev/null || true
+    rm -f "$EXEC_FIFO"
+fi
 
 #
 # Stage 3: task_kill -- external SIGKILL against the same

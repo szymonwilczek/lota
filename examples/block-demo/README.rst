@@ -103,10 +103,10 @@ block_victim
 
 .. code-block:: console
 
-   $ build/examples/block_victim [PATH | --sleep | --failed-clone]
+   $ build/examples/block_victim [--sleep | --failed-clone | --thread-exec | --traceme]
 
-``PATH`` is the library to load, default ``/tmp/evil.so``. The victim
-first maps one page of it ``PROT_READ | PROT_EXEC`` while unprotected,
+Without an option the victim loads the ``evil.so`` in its own directory. It
+first maps one page of the file ``PROT_READ | PROT_EXEC`` while unprotected,
 so a file that cannot be mapped executable at all, such as one on a
 ``noexec`` mount, is not taken for a refusal. It then connects with
 ``lota_connect()``, calls ``lota_protect_self()`` and loads the library
@@ -116,6 +116,13 @@ It exits 0 when ``dlopen()`` fails with ``failed to map segment``, 1 when
 the library loads, and 2 when the first mapping, the connection,
 ``lota_protect_self()`` or ``dlopen()`` fails for another reason, with
 a line on stderr.
+
+``--traceme`` protects the process and asks its parent to trace it. It exits
+0 when the kernel refuses, 1 when it agrees and 2 on another failure.
+
+``--thread-exec`` protects the process and starts a child whose side thread
+runs the program again; the child prints its PID and waits. The parent holds
+it like ``--sleep``, then ends it.
 
 ``--failed-clone`` makes one ``clone3()`` fail after protecting the process,
 then holds it like ``--sleep``.

@@ -107,7 +107,9 @@ Execution and kernel input
   ``strict_exec`` it refuses a script starting with ``#!``, an interpreter a
   binfmt handler hands the exec to, an exec through a descriptor, and a file
   whose digest is missing or not in ``allow_verity``. Emits ``EXEC`` or
-  ``EXEC_BLOCKED``.
+  ``EXEC_BLOCKED``. In every mode it copies an inherited ``lota_instance``
+  mark to a side thread that calls ``execve``, which becomes the group
+  leader, and refuses the exec when the mark cannot be stored.
 
 ``lsm/kernel_read_file``, ``lsm/kernel_load_data``
   Rule on modules, firmware, kexec images, IMA policy and certificates with
