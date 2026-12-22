@@ -3269,10 +3269,13 @@ int BPF_PROG(lota_agent_moved, struct cgroup *dst_cgrp,
 /* =====================================================================
  * STOPPED TIME
  *
- * A frozen cgroup, a job-control stop and a ptrace stop all pass through
- * these two, in the thread that stands. An unfrozen thread passing through
- * cgroup_leave_frozen() is what ends a stop: leaving with the freeze still on
- * re-arms the trap and the thread stays frozen.
+ * A frozen cgroup, a job-control stop and a ptrace stop all set
+ * current->frozen, in the thread that stands. The kernel skips a tracing
+ * program whose run on the same CPU was preempted, and a skipped end
+ * would leave the clock running. cgroup_update_frozen() is called with
+ * interrupts off on both ways, so no run there is preempted. A thread
+ * sets its state before it stands and is TASK_RUNNING when it leaves,
+ * and in vfork(), which sets current->frozen for a wait that is no stop.
  * ===================================================================== */
 
 /*
@@ -3297,10 +3300,9 @@ instance_root_acquire(struct task_struct *task, struct lota_instance_entry *id)
 	return root;
 }
 
-SEC("fentry/cgroup_enter_frozen")
-int BPF_PROG(lota_stop_enter)
+/* count @task as stopped, once; the caller keeps preemption off */
+static __always_inline void stop_begins(struct task_struct *task)
 {
-	struct task_struct *task = bpf_get_current_task_btf();
 	struct lota_instance_stops fresh = {};
 	struct lota_instance_entry id = {};
 	struct lota_counted_stop *counted;
@@ -3309,12 +3311,9 @@ int BPF_PROG(lota_stop_enter)
 	u64 made_ns = 0;
 	u64 now;
 
-	if (BPF_CORE_READ_BITFIELD_PROBED(task, frozen))
-		return 0;
-
 	root = instance_root_acquire(task, &id);
 	if (!root)
-		return 0;
+		return;
 
 	stops = bpf_map_lookup_elem(&instance_stops, &id);
 	if (!stops) {
@@ -3333,6 +3332,8 @@ int BPF_PROG(lota_stop_enter)
 		inc_stat(STAT_INSTANCE_STOPS_LOST);
 		goto out;
 	}
+	if (counted->made_ns && counted->made_ns == stops->made_ns)
+		goto out;
 
 	now = bpf_ktime_get_ns();
 	bpf_spin_lock(&stops->lock);
@@ -3346,34 +3347,26 @@ int BPF_PROG(lota_stop_enter)
 	counted->made_ns = made_ns;
 out:
 	bpf_task_release(root);
-	return 0;
 }
 
-SEC("fexit/cgroup_leave_frozen")
-int BPF_PROG(lota_stop_leave, bool always_leave)
+static __always_inline void stop_ends(struct task_struct *task)
 {
-	struct task_struct *task = bpf_get_current_task_btf();
 	struct lota_instance_entry id;
 	struct lota_counted_stop *counted;
 	struct lota_instance_stops *stops;
 	u64 made_ns;
 	u64 now;
 
-	(void)always_leave;
-
-	if (BPF_CORE_READ_BITFIELD_PROBED(task, frozen))
-		return 0;
-
 	counted = bpf_task_storage_get(&counted_stop, task, 0, 0);
 	if (!counted || !counted->made_ns)
-		return 0;
+		return;
 	id = counted->root;
 	made_ns = counted->made_ns;
 	counted->made_ns = 0;
 
 	stops = bpf_map_lookup_elem(&instance_stops, &id);
 	if (!stops)
-		return 0;
+		return;
 
 	now = bpf_ktime_get_ns();
 	bpf_spin_lock(&stops->lock);
@@ -3382,5 +3375,42 @@ int BPF_PROG(lota_stop_leave, bool always_leave)
 		stops->total_ns = lota_stopped_ns(stops->total_ns, 1,
 						  stops->since_ns, now);
 	bpf_spin_unlock(&stops->lock);
+}
+
+SEC("fentry/cgroup_update_frozen")
+int BPF_PROG(lota_stop_change, struct cgroup *cgrp)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+
+	(void)cgrp;
+
+	/* a cgroup's writer comes here for the threads of others */
+	if (!BPF_CORE_READ_BITFIELD_PROBED(task, frozen))
+		return 0;
+
+	if (BPF_CORE_READ(task, __state))
+		stop_begins(task);
+	else
+		stop_ends(task);
+	return 0;
+}
+
+/*
+ * A thread that kept current->frozen since vfork() or a wakeup that did not end
+ * the freeze stands again without a cgroup_update_frozen(). An end taken for
+ * it, when a dying task of its cgroup was switched out for it, is undone here.
+ */
+SEC("fentry/cgroup_enter_frozen")
+int BPF_PROG(lota_stop_again)
+{
+	struct task_struct *task = bpf_get_current_task_btf();
+
+	if (!BPF_CORE_READ_BITFIELD_PROBED(task, frozen) ||
+	    !BPF_CORE_READ(task, __state))
+		return 0;
+
+	bpf_preempt_disable();
+	stop_begins(task);
+	bpf_preempt_enable();
 	return 0;
 }

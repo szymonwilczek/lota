@@ -49,7 +49,7 @@ After the load, in this order:
 #. Each program is attached. The start fails when one does not attach, or
    when any of ``lota_ptrace_access_check``, ``lota_ptrace_traceme``,
    ``lota_agent_exit``, ``lota_no_core``, ``lota_agent_moved``,
-   ``lota_stop_enter`` and ``lota_stop_leave`` is missing from the object.
+   ``lota_stop_change`` and ``lota_stop_again`` is missing from the object.
 
 Mode and switches
 =================
@@ -234,9 +234,13 @@ Cgroups
   A move of the agent to another cgroup ends every protected process and the
   agent before the move takes effect (``AGENT_MOVED``).
 
-``fentry/cgroup_enter_frozen``, ``fexit/cgroup_leave_frozen``
+``fentry/cgroup_update_frozen``, ``fentry/cgroup_enter_frozen``
   Add the time a thread of an instance stands stopped to ``instance_stops``
-  of the instance root (:doc:`../agent/protection`).
+  of the instance root (:doc:`../agent/protection`). The kernel skips a
+  tracing program on a CPU where a run of it was preempted; it calls
+  ``cgroup_update_frozen()`` with interrupts off, so neither the start nor
+  the end of a stop is skipped there. The second program counts a thread that
+  stands again without that call.
 
 The bpf syscall
 ---------------
@@ -400,8 +404,8 @@ Statistics
 
 ``stats`` counts executions, mappings, refusals, ``ptrace`` access checks,
 events sent, ring-buffer drops, events suppressed or yielded by the budget,
-signal-0 probes, and the entries ``exec_history``,
-``instance_actors`` and ``instance_stops`` could not store. When the daemon
+signal-0 probes, and the entries ``exec_history``, ``instance_actors``,
+``instance_stops`` and ``counted_stop`` could not store. When the daemon
 leaves its event loop it logs them on one line that starts ``Shutdown
 statistics: exec=``, without the suppressed events, ``STAT_EXEC_BLOCKED``,
 ``STAT_ANON_EXEC`` and ``STAT_ANON_EXEC_BLOCKED``.

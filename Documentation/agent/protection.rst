@@ -274,15 +274,15 @@ Stopped time
 
 ``stopped_ms`` in a token is how long any thread of the caller's instance
 stood stopped. A frozen cgroup, a job-control stop and a ptrace stop all
-pass through ``cgroup_enter_frozen()`` and ``cgroup_leave_frozen()`` in the
-stopped thread, and ``instance_stops`` holds the result under the PID
-and start time of the instance root, which an ``execve`` from any of its
-threads keeps. The clock runs while at least one thread is stopped, and is
-``bpf_ktime_get_ns()``, which does not count a suspend. The agent adds
-the period still open when it reads. A thread counted as stopped leaves the
-count when it runs, also when protection was withdrawn or refused meanwhile,
-so a reload does not cut a stop short; a stop that begins without protection
-is not counted. The record is made before a
+pass through ``cgroup_update_frozen()`` in the stopped thread, and
+``instance_stops`` holds the result under the PID and start time of the
+instance root, which an ``execve`` from any of its threads keeps. The clock
+runs while at least one thread is stopped, and is ``bpf_ktime_get_ns()``,
+which does not count a suspend. The agent adds the period still open when it
+reads. A thread counted as stopped leaves the count when it runs, also when
+protection was withdrawn or refused meanwhile, so a reload does not cut a
+stop short; a stop that begins without protection is not counted. Neither is
+the wait of a parent for its ``vfork()`` child. The record is made before a
 process is protected, so a title that got protection has one; it goes when
 the root exits, or when the request is refused and the process has created
 no other meanwhile.
