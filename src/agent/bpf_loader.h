@@ -425,6 +425,19 @@ int bpf_loader_verify_kernel_runtime_hardening(bool allow_mutable_rootfs);
 int bpf_loader_protect_pid(struct bpf_loader_ctx *ctx, uint32_t pid);
 
 /**
+ * bpf_loader_pid_protected() - Whether the protected set names a process.
+ * @ctx: Loaded context.
+ * @pid: Process ID to ask about.
+ *
+ * The LSM reads an entry only for the start time it carries, so an entry left
+ * by an earlier process on @pid does not count.
+ *
+ * Return: 1 when protected_pids holds @pid under its start time, 0 when it
+ * does not, or a negative errno.
+ */
+int bpf_loader_pid_protected(struct bpf_loader_ctx *ctx, uint32_t pid);
+
+/**
  * struct bpf_instance_member - An adopted member and the root it came from.
  * @start_ticks: Start time of the member.
  * @root_tgid: Root of its instance.

@@ -231,14 +231,17 @@ static void test_a_tracer_from_outside_stops_creation(void)
 static void test_a_failed_clone_ends_no_protection(void)
 {
 	TEST("a freed group leader takes its entry along");
-	if (!lota_free_ends_protection(1, 1))
-		FAIL("expected: lota_free_ends_protection(1, 1)");
+	if (!lota_free_ends_protection(1, 1, 0))
+		FAIL("expected: lota_free_ends_protection(1, 1, 0)");
 	TEST("the copy a failed clone frees takes nothing");
-	if (lota_free_ends_protection(0, 1))
-		FAIL("expected: !lota_free_ends_protection(0, 1)");
+	if (lota_free_ends_protection(0, 1, 0))
+		FAIL("expected: !lota_free_ends_protection(0, 1, 0)");
 	TEST("a leader the entry does not name takes nothing");
-	if (lota_free_ends_protection(1, 0))
-		FAIL("expected: !lota_free_ends_protection(1, 0)");
+	if (lota_free_ends_protection(1, 0, 0))
+		FAIL("expected: !lota_free_ends_protection(1, 0, 0)");
+	TEST("a leader freed late leaves the entry to its PID's new owner");
+	if (lota_free_ends_protection(1, 1, 1))
+		FAIL("expected: !lota_free_ends_protection(1, 1, 1)");
 }
 
 static void test_access_inside_an_instance(void)

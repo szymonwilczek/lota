@@ -368,17 +368,21 @@ static inline int lota_clone_refused(int creator_protected, int creator_traced,
  * lota_free_ends_protection() - Whether a freed task takes its entry along.
  * @is_group_leader: The task is its own group leader.
  * @is_registered:   protected_pids names its tgid and start time.
+ * @pid_taken:       A live process has the same tgid and start time.
  *
  * A clone that fails before the kernel numbers the new task frees a copy that
  * carries the creator's pid, tgid and start time. Only its group_leader,
  * the creator's, tells it from the registered process.
  *
+ * A task is freed after its PID is. A process that took the PID within the same
+ * clock tick is the one the entry protects by then.
+ *
  * Return: 1 to delete the entry, 0 to keep it.
  */
 static inline int lota_free_ends_protection(int is_group_leader,
-					    int is_registered)
+					    int is_registered, int pid_taken)
 {
-	return is_group_leader && is_registered;
+	return is_group_leader && is_registered && !pid_taken;
 }
 
 /**

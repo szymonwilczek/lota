@@ -197,8 +197,10 @@ int __wrap_bpf_map_lookup_elem(int fd, const void *key, void *value)
 		errno = ENOENT;
 		return -ENOENT;
 	}
-	if (at < 0)
+	if (at < 0) {
+		errno = ENOENT;
 		return -ENOENT;
+	}
 	memcpy(value, g_map.vals[at], g_map.vsz);
 	return 0;
 }
@@ -423,6 +425,35 @@ static void test_born_protected(void)
 		FAIL("expected: bpf_loader_unprotect_pid(&ctx, pid) == 0 && "
 		     "g_task_marked == 0 && bpf_loader_born_protected(&ctx, "
 		     "pid, ticks) == 0");
+}
+
+/* the agent and the LSM agree on which process an entry names */
+static void test_pid_protected(void)
+{
+	struct bpf_loader_ctx ctx;
+	uint32_t pid = (uint32_t)getpid();
+	uint64_t ticks = own_start_ticks();
+	uint64_t earlier = ticks - 1;
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.loaded = true;
+	ctx.protected_pids_fd = FAKE_MAP_FD;
+
+	fake_map_reset(sizeof(pid), sizeof(ticks));
+	TEST("a PID without an entry is not protected");
+	if (bpf_loader_pid_protected(&ctx, pid) != 0)
+		FAIL("expected: bpf_loader_pid_protected(&ctx, pid) == 0");
+
+	fake_map_put(&pid, &earlier);
+	TEST("an entry of an earlier process does not protect a successor");
+	if (bpf_loader_pid_protected(&ctx, pid) != 0)
+		FAIL("expected: bpf_loader_pid_protected(&ctx, pid) == 0");
+
+	fake_map_reset(sizeof(pid), sizeof(ticks));
+	fake_map_put(&pid, &ticks);
+	TEST("an entry under the process's start time protects it");
+	if (bpf_loader_pid_protected(&ctx, pid) != 1)
+		FAIL("expected: bpf_loader_pid_protected(&ctx, pid) == 1");
 }
 
 static void test_refusal(void)
@@ -693,6 +724,7 @@ int main(void)
 	test_exec_history_past_first_buffer();
 	test_instance_actors_walk();
 	test_born_protected();
+	test_pid_protected();
 	test_refusal();
 	test_pin_answer();
 

@@ -165,7 +165,8 @@ Threats
      - The LSM refuses ``ptrace`` and the ``/proc`` entries that read memory
        from outside the instance (:doc:`../agent/protection`).
      - Inside an instance every access passes and is recorded. Outside the
-       protected set the kernel's own rules apply.
+       protected set the kernel's own rules apply. Access gained before the
+       title was protected stays, unless ``lota-protect`` started it.
    * - Stopping or ending a protected process
      - The LSM refuses a stopping or dumping signal from outside the
        instance. ``--terminate-protected`` ends one through the agent, which
@@ -303,7 +304,8 @@ Non-goals
   banned like any other.
 * Proving that a running kernel stays honest. A kernel compromised after
   boot produces the same boot measurements and runs under the agent.
-* Measuring anonymous executable memory.
+* Measuring anonymous executable memory, or code a title writes over its
+  own through ``/proc/self/mem``.
 * Guarding memory a protected process shares with an unprotected one, or
   sections a wineserver started outside the instance hands it. Executable
   mappings of such memory are flagged writable (:doc:`../agent/protection`).
