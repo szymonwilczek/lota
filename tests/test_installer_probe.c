@@ -1956,6 +1956,41 @@ static void test_cmdline_iommu_verdicts(void)
 		FAIL("a missing floor was complete");
 }
 
+/* a module stays loaded while one record names its type */
+static void test_next_lota_port(void)
+{
+	static const char listing[] =
+		"SELinux Port Type              Proto    Port Number\n"
+		"\n"
+		"http_port_t                    tcp      8081\n"
+		"lota_port_t                    tcp      8545, 9000-9010\n"
+		"lota_port_t                    udp      7443\n"
+		"lota_port_two_t                tcp      7444\n";
+	static const char *const want[] = { "tcp 8545", "tcp 9000-9010",
+					    "udp 7443" };
+	const char *at = listing;
+	const char *none = "http_port_t tcp 80\n";
+	char proto[8], port[16], got[32];
+	size_t n = 0;
+
+	TEST("every lota_port_t record is walked, and no other");
+	while (probe_next_lota_port(&at, proto, sizeof(proto), port,
+				    sizeof(port))) {
+		snprintf(got, sizeof(got), "%s %s", proto, port);
+		if (n >= sizeof(want) / sizeof(want[0]) ||
+		    strcmp(got, want[n]) != 0) {
+			FAIL("record %zu is '%s'", n, got);
+			return;
+		}
+		n++;
+	}
+	if (n != sizeof(want) / sizeof(want[0]))
+		FAIL("%zu records walked", n);
+	else if (probe_next_lota_port(&none, proto, sizeof(proto), port,
+				      sizeof(port)))
+		FAIL("a listing without a record gave one");
+}
+
 int main(void)
 {
 	test_begin("installer probe");
@@ -1980,6 +2015,7 @@ int main(void)
 	test_auto_bringup_opt_in();
 	test_manifest_line();
 	test_port_needs_label();
+	test_next_lota_port();
 	test_selinux_unmet_note();
 	test_installed_kernels();
 	test_barrier_stage_verdicts();

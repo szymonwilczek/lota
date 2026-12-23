@@ -100,6 +100,11 @@ Behaviour
   Stop the agent, and reboot to start it again (`Pause and resume`_).
   ``--pause``, ``--resume`` and ``--status`` exclude each other.
 
+``--undo``
+  Takes back what the stages changed outside the package (`Undoing the
+  install`_). It cannot be combined with ``--pause``, ``--resume``,
+  ``--status``, ``--unattended`` or ``--verity-manifest``.
+
 ``-h``, ``--help``, ``--version``
   Print the usage or the version and exit 0.
 
@@ -114,7 +119,8 @@ Exit status
 ``1``
   A stage is blocked, failed or was declined, or the self-check failed. With
   ``--status``, a stage needs work. With ``--verity-manifest``, a file was
-  not done; with ``--pause`` or ``--resume``, its command failed.
+  not done; with ``--pause`` or ``--resume``, its command failed; with
+  ``--undo``, a step failed or the agent runs.
 
 ``2``
   A usage error, a named file that cannot be read, a run that needs root
@@ -326,8 +332,14 @@ The change runs ``grubby --update-kernel=ALL --args`` with the missing ones of
 Without remapping it first runs ``grubby --update-kernel=ALL --remove-args``
 with those of ``iommu=off``, ``iommu=pt``, ``iommu.passthrough=1`` and
 ``amd_iommu=off`` the default entry carries. They apply from the next boot.
-``grubby --update-kernel=ALL --remove-args`` with the added arguments, and
-``--args`` with the removed ones, undoes the change. Boot path.
+``grubby --args`` replaces the other values an entry has for the same key,
+such as ``lockdown=none``. Before either command the stage writes
+``/var/lib/lota/boot-args`` (0600): a line ``added ARG`` for each argument it
+adds, a line ``had ARG`` for each value the default entry has for a key it
+changes, and a line ``removed ARG`` for each of those ``--remove-args`` takes
+out. An argument that is already the only value of its key is not
+recorded. When it cannot write the record, the stage changes nothing and
+fails. `Undoing the install`_ reads the record. Boot path.
 
 IMA appraisal scope
 -------------------
@@ -556,6 +568,38 @@ alone on the first connection, and with neither, that nothing does until
 
 A protected title is ended with ``lota-agent --terminate-protected``
 (:doc:`../agent/protection`).
+
+Undoing the install
+===================
+
+``--undo`` takes back the changes the stages made to the host. Removing the
+agent package runs ``lota-install --undo --yes --plain`` once the units are
+stopped (:doc:`packages`); an upgrade does not. By hand it needs root, asks
+``Undo the install's changes?`` (default no) and refuses with exit 1 while
+``lota-agent.service`` or ``lota-attest.service`` is active. In a container
+and on a machine without ``/sys/firmware/efi`` it changes nothing and exits
+0. It runs, in order:
+
+#. ``grubby --update-kernel=ALL`` with ``--remove-args`` and ``--args``, which
+   gives each key in ``/var/lib/lota/boot-args`` the ``had`` values back, in
+   every entry, and deletes the record. A key the default entry has neither
+   as the install found it nor as the install left it was changed since, and
+   loses the ``added`` argument only. A key that has the ``added`` argument
+   counts as left by the install unless it also has a value the record does
+   not list. Without a record, or with one it cannot read, the step changes
+   no argument, and names those of the stage's arguments the default entry
+   carries with the command that removes them; the unreadable record is an
+   error;
+#. ``semanage port -d`` for each local ``lota_port_t`` record, then
+   ``semodule -r lota`` and ``restorecon -R`` on the TPM nodes, the agent
+   binary, ``/etc/lota`` and ``/var/lib/lota``, when the module is loaded;
+#. ``dracut -f --regenerate-all --omit lota``, when the initramfs of an
+   installed kernel holds ``lota-pcr14-lock`` or cannot be read.
+
+A step that fails prints what is left to do by hand, the others still run,
+and the exit status is 1. Changes to the kernel arguments and the initramfs
+apply from the next boot. ``/etc/lota``, the rest of ``/var/lib/lota``, the
+group ``lota`` and the TPM's persistent objects stay.
 
 Titles under Proton or Wine
 ===========================

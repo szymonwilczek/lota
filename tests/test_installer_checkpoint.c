@@ -28,10 +28,13 @@
  * are enabled, and says so when nothing does.
  */
 
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ctype.h>
+#include <unistd.h>
 
 #include "test.h"
 #include "../installer/install.h"
@@ -489,6 +492,162 @@ static void test_an_aborted_command_is_not_a_success(void)
 	}
 }
 
+/*
+ * --undo gives each changed key the values it had, and leaves a key the owner
+ * changed since. grubby --args replaces every value of a key.
+ */
+static void test_boot_args_undo(void)
+{
+	static const struct {
+		const char *what;
+		const char *before, *add, *remove; /* first run */
+		const char *before2, *add2, *remove2; /* second; NULL: none */
+		const char *now;
+		const char *want_remove, *want_restore;
+	} cases[] = {
+		{ "a parameter the owner had is not the install's",
+		  "ro intel_iommu=on iommu=pt",
+		  "lockdown=integrity intel_iommu=on ", "iommu=pt", NULL, NULL,
+		  NULL, "ro intel_iommu=on lockdown=integrity",
+		  "lockdown=integrity iommu=pt", "iommu=pt" },
+		{ "a replaced value comes back", "ro lockdown=none",
+		  "lockdown=integrity", "", NULL, NULL, NULL,
+		  "ro lockdown=integrity", "lockdown=integrity lockdown=none",
+		  "lockdown=none" },
+		{ "one of two values removed", "iommu=soft iommu=pt", "",
+		  "iommu=pt", NULL, NULL, NULL, "iommu=soft",
+		  "iommu=soft iommu=pt", "iommu=soft iommu=pt" },
+		{ "the installed value beside another",
+		  "lockdown=none lockdown=integrity", "lockdown=integrity", "",
+		  NULL, NULL, NULL, "lockdown=integrity",
+		  "lockdown=integrity lockdown=none",
+		  "lockdown=none lockdown=integrity" },
+		{ "a value grubby left behind",
+		  "module.sig_enforce module.sig_enforce=0",
+		  "module.sig_enforce=1", "", NULL, NULL, NULL,
+		  "module.sig_enforce=0 module.sig_enforce=1",
+		  "module.sig_enforce=1 module.sig_enforce "
+		  "module.sig_enforce=0",
+		  "module.sig_enforce module.sig_enforce=0" },
+		{ "a value set since the install", "iommu=pt lockdown=none",
+		  "lockdown=integrity", "iommu=pt", NULL, NULL, NULL,
+		  "iommu=strict lockdown=confidentiality", "lockdown=integrity",
+		  "" },
+		{ "a parameter deleted since the install", "lockdown=none",
+		  "lockdown=integrity", "", NULL, NULL, NULL, "ro",
+		  "lockdown=integrity", "" },
+		{ "a second run after no change", "intel_iommu=off",
+		  "intel_iommu=on", "", "intel_iommu=on",
+		  "intel_iommu=on lockdown=integrity", "",
+		  "intel_iommu=on lockdown=integrity",
+		  "intel_iommu=on lockdown=integrity intel_iommu=off",
+		  "intel_iommu=off" },
+		{ "a second run after the owner's change", "intel_iommu=off",
+		  "intel_iommu=on", "", "intel_iommu=igfx_off",
+		  "intel_iommu=on", "", "intel_iommu=on",
+		  "intel_iommu=on intel_iommu=igfx_off",
+		  "intel_iommu=igfx_off" },
+		{ "one of two replaced values set again",
+		  "intel_iommu=off intel_iommu=igfx_off", "intel_iommu=on", "",
+		  NULL, NULL, NULL, "intel_iommu=igfx_off", "intel_iommu=on",
+		  "" },
+		{ "the same, then a second run",
+		  "intel_iommu=off intel_iommu=igfx_off", "intel_iommu=on", "",
+		  "intel_iommu=igfx_off", "intel_iommu=on", "",
+		  "intel_iommu=on", "intel_iommu=on intel_iommu=igfx_off",
+		  "intel_iommu=igfx_off" },
+		{ "the value the install left is deleted",
+		  "iommu=soft iommu=pt", "", "iommu=pt", NULL, NULL, NULL, "ro",
+		  "", "" },
+		{ "one of two removed values set again, then a second run",
+		  "iommu=pt iommu=off", "", "iommu=pt iommu=off", "iommu=pt",
+		  "", "iommu=pt", "ro", "iommu=pt", "iommu=pt" },
+		{ "an old value beside the installed one",
+		  "intel_iommu=off intel_iommu=igfx_off", "intel_iommu=on", "",
+		  NULL, NULL, NULL, "intel_iommu=on intel_iommu=off",
+		  "intel_iommu=on intel_iommu=off intel_iommu=igfx_off",
+		  "intel_iommu=off intel_iommu=igfx_off" },
+		{ "a run whose change failed", "iommu=pt lockdown=none",
+		  "lockdown=integrity", "iommu=pt", NULL, NULL, NULL,
+		  "iommu=pt lockdown=none",
+		  "lockdown=integrity lockdown=none iommu=pt",
+		  "lockdown=none iommu=pt" },
+	};
+	char dir[] = "/tmp/lota-boot-args-XXXXXX";
+	struct installer_boot_args rec;
+	char rm[2 * INSTALLER_BOOT_ARGS_MAX], re[2 * INSTALLER_BOOT_ARGS_MAX];
+	char path[64];
+
+	TEST("undoing the kernel parameters keeps the owner's");
+	if (!mkdtemp(dir)) {
+		FAIL("mkdtemp");
+		return;
+	}
+	snprintf(path, sizeof(path), "%s/boot-args", dir);
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		unlink(path);
+		if (installer_boot_args_record(path, cases[i].before,
+					       cases[i].add, cases[i].remove) ||
+		    (cases[i].before2 &&
+		     installer_boot_args_record(path, cases[i].before2,
+						cases[i].add2,
+						cases[i].remove2)) ||
+		    installer_boot_args_read(path, &rec) ||
+		    installer_boot_args_undo(cases[i].now, &rec, rm, re,
+					     sizeof(rm))) {
+			FAIL("%s: not recorded", cases[i].what);
+			break;
+		}
+		if (strcmp(rm, cases[i].want_remove) ||
+		    strcmp(re, cases[i].want_restore)) {
+			FAIL("%s: removes '%s', restores '%s'", cases[i].what,
+			     rm, re);
+			break;
+		}
+	}
+	unlink(path);
+	rmdir(dir);
+}
+
+static void test_boot_args_unreadable(void)
+{
+	static const char *const bad[] = { "", "\n", "other line\n",
+					   "added a=1\nother b=2\n" };
+	char dir[] = "/tmp/lota-boot-args-XXXXXX";
+	struct installer_boot_args rec;
+	char path[64];
+
+	TEST("a record without an entry or in another format is refused");
+	if (!mkdtemp(dir)) {
+		FAIL("mkdtemp");
+		return;
+	}
+	snprintf(path, sizeof(path), "%s/boot-args", dir);
+
+	if (installer_boot_args_read(path, &rec) != -ENOENT)
+		FAIL("a missing record was read");
+	if (installer_boot_args_record(path, "ro a=1", "a=1", "") != 0 ||
+	    access(path, F_OK) == 0)
+		FAIL("a run that changes nothing left a record");
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+			      0600);
+		FILE *f = fd < 0 ? NULL : fdopen(fd, "w");
+
+		if (!f || fputs(bad[i], f) < 0 || fclose(f) != 0) {
+			FAIL("cannot write the record");
+			break;
+		}
+		if (installer_boot_args_read(path, &rec) != -EBADMSG) {
+			FAIL("record %zu was read", i);
+			break;
+		}
+	}
+	unlink(path);
+	rmdir(dir);
+}
+
 int main(void)
 {
 	test_begin("installer checkpoint");
@@ -511,6 +670,8 @@ int main(void)
 	test_a_rebuilt_initramfs_is_a_change();
 	test_resume_names_what_starts_the_agent();
 	test_an_aborted_command_is_not_a_success();
+	test_boot_args_undo();
+	test_boot_args_unreadable();
 
 	return test_end();
 }
