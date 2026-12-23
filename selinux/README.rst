@@ -59,8 +59,7 @@ Targets
 ``uninstall``
   Needs root. Deletes every local port record of type ``lota_port_t``,
   removes the module and the two files ``install`` copied. The port records
-  go first: a record that names a type the policy no longer has comes back
-  into force when the module is loaded again.
+  go first: ``semodule -r`` fails while a record names a type of the module.
 
 ``reload``
   ``uninstall``, then ``install``. Only ``LOTA_PORT`` is labelled again; the

@@ -494,13 +494,19 @@ Then::
 
     sudo dnf remove lota-agent
 
-The boot parameters the installer added stay behind. They are standard kernel
-settings, they harm nothing on their own, and editing them out is a separate
-job you can leave alone.
+This also takes back what the installer changed: the boot parameters it added
+or removed, the SELinux module, and the early-boot step that locks LOTA's slot
+in the security chip. It rebuilds the boot image of every installed kernel, so
+it can take a minute or more. Restart the PC afterwards to start without them.
 
-So does ``/var/lib/lota``. It holds the consent you gave each publisher and
-the certificate each one issued, which is why a reinstall picks up where the
-last one left off. Removing it is a separate command::
+If the installer has no record of adding a boot parameter, it leaves it in
+place and prints the command that removes it. Those are standard kernel
+settings and harm nothing on their own.
+
+``/etc/lota`` and ``/var/lib/lota`` stay behind. The second holds the consent
+you gave each publisher and the certificate each one issued, which is why a
+reinstall picks up where the last one left off. Removing it is a separate
+command::
 
     sudo rm -rf /var/lib/lota
 

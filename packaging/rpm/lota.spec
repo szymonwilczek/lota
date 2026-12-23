@@ -234,6 +234,11 @@ fi
 
 %preun agent
 %systemd_preun lota-agent.service lota-agent.socket lota-attest.service
+# Runs while the installer is still on disk; a failure must not keep the
+# package installed.
+if [ "$1" -eq 0 ] && [ -x %{_bindir}/lota-install ]; then
+	%{_bindir}/lota-install --undo --yes --plain || :
+fi
 
 %postun agent
 %systemd_postun lota-agent.service lota-agent.socket lota-attest.service

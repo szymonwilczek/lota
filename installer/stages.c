@@ -709,6 +709,252 @@ static int grubby_default_args(char *buf, size_t cap)
 	return 0;
 }
 
+static int same_boot_key(const char *a, const char *b)
+{
+	size_t n = strcspn(a, "=");
+
+	return n == strcspn(b, "=") && strncmp(a, b, n) == 0;
+}
+
+/* the next token of @list into @tok; 0 at its end */
+static int next_boot_arg(const char **list, char *tok, size_t cap)
+{
+	size_t n;
+
+	*list += strspn(*list, " ");
+	n = strcspn(*list, " ");
+	if (n == 0)
+		return 0;
+	/* no parameter is that long; a cut one matches nothing */
+	snprintf(tok, cap, "%.*s", (int)n, *list);
+	*list += n;
+	return 1;
+}
+
+static int boot_args_add(char *list, size_t cap, const char *arg)
+{
+	size_t used = strlen(list);
+
+	if (probe_cmdline_has_token(list, arg))
+		return 0;
+	if (used + strlen(arg) + 2 > cap)
+		return -EOVERFLOW;
+	snprintf(list + used, cap - used, "%s%s", used ? " " : "", arg);
+	return 0;
+}
+
+/* appends the values @from has for the key of @arg */
+static int boot_args_add_key(char *list, size_t cap, const char *from,
+			     const char *arg)
+{
+	char tok[INSTALLER_BOOT_ARGS_MAX];
+	int rc = 0;
+
+	while (rc == 0 && next_boot_arg(&from, tok, sizeof(tok)))
+		if (same_boot_key(tok, arg))
+			rc = boot_args_add(list, cap, tok);
+	return rc;
+}
+
+static void boot_args_drop_key(char *list, const char *arg)
+{
+	char tok[INSTALLER_BOOT_ARGS_MAX];
+	char kept[INSTALLER_BOOT_ARGS_MAX] = "";
+	const char *at = list;
+
+	while (next_boot_arg(&at, tok, sizeof(tok)))
+		if (!same_boot_key(tok, arg))
+			boot_args_add(kept, sizeof(kept), tok);
+	strcpy(list, kept);
+}
+
+/* 1 when @list has a value for the key of @arg that is in @other */
+static int boot_key_shares(const char *list, const char *other, const char *arg)
+{
+	char tok[INSTALLER_BOOT_ARGS_MAX];
+
+	while (next_boot_arg(&list, tok, sizeof(tok)))
+		if (same_boot_key(tok, arg) &&
+		    probe_cmdline_has_token(other, tok))
+			return 1;
+	return 0;
+}
+
+/* 1 when each value @list has for the key of @arg is in @other or @except */
+static int boot_key_within(const char *list, const char *other,
+			   const char *except, const char *arg)
+{
+	char tok[INSTALLER_BOOT_ARGS_MAX];
+
+	while (next_boot_arg(&list, tok, sizeof(tok)))
+		if (same_boot_key(tok, arg) &&
+		    !probe_cmdline_has_token(other, tok) &&
+		    !probe_cmdline_has_token(except, tok))
+			return 0;
+	return 1;
+}
+
+/* 1 when @current has the key of @arg as it was before or after the install */
+static int boot_key_untouched(const char *current,
+			      const struct installer_boot_args *rec,
+			      const char *arg)
+{
+	int known = boot_key_within(current, rec->had, "", arg);
+
+	if (known && boot_key_within(rec->had, current, "", arg))
+		return 1;
+	/* grubby --args can leave one of two neighbouring values behind */
+	if (boot_key_shares(rec->added, rec->added, arg))
+		return boot_key_shares(current, rec->added, arg) &&
+		       boot_key_within(current, rec->had, rec->added, arg);
+	return known && !boot_key_shares(current, rec->removed, arg) &&
+	       boot_key_within(rec->had, current, rec->removed, arg);
+}
+
+static int boot_args_write(const char *path,
+			   const struct installer_boot_args *rec)
+{
+	const char *const verbs[] = { "added", "had", "removed" };
+	const char *const lists[] = { rec->added, rec->had, rec->removed };
+	char tok[INSTALLER_BOOT_ARGS_MAX];
+	char text[4 * INSTALLER_BOOT_ARGS_MAX] = "";
+	char tmp[PATH_MAX];
+	size_t used = 0;
+	int rc;
+	int fd;
+
+	if (snprintf(tmp, sizeof(tmp), "%s.new", path) >= (int)sizeof(tmp))
+		return -ENAMETOOLONG;
+	for (size_t i = 0; i < 3; i++) {
+		const char *at = lists[i];
+
+		while (next_boot_arg(&at, tok, sizeof(tok))) {
+			used += (size_t)snprintf(text + used,
+						 sizeof(text) - used, "%s %s\n",
+						 verbs[i], tok);
+			if (used >= sizeof(text))
+				return -EOVERFLOW;
+		}
+	}
+
+	unlink(tmp);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+		  0600);
+	if (fd < 0)
+		return -errno;
+	rc = lota_write_full(fd, text, used);
+	if (rc == 0 && fsync(fd) != 0)
+		rc = -errno;
+	close(fd);
+	if (rc == 0 && rename(tmp, path) != 0)
+		rc = -errno;
+	if (rc < 0)
+		unlink(tmp);
+	return rc;
+}
+
+int installer_boot_args_record(const char *path, const char *current,
+			       const char *add, const char *remove)
+{
+	const char *const lists[] = { add, remove };
+	struct installer_boot_args rec;
+	char tok[INSTALLER_BOOT_ARGS_MAX];
+	int changed = 0;
+	int rc = installer_boot_args_read(path, &rec);
+
+	if (rc == -EBADMSG || rc == -ENOENT)
+		memset(&rec, 0, sizeof(rec));
+	else if (rc < 0)
+		return rc;
+
+	for (size_t i = 0; i < 2; i++) {
+		const char *at = lists[i];
+
+		while (next_boot_arg(&at, tok, sizeof(tok))) {
+			char *list = i == 0 ? rec.added : rec.removed;
+
+			/* the entry has the parameter and no other value */
+			if (i == 0 && boot_key_shares(current, tok, tok) &&
+			    boot_key_within(current, tok, "", tok))
+				continue;
+			/* values from after an earlier run replace its record */
+			if (!boot_key_untouched(current, &rec, tok)) {
+				boot_args_drop_key(rec.added, tok);
+				boot_args_drop_key(rec.had, tok);
+				boot_args_drop_key(rec.removed, tok);
+				rc = boot_args_add_key(rec.had, sizeof(rec.had),
+						       current, tok);
+				if (rc < 0)
+					return rc;
+			}
+			rc = boot_args_add(list, INSTALLER_BOOT_ARGS_MAX, tok);
+			if (rc < 0)
+				return rc;
+			changed = 1;
+		}
+	}
+	return changed ? boot_args_write(path, &rec) : 0;
+}
+
+int installer_boot_args_read(const char *path, struct installer_boot_args *rec)
+{
+	char text[4 * INSTALLER_BOOT_ARGS_MAX + 1];
+	char *save = NULL;
+	size_t len = 0;
+	int rc;
+
+	memset(rec, 0, sizeof(*rec));
+	/* the bounded read takes a missing file for an empty one */
+	if (access(path, F_OK) != 0)
+		return -errno;
+	rc = lota_read_file_bounded(path, text, sizeof(text) - 1, &len);
+	if (rc < 0)
+		return rc;
+	text[len] = '\0';
+	for (char *line = strtok_r(text, "\n", &save); line;
+	     line = strtok_r(NULL, "\n", &save)) {
+		if (strncmp(line, "added ", 6) == 0)
+			rc = boot_args_add(rec->added, sizeof(rec->added),
+					   line + 6);
+		else if (strncmp(line, "had ", 4) == 0)
+			rc = boot_args_add(rec->had, sizeof(rec->had),
+					   line + 4);
+		else if (strncmp(line, "removed ", 8) == 0)
+			rc = boot_args_add(rec->removed, sizeof(rec->removed),
+					   line + 8);
+		else
+			rc = -EBADMSG;
+		if (rc < 0)
+			return rc;
+	}
+	return rec->added[0] || rec->had[0] ? 0 : -EBADMSG;
+}
+
+int installer_boot_args_undo(const char *current,
+			     const struct installer_boot_args *rec,
+			     char *remove, char *restore, size_t cap)
+{
+	const char *const lists[] = { rec->added, rec->had };
+	char tok[INSTALLER_BOOT_ARGS_MAX];
+	int rc = 0;
+
+	remove[0] = '\0';
+	restore[0] = '\0';
+	for (size_t i = 0; i < 2; i++) {
+		const char *at = lists[i];
+
+		while (rc == 0 && next_boot_arg(&at, tok, sizeof(tok))) {
+			int untouched = boot_key_untouched(current, rec, tok);
+
+			if (i == 0 || untouched)
+				rc = boot_args_add(remove, cap, tok);
+			if (rc == 0 && i == 1 && untouched)
+				rc = boot_args_add(restore, cap, tok);
+		}
+	}
+	return rc;
+}
+
 static int booted_ima_appraised(void)
 {
 	return probe_ima_policy_scope(PROBE_IMA_POLICY_PATH, NULL) !=
@@ -802,6 +1048,7 @@ static int st_cmdline_apply(struct install_ctx *ctx)
 	struct probe_floor st;
 	char args[256] = "";
 	char off[128] = "";
+	char current[4096];
 	int rc;
 
 	booted_floor(&st);
@@ -816,6 +1063,19 @@ static int st_cmdline_apply(struct install_ctx *ctx)
 		strcat(args, "intel_iommu=on ");
 	if (st.iommu_off)
 		iommu_off_args(off, sizeof(off));
+
+	/* ahead of the change: an unrecorded one is never undone */
+	rc = grubby_default_args(current, sizeof(current));
+	if (rc == 0)
+		rc = installer_boot_args_record(PATH_BOOT_ARGS, current, args,
+						off);
+	if (rc < 0) {
+		ui_error(&ctx->ui,
+			 "Cannot record the kernel parameters to change in "
+			 "%s: %s",
+			 PATH_BOOT_ARGS, strerror(-rc));
+		return rc;
+	}
 
 	if (off[0]) {
 		const char *const argv[] = { "grubby", "--update-kernel=ALL",
@@ -2082,3 +2342,215 @@ const char install_selfcheck_title[] = "Self-check & summary";
 
 const int install_step_count =
 	(int)(sizeof(install_stages) / sizeof(install_stages[0])) + 1;
+
+/* 1 when @image holds the lock helper of any build; NULL: the running one */
+static int initrd_holds_lock(const char *image)
+{
+	const char *const argv[] = { "lsinitrd", "-f", &PATH_LOCK_HELPER[1],
+				     image, NULL };
+	char head[8];
+	size_t len;
+
+	if (run_capture_len(argv, head, sizeof(head), &len) != 0)
+		return -EIO;
+	return len >= 4 && memcmp(head, "\177ELF", 4) == 0;
+}
+
+static int undo_initrd(struct install_ctx *ctx)
+{
+	/* the module's check() passes while the package files are in place */
+	const char *const argv[] = { "dracut", "-f",   "--regenerate-all",
+				     "--omit", "lota", NULL };
+	struct probe_kernel_image kernels[PROBE_MAX_KERNELS];
+	size_t count = 0;
+	int holds = 0;
+
+	if (probe_installed_kernels(kernels, PROBE_MAX_KERNELS, &count) < 0 ||
+	    count == 0)
+		holds = initrd_holds_lock(NULL);
+	/* an image that cannot be read is regenerated too */
+	for (size_t i = 0; i < count && !holds; i++)
+		holds = initrd_holds_lock(kernels[i].image);
+	if (!holds)
+		return 0;
+
+	if (run_cmd(&ctx->ui,
+		    "Regenerating every kernel's initramfs without the PCR14 "
+		    "lock (dracut)",
+		    argv) != 0) {
+		ui_error(&ctx->ui,
+			 "The initramfs still holds the PCR14 lock. Once "
+			 "lota-agent is removed, run 'sudo dracut -f "
+			 "--regenerate-all'.");
+		return -EIO;
+	}
+	ctx->reboot_needed = 1;
+	return 0;
+}
+
+static void undo_boot_args_unrecorded(struct install_ctx *ctx)
+{
+	static const char *const floor[] = { "ima_appraise=enforce",
+					     "module.sig_enforce=1",
+					     "lockdown=integrity",
+					     "intel_iommu=on" };
+	char current[4096];
+	char found[128] = "";
+
+	if (grubby_default_args(current, sizeof(current)) < 0)
+		return;
+	for (size_t i = 0; i < sizeof(floor) / sizeof(floor[0]); i++) {
+		size_t used = strlen(found);
+
+		if (probe_cmdline_has_token(current, floor[i]))
+			snprintf(found + used, sizeof(found) - used, "%s%s",
+				 used ? " " : "", floor[i]);
+	}
+	if (found[0])
+		ui_text(&ctx->ui,
+			"Kernel parameters left in place: lota-install has no "
+			"readable record of adding them. To remove them, run 'sudo "
+			"grubby --update-kernel=ALL --remove-args=\"%s\"'.",
+			found);
+}
+
+static int undo_boot_args(struct install_ctx *ctx)
+{
+	struct installer_boot_args rec;
+	char remove[2 * INSTALLER_BOOT_ARGS_MAX];
+	char restore[2 * INSTALLER_BOOT_ARGS_MAX];
+	char current[4096];
+	const char *argv[7] = { "grubby", "--update-kernel=ALL" };
+	size_t n = 2;
+	int rc = installer_boot_args_read(PATH_BOOT_ARGS, &rec);
+
+	if (rc < 0) {
+		if (rc != -ENOENT)
+			ui_error(&ctx->ui, "Cannot read %s: %s", PATH_BOOT_ARGS,
+				 strerror(-rc));
+		undo_boot_args_unrecorded(ctx);
+		return rc == -ENOENT ? 0 : rc;
+	}
+
+	rc = grubby_default_args(current, sizeof(current));
+	if (rc == 0)
+		rc = installer_boot_args_undo(current, &rec, remove, restore,
+					      sizeof(remove));
+	if (rc == 0) {
+		if (remove[0]) {
+			argv[n++] = "--remove-args";
+			argv[n++] = remove;
+		}
+		if (restore[0]) {
+			argv[n++] = "--args";
+			argv[n++] = restore;
+		}
+		if (n > 2 && run_cmd(&ctx->ui,
+				     "Restoring the kernel parameters "
+				     "lota-install changed (grubby)",
+				     argv) != 0)
+			rc = -EIO;
+	}
+	if (rc < 0) {
+		ui_error(&ctx->ui,
+			 "The kernel parameters were not restored. %s lists "
+			 "what lota-install added and what was there before.",
+			 PATH_BOOT_ARGS);
+		return rc;
+	}
+	unlink(PATH_BOOT_ARGS);
+	ctx->reboot_needed = 1;
+	return 0;
+}
+
+/* semodule refuses to remove a module whose type a port record names */
+static int undo_selinux_ports(struct install_ctx *ctx)
+{
+	static char out[65536];
+	const char *const list[] = { "semanage", "port", "-l", "-C", NULL };
+	const char *at = out;
+	char proto[8];
+	char port[16];
+	int rc = 0;
+
+	if (!tool_exists("semanage"))
+		return 0;
+	if (run_capture(list, out, sizeof(out)) != 0)
+		return -EIO;
+	while (probe_next_lota_port(&at, proto, sizeof(proto), port,
+				    sizeof(port))) {
+		const char *const argv[] = { "semanage", "port",	"-d",
+					     "-t",	 "lota_port_t", "-p",
+					     proto,	 port,		NULL };
+
+		if (run_cmd(&ctx->ui, "Removing an attestation port label",
+			    argv) != 0)
+			rc = -EIO;
+	}
+	return rc;
+}
+
+static int undo_selinux(struct install_ctx *ctx)
+{
+	static const char *const paths[] = { "/dev/tpmrm0", "/dev/tpm0",
+					     PATH_AGENT_BIN, PATH_LOTA_CONF_DIR,
+					     PATH_LOTA_STATE_DIR };
+	const char *const argv[] = { "semodule", "-r", "lota", NULL };
+	const char *relabel[2 + sizeof(paths) / sizeof(paths[0]) + 1] = {
+		"restorecon", "-R"
+	};
+	size_t n = 2;
+	int loaded = selinux_module_loaded();
+
+	if (loaded == 0 || loaded == -ENOENT)
+		return 0;
+	if (loaded < 0 || undo_selinux_ports(ctx) < 0 ||
+	    run_cmd(&ctx->ui, "Removing the LOTA SELinux policy module",
+		    argv) != 0) {
+		ui_error(
+			&ctx->ui,
+			"The LOTA SELinux module may still be loaded. Remove each "
+			"lota_port_t record 'sudo semanage port -l -C' lists "
+			"with 'sudo semanage port -d', then run 'sudo "
+			"semodule -r lota'.");
+		return -EIO;
+	}
+
+	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++)
+		if (file_exists(paths[i]))
+			relabel[n++] = paths[i];
+	relabel[n] = NULL;
+	if (n > 2 &&
+	    run_cmd(&ctx->ui, "Restoring the default labels", relabel) != 0) {
+		ui_error(&ctx->ui,
+			 "LOTA labels are left on some files. Run 'sudo "
+			 "restorecon -R " PATH_LOTA_CONF_DIR
+			 " " PATH_LOTA_STATE_DIR "', and on " PATH_AGENT_BIN
+			 " while it is installed. The TPM nodes get theirs "
+			 "back on the next boot.");
+		return -EIO;
+	}
+	return 0;
+}
+
+int install_undo(struct install_ctx *ctx)
+{
+	const char *const active[] = { "systemctl", "is-active",
+				       "lota-agent.service",
+				       "lota-attest.service", NULL };
+	char out[256];
+	int failed = 0;
+
+	if (run_capture(active, out, sizeof(out)) == 0) {
+		ui_error(&ctx->ui,
+			 "The agent is running. Stop it with 'sudo systemctl "
+			 "disable --now lota-agent.service lota-agent.socket "
+			 "lota-attest.service' and run --undo again.");
+		return -EBUSY;
+	}
+
+	failed |= undo_boot_args(ctx) < 0;
+	failed |= undo_selinux(ctx) < 0;
+	failed |= undo_initrd(ctx) < 0;
+	return failed ? -EIO : 0;
+}

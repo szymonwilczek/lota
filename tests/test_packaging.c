@@ -878,6 +878,44 @@ static void test_installer_probe_asks_about_ports(void)
 }
 
 /*
+ * Removing the package undoes the install through the installer, which is on
+ * disk until %preun returns. An upgrade runs %preun too and must not.
+ */
+static void test_removal_undoes_the_install(void)
+{
+	static char src[262144];
+	const char *start, *guard, *call, *end;
+
+	TEST("packaging: only a removal runs lota-install --undo");
+
+	if (!slurp_shipped("packaging/rpm/lota.spec", src, sizeof(src))) {
+		FAIL("could not open lota.spec");
+		return;
+	}
+	start = strstr(src, "\n%preun agent\n");
+	end = start ? strstr(start, "\n%postun agent\n") : NULL;
+	guard = start ? strstr(start, "[ \"$1\" -eq 0 ]") : NULL;
+	call = start ? strstr(start, "/lota-install --undo --yes --plain ||") :
+		       NULL;
+	if (!end || !guard || !call || guard > call || call > end) {
+		FAIL("%%preun agent does not undo the install on removal only");
+		return;
+	}
+
+	if (!slurp_shipped("packaging/nfpm/scripts/agent-preremove.sh", src,
+			   sizeof(src))) {
+		FAIL("could not open agent-preremove.sh");
+		return;
+	}
+	guard = strstr(src, "0 | remove | purge)\n");
+	call = strstr(src, "/lota-install --undo --yes --plain ||");
+	end = guard ? strstr(guard, ";;\n") : NULL;
+	if (!guard || !call || !end || guard > call || call > end)
+		FAIL("agent-preremove.sh does not undo the install on removal "
+		     "only");
+}
+
+/*
  * semanage port -a on a port another type names writes a local record that
  * shadows that type for every domain, so apply labels only what the probe
  * reports as unnamed.
@@ -1036,6 +1074,7 @@ int main(void)
 	test_agent_unit_outwaits_the_shutdown();
 	test_installer_probe_asks_about_ports();
 	test_installer_leaves_a_named_port_alone();
+	test_removal_undoes_the_install();
 	test_installer_relabel_reapplies_the_device_labels();
 	test_static_cli_is_built_without_cgo();
 

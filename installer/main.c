@@ -76,6 +76,9 @@ static void usage(FILE *out)
 		"                         ('lota-agent --shutdown')\n"
 		"  --resume               Explain that resuming needs a reboot,\n"
 		"                         and offer to reboot now\n"
+		"  --undo                 Take back the kernel parameters, the\n"
+		"                         SELinux module and the initramfs lock.\n"
+		"                         Removing the agent package runs it\n"
 		"\n"
 		"Exit codes: 0 complete, 1 failed/blocked/not finished,\n"
 		"            2 usage, 10 reboot required (re-run to resume),\n"
@@ -104,6 +107,7 @@ static int parse_args(int argc, char **argv, struct install_opts *opts)
 		{ "resume", no_argument, NULL, 12 },
 		{ "unattended", no_argument, NULL, 13 },
 		{ "verity-manifest", required_argument, NULL, 14 },
+		{ "undo", no_argument, NULL, 15 },
 		{ NULL, 0, NULL, 0 },
 	};
 	int c;
@@ -165,6 +169,9 @@ static int parse_args(int argc, char **argv, struct install_opts *opts)
 		case 14:
 			opts->verity_manifest = optarg;
 			break;
+		case 15:
+			opts->undo = 1;
+			break;
 		default:
 			usage(stderr);
 			exit(EXIT_INSTALL_USAGE);
@@ -189,6 +196,15 @@ static int parse_args(int argc, char **argv, struct install_opts *opts)
 			"lota-install: --verity-manifest runs on its own and "
 			"cannot be combined with --pause, --resume, --status "
 			"or --unattended\n");
+		usage(stderr);
+		exit(EXIT_INSTALL_USAGE);
+	}
+	if (opts->undo && (opts->pause || opts->resume || opts->status_only ||
+			   opts->unattended || opts->verity_manifest)) {
+		fprintf(stderr,
+			"lota-install: --undo cannot be combined with --pause, "
+			"--resume, --status, --unattended or "
+			"--verity-manifest\n");
 		usage(stderr);
 		exit(EXIT_INSTALL_USAGE);
 	}
@@ -448,6 +464,29 @@ static int do_resume(struct install_ctx *ctx)
 		       EXIT_INSTALL_FAIL;
 }
 
+static int do_undo(struct install_ctx *ctx)
+{
+	ui_text(&ctx->ui,
+		"This removes the kernel parameters lota-install added and "
+		"restores the ones it removed, unloads the LOTA SELinux "
+		"module, and regenerates the initramfs of every installed "
+		"kernel without the PCR14 lock. /etc/lota and /var/lib/lota "
+		"stay.");
+	if (!ui_confirm(&ctx->ui, "Undo the install's changes?", ctx->opts.yes,
+			UI_DEFAULT_NO)) {
+		ui_text(&ctx->ui, "Nothing changed.");
+		return EXIT_INSTALL_OK;
+	}
+	if (install_undo(ctx) != 0)
+		return EXIT_INSTALL_FAIL;
+	ui_text(&ctx->ui, "%s",
+		ctx->reboot_needed ?
+			"The install's changes are undone. Reboot to start "
+			"without them." :
+			"The install's changes are undone.");
+	return EXIT_INSTALL_OK;
+}
+
 int install_auto_bringup_opted_in(void)
 {
 	return probe_auto_bringup_at(PATH_AUTO_BRINGUP);
@@ -505,11 +544,18 @@ int main(int argc, char **argv)
 			"image.");
 		return EXIT_INSTALL_OK;
 	}
+	if (ctx.opts.undo && not_a_running_host()) {
+		ui_text(&ctx.ui, "Not a running host (container or image "
+				 "build): nothing to undo.");
+		return EXIT_INSTALL_OK;
+	}
 	if (!ctx.opts.yes && !isatty(STDIN_FILENO)) {
 		ui_error(&ctx.ui, "No terminal to confirm stages on. Re-run "
 				  "interactively or pass --yes");
 		return EXIT_INSTALL_USAGE;
 	}
+	if (ctx.opts.undo)
+		return do_undo(&ctx);
 
 	if (ctx.ui.tty && isatty(STDIN_FILENO)) {
 		int rc = tui_run(&ctx);
