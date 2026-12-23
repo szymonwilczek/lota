@@ -253,6 +253,20 @@ int probe_selinux_unmet_note(const struct probe_selinux_unmet *u, char *note,
 int probe_port_needs_label(const char *listing, const char *port);
 
 /**
+ * probe_next_lota_port() - Walk the lota_port_t records of a listing.
+ * @at:        position in the output of `semanage port -l`;
+ *             advanced past the record returned.
+ * @proto:     set to the record's protocol.
+ * @proto_cap: size of @proto.
+ * @port:      set to its port or range, as listed.
+ * @port_cap:  size of @port.
+ *
+ * Return: 1 with a record, 0 when none is left.
+ */
+int probe_next_lota_port(const char **at, char *proto, size_t proto_cap,
+			 char *port, size_t port_cap);
+
+/**
  * probe_file_ima_signed() - Whether a file carries a signed security.ima.
  * @path: file to check.
  *

@@ -31,6 +31,9 @@
 #define PATH_ENFORCEMENT_PUB "/usr/lib/lota/enforcement.pub"
 #define PATH_LOTA_STATE_DIR "/var/lib/lota"
 
+/* kernel parameters the install added and those it found, for --undo */
+#define PATH_BOOT_ARGS PATH_LOTA_STATE_DIR "/boot-args"
+
 /* present: unattended runs may change the boot path */
 #define PATH_AUTO_BRINGUP "/etc/lota/auto-bringup"
 #define PATH_SELINUX_PP_DEFAULT "/usr/share/lota/selinux/lota.pp"
@@ -49,6 +52,7 @@ struct install_opts {
 	int status_only;
 	int pause;
 	int resume;
+	int undo;
 	int unattended; /* sets yes and plain */
 	const char *verity_manifest;
 };
@@ -211,6 +215,82 @@ int installer_conf_pubkey(const char *conf_path, char *key, size_t cap);
  * or another -errno.
  */
 int installer_conf_set_pubkey(const char *conf_path, const char *key);
+
+#define INSTALLER_BOOT_ARGS_MAX 1024 /* bytes one parameter list may take */
+
+/**
+ * struct installer_boot_args - Kernel parameters the install changed.
+ * @added:   parameters it added.
+ * @had:     every value the entry had for a changed key.
+ * @removed: those of @had it removed by name.
+ *
+ * Each list is separated by spaces.
+ */
+struct installer_boot_args {
+	char added[INSTALLER_BOOT_ARGS_MAX];
+	char had[INSTALLER_BOOT_ARGS_MAX];
+	char removed[INSTALLER_BOOT_ARGS_MAX];
+};
+
+/**
+ * installer_boot_args_record() - Record kernel parameters before a change.
+ * @path:    the record; a missing one is created with mode 0600.
+ * @current: parameters of the default boot entry.
+ * @add:     parameters about to be added, separated by spaces.
+ * @remove:  parameters about to be removed, separated by spaces.
+ *
+ * Every value @current has for a key about to change goes in, since
+ * grubby --args replaces them all. An @add parameter @current has as the only
+ * value of its key does not. What an earlier run recorded for a key stays
+ * while @current has the key as that run found it or left it.
+ *
+ * Return: 0, or -errno with the record as it was.
+ */
+int installer_boot_args_record(const char *path, const char *current,
+			       const char *add, const char *remove);
+
+/**
+ * installer_boot_args_read() - Read what installer_boot_args_record() wrote.
+ * @path: the record.
+ * @rec:  set to its content.
+ *
+ * Return: 0, -ENOENT without a record, -EBADMSG for one without an entry
+ * or with a line in another format, or another -errno.
+ */
+int installer_boot_args_read(const char *path, struct installer_boot_args *rec);
+
+/**
+ * installer_boot_args_undo() - Arguments that take a recorded change back.
+ * @current: parameters of the default boot entry.
+ * @rec:     from installer_boot_args_read().
+ * @remove:  set to the grubby --remove-args list.
+ * @restore: set to the grubby --args list.
+ * @cap:     size of @remove and of @restore.
+ *
+ * A key @current has neither as the install found it nor as it left it was
+ * changed since, and loses the added parameter only. A key with the added
+ * parameter counts as left by the install while its other values, if any,
+ * are ones it had: grubby --args can leave one of two neighbouring values
+ * behind.
+ *
+ * Return: 0, or -EOVERFLOW.
+ */
+int installer_boot_args_undo(const char *current,
+			     const struct installer_boot_args *rec,
+			     char *remove, char *restore, size_t cap);
+
+/**
+ * install_undo() - Take back what the stages changed outside the package.
+ * @ctx: the run; reboot_needed is set when the boot chain changed.
+ *
+ * Restores the kernel parameters, removes the SELinux module with its port
+ * records, and regenerates the initramfs without the PCR 14 lock. A step that
+ * fails prints what is left and does not stop the others.
+ *
+ * Return: 0, -EBUSY with nothing changed while the agent runs, or -EIO when
+ * a step failed.
+ */
+int install_undo(struct install_ctx *ctx);
 
 /**
  * installer_trust_named() - State of the trust stage with --policy-pubkey.

@@ -1629,6 +1629,45 @@ int probe_port_needs_label(const char *listing, const char *port)
 	return !taken;
 }
 
+int probe_next_lota_port(const char **at, char *proto, size_t proto_cap,
+			 char *port, size_t port_cap)
+{
+	const char *p = *at;
+
+	while (*p) {
+		const char *eol = strchrnul(p, '\n');
+		const char *row = p;
+		size_t n;
+
+		/* mid-row: @proto is still that of the record before */
+		if (*p != ',') {
+			n = strcspn(p, " \t\n");
+			row = p + n;
+			row += strspn(row, " \t");
+			if (n != strlen("lota_port_t") ||
+			    strncmp(p, "lota_port_t", n) != 0) {
+				p = *eol ? eol + 1 : eol;
+				continue;
+			}
+			n = strcspn(row, " \t\n");
+			snprintf(proto, proto_cap, "%.*s", (int)n, row);
+			row += n;
+		}
+		row += strspn(row, ", \t");
+		n = strcspn(row, ", \t\n");
+		if (n) {
+			snprintf(port, port_cap, "%.*s", (int)n, row);
+			row += n;
+			row += strspn(row, " \t");
+			*at = *row == '\n' ? row + 1 : row;
+			return 1;
+		}
+		p = *eol ? eol + 1 : eol;
+	}
+	*at = p;
+	return 0;
+}
+
 int probe_named_files(const struct probe_named_file *files, size_t count,
 		      char *note, size_t cap)
 {

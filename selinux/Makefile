@@ -149,8 +149,7 @@ uninstall:
 	@test $$(id -u) -eq 0 || \
 		(echo -e "$(RED)Error: Must run as root.$(NC)"; exit 1)
 
-	@# Drop the local lota_port_t records while the type still exists:
-	@# left behind, they name a missing type and return on reinstall.
+	@# semodule -r fails while a local port record names lota_port_t
 	@if command -v semanage >/dev/null 2>&1; then \
 		semanage port -l -C 2>/dev/null | \
 		awk '$$1 == "lota_port_t" { \

@@ -102,10 +102,16 @@ State
 ``/var/lib/lota/profiles`` (0700); ``lota-verifier`` owns ``/var/lib/lota``
 (0700) as well. No package owns the files in them: ``lota.conf``,
 ``/etc/lota/policy.pub``, the AIK records and authorization files, the clock
-state and the publisher profiles. They stay on removal and reinstall, as do
-the TPM's persistent objects. "Clearing the agent's state" in
+state, the publisher profiles and ``boot-args``, the kernel arguments
+``lota-install`` changed. They stay on removal and reinstall, as do the TPM's
+persistent objects; only ``boot-args`` goes once a removal has restored the
+arguments. "Clearing the agent's state" in
 :doc:`bringup/manual-reference` removes them.
 
 Removing ``lota-agent`` stops and disables ``lota-agent.service``,
 ``lota-agent.socket`` and ``lota-attest.service``. The stop extends PCR 14,
-so the host attests again only after a reboot with the package installed.
+so the host attests again only after a reboot with the package installed. The
+pre-remove script then runs ``lota-install --undo``, which restores the kernel
+arguments, removes the SELinux module and regenerates the initramfs without
+the PCR 14 lock ("Undoing the install" in :doc:`lota-install`). A failure
+there does not stop the removal.

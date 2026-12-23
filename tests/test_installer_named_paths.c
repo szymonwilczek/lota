@@ -182,5 +182,8 @@ int main(void)
 
 	expect_help_text();
 
+	expect_path_named("--undo takes no other action with it",
+			  "--undo --status", "--undo cannot be combined");
+
 	return test_end();
 }
