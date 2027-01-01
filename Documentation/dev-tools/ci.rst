@@ -63,6 +63,9 @@ output of ``tests/lib/summary.sh`` to their summary page.
   release gate example end to end (``examples/ci-gate/run.sh``) and a check
   that the block demo artifacts were built.
 
+``c-coverage``
+  ``scripts/check-c-coverage.sh`` in a Fedora 44 container.
+
 ``sanitizers`` and its variants
   ``make SANITIZE=address,undefined test-unit`` under gcc
   (``sanitizers``) and under clang (``sanitizers-clang``),

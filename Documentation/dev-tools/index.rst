@@ -12,7 +12,7 @@ The checks a patch must pass before review are in
 :doc:`../process/patch-checks`.
 
 * :doc:`testing` -- unit and integration tests, sanitizers, valgrind,
-  Postgres-backed tests, the Go coverage ratchet and the tree gates.
+  Postgres-backed tests, the coverage ratchets and the tree gates.
 * :doc:`ci` -- the workflows, what triggers them and what each job runs.
 * :doc:`fuzzing` -- the Go and C fuzz targets, the BPF decision oracles and the
   committed reproducers.
