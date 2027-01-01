@@ -97,6 +97,13 @@ SDK_VERSION_CFLAGS := -DLOTA_BUILD_VERSION_STRING=\"$(LOTA_VERSION_STRING)\"
 
 HARDENING_LDFLAGS := -Wl,-z,relro,-z,now -Wl,-z,noexecstack -Wl,-z,separate-code
 
+# COVERAGE=1 instruments the host C objects, not the BPF object, for gcov.
+# Shared libraries link without CFLAGS and LDFLAGS.
+ifdef COVERAGE
+CFLAGS += --coverage
+HARDENING_LDFLAGS += --coverage
+endif
+
 # -pthread: the watchdog runs on a thread of its own.
 LDFLAGS := -pie -pthread $(HARDENING_LDFLAGS)
 LDFLAGS += -lbpf -ltss2-esys -ltss2-mu -ltss2-tcti-device -ltss2-tctildr -lcrypto -lssl -lsystemd -lseccomp

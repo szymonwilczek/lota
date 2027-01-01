@@ -338,6 +338,7 @@ jobs:
             scripts/lota-proton-hook \
             scripts/lota-dev-bringup.sh \
             scripts/check-go-coverage.sh \
+            scripts/check-c-coverage.sh \
             scripts/check-license-boundary.sh \
             scripts/check-doc-diagnostics.sh \
             scripts/check-config-commands.sh \
@@ -722,6 +723,34 @@ jobs:
           { echo '```text'
             LOTA_TEST_COLOR=never tests/lib/summary.sh build/test-summary.tsv
             echo '```'; } >>"$GITHUB_STEP_SUMMARY" || true
+
+  c-coverage:
+    name: c-coverage-ratchet
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:44@sha256:6c75d5bf57cb0fa5aa4b92c6a83c86c791644496d9ac230de7711f5b8ec3b898
+    steps:
+      - name: Install Fedora build dependencies
+        run: |
+          dnf -y install \
+            git make gcc clang llvm pkgconf-pkg-config \
+            libbpf-devel elfutils-libelf-devel zlib-devel \
+            tpm2-tss-devel \
+            openssl-devel systemd-devel libseccomp-devel \
+            dbus-devel \
+            glibc-devel.i686 libatomic.i686 \
+            golang openssl python3
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Mark workspace as a safe git directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Coverage ratchet
+        run: ./scripts/check-c-coverage.sh
 
   sanitizers:
     name: asan-ubsan-unit

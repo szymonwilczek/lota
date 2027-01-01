@@ -26,6 +26,8 @@ runs them; the CI jobs that do so are in :doc:`ci`.
      - ``make test-unit`` under the sanitizers
    * - ``make valgrind-unit``, ``make valgrind-smoke``
      - unit tests and command-line paths under valgrind memcheck
+   * - ``scripts/check-c-coverage.sh``
+     - ``make test-unit`` with gcov, against recorded floors
    * - ``go test -tags pg_integration`` in ``src/verifier``
      - the store and session tests against a live Postgres
    * - ``scripts/check-go-coverage.sh``
@@ -148,6 +150,28 @@ nothing.
 ``make valgrind-smoke`` runs ``lota-agent --help`` with an empty
 configuration file, and ``--help`` of the ``demo_anticheat`` and
 ``trust_pong`` examples when they are built, with the same flags.
+
+C coverage ratchet
+==================
+
+``scripts/check-c-coverage.sh`` runs ``make COVERAGE=1 lota-bench test-unit``
+in ``build/coverage``, which it empties first, and compares the line coverage
+of each directory in ``.github/c-coverage-baseline``, or the file given as
+its argument, with the floor beside it. A directory without a floor is not
+checked. The script exits 1 when a directory falls below its floor or a
+tracked ``.c`` file in it was not measured, and 2 when a test or the build
+fails or the baseline file is missing. It needs ``python3`` and the ``gcov``
+of the compiler; ``GCOV`` names another one.
+
+``COVERAGE=1`` adds ``--coverage`` to the compile and link flags of the host
+C code, not the BPF object. A line counts as covered when any process the
+tests ran executed it and then reached ``exit`` or ``exec``, where gcov
+writes its counters. What a process runs after that point, or before it ends
+in ``_exit`` or by a signal, is lost, as in the seccomp children of
+``test_hardening``. Code that only runs with a TPM, as root or with BPF
+attached counts as not covered either. The floors are raised as tests land
+and never lowered, and stay at least one point below the measured value,
+because a compiler update moves the line count.
 
 Go tests
 ========

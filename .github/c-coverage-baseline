@@ -1,0 +1,10 @@
+# C coverage ratchet floors, percent of lines per directory.
+# scripts/check-c-coverage.sh fails when a directory is below its floor.
+# Raise a floor as tests land, never lower it. Keep it at least one point
+# below the measured value: a compiler update moves the line count.
+include 89
+installer 44
+src/agent 49
+src/initramfs 12
+src/sdk 82
+tools/lota-bench 71
